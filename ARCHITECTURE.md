@@ -16,6 +16,14 @@ LocalDataverse is one Go service and one PostgreSQL database. Keep it a modular 
 
 **Current limitations.** Local grants load as a snapshot before the record transaction; a grant change is not guaranteed to cancel an in-flight request. Group membership is as current as the signed token. Accounts queries are bounded in memory and not the intended large-table design. Compose is for local use, not production isolation; its database credential is not least privilege. See [compatibility gates](COMPATIBILITY.md) for the API status.
 
+## Schema changes: migrations only
+
+This is a deliberate exception to Dataverse Web API parity. Git is the source of truth for schema changes. Add reviewed, numbered `golang-migrate` SQL files for changes to tables, columns, relationships, keys, choices, and other schema metadata. Use the existing `migrate` command or Compose migration service, not a web endpoint or startup-time schema inference.
+
+The same migration must update the metadata catalog and the PostgreSQL storage layout it describes, transactionally wherever possible. Preserve stable metadata IDs across replay and upgrades. For changes that cannot be atomic, define recovery and test interruption before shipping. Validate both a fresh database and an upgrade with existing records. Prefer a new forward migration to rewriting migration history.
+
+`EntityDefinitions`, `Attributes`, CSDL and related metadata endpoints describe the resulting catalog. No HTTP operation may mutate schema, even for the API's System Administrator. Once a read route exists, reject unsupported mutation methods explicitly. The release must test denied HTTP schema writes and use a separate runtime database role that cannot execute DDL or mutate the catalog. The current development Compose setup does not yet enforce that database-role split.
+
 ## Design rules as the API grows
 
 - Use a typed metadata catalog for table, column, relationship, key and operation definitions. Derive routes and metadata responses from it. Keep schema changes versioned, reviewable, and independent of application data. Do not accept client strings as SQL identifiers.

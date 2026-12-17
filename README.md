@@ -4,6 +4,8 @@ A workspace for a local Dataverse development tool. It is a backend-only Go appl
 
 Start with the [architecture and audit guide](ARCHITECTURE.md) to trace authentication, authorization, and persistence.
 
+**Deliberate Dataverse difference:** Tables, columns, relationships, keys, and other schema definitions change only through reviewed, versioned `golang-migrate` migrations. Metadata discovery such as `EntityDefinitions` and `Attributes` is a read-only API target. Normal record writes are unaffected.
+
 ## Quick start with Docker Compose
 
 Install Docker with the Compose v2 plugin. Go and PostgreSQL do not need to be installed on your host.
@@ -77,4 +79,4 @@ LOCALDATAVERSE_STORE_TEST_DSN='postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/DIS
 
 Use a disposable, otherwise-empty database for integration tests; the tests run migrations and create and clean up fixtures. The suite tests signed synthetic tokens, a privilege/depth matrix, protected column and query behavior, and real-PostgreSQL HTTP CRUD and access denial. It does not contact a live Entra tenant or compare behavior with a Dataverse sandbox.
 
-Next compatibility milestones: add a disposable Dataverse differential test harness, then metadata-driven entities and relationships, conditional writes and alternate keys, and transactional batch plus bulk verbs. Add positive and negative permission contract cases before exposing each new route.
+Next compatibility milestones: read-only metadata discovery backed by the migration-managed catalog, then metadata-driven record operations and relationships, conditional writes and alternate keys, and transactional batch plus bulk verbs. Build a replayable conformance suite alongside these changes. Add positive and negative permission contract cases before exposing each new route.
