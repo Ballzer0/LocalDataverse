@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Ballzer0/LocalDataverse/internal/catalog"
 	"github.com/Ballzer0/LocalDataverse/internal/identity"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 	"github.com/Ballzer0/LocalDataverse/internal/store"
@@ -33,11 +34,14 @@ type Backend interface {
 	DeleteAccount(context.Context, security.Principal, string) error
 }
 type server struct {
-	auth identity.Verifier
-	db   Backend
+	auth    identity.Verifier
+	db      Backend
+	catalog catalog.Reader
 }
 
-func New(auth identity.Verifier, db Backend) http.Handler { return &server{auth, db} }
+func New(auth identity.Verifier, db Backend, catalogReader catalog.Reader) http.Handler {
+	return &server{auth: auth, db: db, catalog: catalogReader}
+}
 
 func jsonReply(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -97,6 +101,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	path := strings.TrimPrefix(r.URL.Path, base)
+	if path == "EntityDefinitions" || strings.HasPrefix(path, "EntityDefinitions(") {
+		s.serveMetadata(w, r, path)
+		return
+	}
 	switch path {
 	case "", "$metadata", "WhoAmI", "WhoAmI()":
 		if r.Method != http.MethodGet {

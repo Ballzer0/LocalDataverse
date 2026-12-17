@@ -65,7 +65,7 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	h := &http.Server{Addr: addr, Handler: api.New(auth, db), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 64 << 10}
+	h := &http.Server{Addr: addr, Handler: api.New(auth, db, db), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 64 << 10}
 	done := make(chan error, 1)
 	go func() { done <- h.ListenAndServe() }()
 	log.Printf("LocalDataverse listening on %s", addr)

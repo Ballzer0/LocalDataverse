@@ -127,7 +127,7 @@ func TestAuthorizationAndErrorEnvelope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := &testStore{}
-			w := request(t, New(testVerifier{}, b), tc.method, tc.path, tc.token, tc.body)
+			w := request(t, New(testVerifier{}, b, nil), tc.method, tc.path, tc.token, tc.body)
 			if w.Code != tc.status {
 				t.Fatalf("got %d, want %d: %s", w.Code, tc.status, w.Body.String())
 			}
@@ -147,7 +147,7 @@ func TestAuthorizationAndErrorEnvelope(t *testing.T) {
 }
 
 func TestReadProjectionAndFieldSecurity(t *testing.T) {
-	h := New(testVerifier{}, &testStore{})
+	h := New(testVerifier{}, &testStore{}, nil)
 	for _, tc := range []struct {
 		path, token string
 		wantSecret  bool
@@ -180,7 +180,7 @@ func TestFailClosedQueriesAndMassAssignment(t *testing.T) {
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			b := &testStore{}
-			w := request(t, New(testVerifier{}, b), tc.method, tc.path, tc.token, tc.body)
+			w := request(t, New(testVerifier{}, b, nil), tc.method, tc.path, tc.token, tc.body)
 			if w.Code != 400 && w.Code != 403 && w.Code != 501 {
 				t.Fatalf("must explicitly reject, got %d: %s", w.Code, w.Body.String())
 			}
@@ -193,7 +193,7 @@ func TestFailClosedQueriesAndMassAssignment(t *testing.T) {
 
 func TestAdministrativeMutationContract(t *testing.T) {
 	b := &testStore{}
-	h := New(testVerifier{}, b)
+	h := New(testVerifier{}, b, nil)
 	for _, tc := range []struct {
 		method, path, body string
 		status             int
@@ -214,7 +214,7 @@ func TestAdministrativeMutationContract(t *testing.T) {
 
 func TestWhoAmIUsesVerifiedIdentity(t *testing.T) {
 	b := &testStore{}
-	h := New(testVerifier{}, b)
+	h := New(testVerifier{}, b, nil)
 	w := request(t, h, "GET", "WhoAmI", "reader", "")
 	if w.Code != 200 {
 		t.Fatalf("WhoAmI status %d: %s", w.Code, w.Body.String())
