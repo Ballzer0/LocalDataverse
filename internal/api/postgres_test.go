@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/Ballzer0/LocalDataverse/internal/store"
 )
 
@@ -25,6 +27,12 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(e)
 	}
 	t.Cleanup(db.Close)
+	// Fixtures use their own connection; HTTP code has no raw database handle.
+	fixtures, e := pgxpool.New(ctx, dsn)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(fixtures.Close)
 	if e = db.Migrate(); e != nil {
 		t.Fatal(e)
 	}
@@ -54,13 +62,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			{"DELETE FROM principals WHERE id IN ($1,$2)", []any{adminID, readerID}},
 			{"DELETE FROM business_units WHERE id=$1", []any{unit}},
 		} {
-			if _, e := db.Pool.Exec(ctx, q.sql, q.args...); e != nil {
+			if _, e := fixtures.Exec(ctx, q.sql, q.args...); e != nil {
 				t.Error(e)
 			}
 		}
 	})
 	for _, q := range statements {
-		if _, e := db.Pool.Exec(ctx, q.sql, q.args...); e != nil {
+		if _, e := fixtures.Exec(ctx, q.sql, q.args...); e != nil {
 			t.Fatal(e)
 		}
 	}
@@ -104,7 +112,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !strings.Contains(updated, "changed") || strings.Contains(updated, "integration-confidential") {
 		t.Fatal("authorized update not applied")
 	}
-	if _, e = db.Pool.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
+	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)
 	}
 	request("GET", path, "reader", "", 403)

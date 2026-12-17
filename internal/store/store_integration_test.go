@@ -39,7 +39,7 @@ func TestPostgresRoleResolutionAndProtectedFields(t *testing.T) {
 			`DELETE FROM principals WHERE id IN ('` + admin + `','` + reader + `')`,
 			`DELETE FROM business_units WHERE id='` + root + `'`,
 		} {
-			if _, err := s.Pool.Exec(ctx, q); err != nil {
+			if _, err := s.pool.Exec(ctx, q); err != nil {
 				t.Error(err)
 			}
 		}
@@ -53,7 +53,7 @@ func TestPostgresRoleResolutionAndProtectedFields(t *testing.T) {
 		`INSERT INTO role_grants VALUES ('store-test-reader','accounts','read','global')`,
 	}
 	for _, q := range fixtures {
-		if _, err = s.Pool.Exec(ctx, q); err != nil {
+		if _, err = s.pool.Exec(ctx, q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -99,5 +99,43 @@ func TestPostgresRoleResolutionAndProtectedFields(t *testing.T) {
 	}
 	if _, err = s.Accounts(ctx, unaffiliated); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("group membership removed: %v", err)
+	}
+}
+
+func TestBootstrapAdmin(t *testing.T) {
+	// Validation does not consult the database.
+	if err := (&Store{}).BootstrapAdmin(context.Background(), "not-a-guid"); err == nil {
+		t.Fatal("invalid object ID was accepted")
+	}
+	dsn := os.Getenv("LOCALDATAVERSE_STORE_TEST_DSN")
+	if dsn == "" {
+		t.Skip("disposable PostgreSQL DSN not set")
+	}
+	ctx := context.Background()
+	s, err := Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	if err := s.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	const object = "abcdef01-1111-4444-8888-123456abcdef"
+	t.Cleanup(func() {
+		if _, err := s.pool.Exec(ctx, "DELETE FROM principal_roles WHERE principal_id=$1", object); err != nil {
+			t.Error(err)
+		}
+		if _, err := s.pool.Exec(ctx, "DELETE FROM principals WHERE id=$1", object); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, input := range []string{"ABCDEF01-1111-4444-8888-123456ABCDEF", object} {
+		if err := s.BootstrapAdmin(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := s.Principal(ctx, object, nil)
+	if err != nil || !p.Admin || p.ID != object {
+		t.Fatalf("expected local admin assignment; got %#v, %v", p, err)
 	}
 }

@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"regexp"
-	"strings"
 	"syscall"
 	"time"
 
@@ -18,31 +16,6 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/identity"
 	"github.com/Ballzer0/LocalDataverse/internal/store"
 )
-
-var uuid = regexp.MustCompile(`^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
-
-const rootBU = "00000000-0000-4000-8000-000000000001"
-
-func bootstrap(ctx context.Context, db *store.Store, object string) error {
-	if !uuid.MatchString(object) {
-		return errors.New("expected the verified Entra user's object GUID")
-	}
-	tx, e := db.Pool.Begin(ctx)
-	if e != nil {
-		return e
-	}
-	defer tx.Rollback(ctx)
-	if _, e = tx.Exec(ctx, "INSERT INTO business_units(id) VALUES($1) ON CONFLICT DO NOTHING", rootBU); e != nil {
-		return e
-	}
-	if _, e = tx.Exec(ctx, "INSERT INTO principals(id,business_unit) VALUES($1,$2) ON CONFLICT DO NOTHING", object, rootBU); e != nil {
-		return e
-	}
-	if _, e = tx.Exec(ctx, "INSERT INTO principal_roles(principal_id,role_id) VALUES($1,'systemadministrator') ON CONFLICT DO NOTHING", object); e != nil {
-		return e
-	}
-	return tx.Commit(ctx)
-}
 
 // Standalone requests bind only to loopback. Compose explicitly opts in to an
 // IPv4 wildcard inside the container and publishes the port on host loopback.
@@ -82,7 +55,7 @@ func run() error {
 	case "migrate":
 		return db.Migrate()
 	case "bootstrap-admin":
-		return bootstrap(start, db, strings.ToLower(args[1]))
+		return db.BootstrapAdmin(start, args[1])
 	}
 	auth, e := identity.NewEntra(start, os.Getenv("ENTRA_TENANT_ID"), os.Getenv("ENTRA_AUDIENCE"), os.Getenv("ENTRA_SCOPE"))
 	if e != nil {

@@ -1,0 +1,29 @@
+# Architecture and audit guide
+
+LocalDataverse is one Go service and one PostgreSQL database. Keep it a modular monolith: one deployment, one transaction for operations that must succeed together, and clear boundaries in code. Do not fork the authorization path per table or introduce services just to organize packages.
+
+## What runs today
+
+| Boundary | Code | Responsibility |
+| --- | --- | --- |
+| Process and operator commands | `cmd/localdataverse/main.go`, `internal/store/operator.go` | Configure and start the service; run migrations and explicitly bootstrap a local administrator. The bootstrap command is not exposed over HTTP. |
+| Identity | `internal/identity/entra.go` | Verify the signed token and its tenant, audience and delegated scope. Return the subject and verified group identifiers, not database permissions. |
+| HTTP and OData | `internal/api/api.go` | Authenticate and resolve the local subject, parse the requested operation, call the backend, and map the result to an OData response. The current backend contract is Accounts-specific. |
+| Policy | `internal/security/security.go` | Evaluate operation privileges, record scope and secured-field privileges from explicit inputs. It does not read HTTP, JWTs, or PostgreSQL. |
+| PostgreSQL | `internal/store/` | Resolve local roles and group assignments, fetch record facts, enforce policy on access, and own queries, transactions and migrations. The driver pool is private. |
+
+**Trace a write.** Start at `ServeHTTP` and follow verified identity to `Store.Principal`. A PATCH validates its payload, then calls `PatchAccount`. That method checks secured fields, starts a transaction, locks and authorizes the record, and only then updates and commits. Compare `TestPostgresHTTPBoundary` with the policy matrix in `internal/security/security_test.go`. To trace administrator access, follow `BootstrapAdmin` to the persisted role assignment, then `Store.Principal`. A token claim cannot assign that role.
+
+**Current limitations.** Local grants load as a snapshot before the record transaction; a grant change is not guaranteed to cancel an in-flight request. Group membership is as current as the signed token. Accounts queries are bounded in memory and not the intended large-table design. Compose is for local use, not production isolation; its database credential is not least privilege. See [compatibility gates](COMPATIBILITY.md) for the API status.
+
+## Design rules as the API grows
+
+- Use a typed metadata catalog for table, column, relationship, key and operation definitions. Derive routes and metadata responses from it. Keep schema changes versioned, reviewable, and independent of application data. Do not accept client strings as SQL identifiers.
+- Keep transport parsing separate from operation execution. A single execution path must authorize equivalent standalone, relationship, bulk and batch operations. Transactions belong at that execution boundary; a changeset must stop and roll back on any failed operation. Audit what happens if a grant changes during a request.
+- Fail closed before disclosure, including counts, query filters, lookup expansion, errors, projections and conditional responses. Centralize the privilege decision. Make scope and secured field checks explicit, and test equivalence when policy predicates are pushed into SQL for pagination.
+- Keep PostgreSQL and Entra SDK types out of transport and policy interfaces. Give the runtime database credential only the grants it needs; migrations and operator bootstrap use separate credentials once production-like separation is implemented. Keep administrator overrides within policy, not authentication or structural invariants.
+- Prefer ordinary Go and small interfaces at real boundaries. A new endpoint needs an explicit privilege mapping, clear transaction semantics, and a positive and negative contract case before it is considered supported.
+
+## Human-review gate
+
+Before a migration trial, provide a tagged commit, a concise write/read walkthrough, an operation-to-privilege and transaction map, a migration/recovery guide, and reproducible Compose test results. An independent reviewer should trace at least a read, a denied write, a successful batch rollback test, and administrator provisioning. Review tests for unauthorized writes and unintended disclosures, check dependency and module boundaries, and tie every material finding to its resolution or a documented blocker. A clean build is not a human approval.

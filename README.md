@@ -2,6 +2,8 @@
 
 A workspace for a local Dataverse development tool. It is a backend-only Go application with PostgreSQL, versioned golang-migrate migrations, and an OData v4–shaped API at `/api/data/v9.2/`. Use it to develop and test integrations with synthetic data; it is not Microsoft Dataverse or a drop-in replacement.
 
+Start with the [architecture and audit guide](ARCHITECTURE.md) to trace authentication, authorization, and persistence.
+
 ## Quick start with Docker Compose
 
 Install Docker with the Compose v2 plugin. Go and PostgreSQL do not need to be installed on your host.

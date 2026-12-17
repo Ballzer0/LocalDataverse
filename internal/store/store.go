@@ -28,7 +28,7 @@ var (
 var migrations embed.FS
 
 type Store struct {
-	Pool *pgxpool.Pool
+	pool *pgxpool.Pool
 	dsn  string
 }
 
@@ -44,10 +44,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		p.Close()
 		return nil, err
 	}
-	return &Store{Pool: p, dsn: dsn}, nil
+	return &Store{pool: p, dsn: dsn}, nil
 }
 
-func (s *Store) Close() { s.Pool.Close() }
+func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Migrate() error {
 	source, e := iofs.New(migrations, "migrations")
@@ -88,7 +88,7 @@ const assigned = `WITH assigned AS (
 
 func (s *Store) Principal(ctx context.Context, oid string, groups []string) (security.Principal, error) {
 	var p security.Principal
-	tx, e := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, e := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if e != nil {
 		return p, e
 	}
@@ -173,7 +173,7 @@ func (s *Store) Accounts(ctx context.Context, p security.Principal) ([]Account, 
 		return nil, ErrForbidden
 	}
 	const limit = 10000
-	rows, e := s.Pool.Query(ctx, accountQuery+` ORDER BY a.id LIMIT 10001`, p.ID, security.CanField(p, entity, field, "read", true), p.Teams, "read")
+	rows, e := s.pool.Query(ctx, accountQuery+` ORDER BY a.id LIMIT 10001`, p.ID, security.CanField(p, entity, field, "read", true), p.Teams, "read")
 	if e != nil {
 		return nil, e
 	}
@@ -224,13 +224,13 @@ func fetch(ctx context.Context, q fetcher, p security.Principal, id, op string, 
 	return a, nil
 }
 func (s *Store) Account(ctx context.Context, p security.Principal, id string) (Account, error) {
-	return fetch(ctx, s.Pool, p, id, "read", false)
+	return fetch(ctx, s.pool, p, id, "read", false)
 }
 func (s *Store) CreateAccount(ctx context.Context, p security.Principal, name string, secret *string) (Account, error) {
 	if secret != nil && !security.CanField(p, entity, field, "create", true) {
 		return Account{}, ErrForbidden
 	}
-	tx, e := s.Pool.Begin(ctx)
+	tx, e := s.pool.Begin(ctx)
 	if e != nil {
 		return Account{}, e
 	}
@@ -267,7 +267,7 @@ func (s *Store) PatchAccount(ctx context.Context, p security.Principal, id strin
 	if secret != nil && !security.CanField(p, entity, field, "write", true) {
 		return ErrForbidden
 	}
-	tx, e := s.Pool.Begin(ctx)
+	tx, e := s.pool.Begin(ctx)
 	if e != nil {
 		return e
 	}
@@ -286,7 +286,7 @@ func (s *Store) PatchAccount(ctx context.Context, p security.Principal, id strin
 	return tx.Commit(ctx)
 }
 func (s *Store) DeleteAccount(ctx context.Context, p security.Principal, id string) error {
-	tx, e := s.Pool.Begin(ctx)
+	tx, e := s.pool.Begin(ctx)
 	if e != nil {
 		return e
 	}
