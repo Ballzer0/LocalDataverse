@@ -1,0 +1,48 @@
+# LocalDataverse
+
+A workspace for a local Dataverse development tool. It is a backend-only Go application with PostgreSQL, versioned golang-migrate migrations, and an OData v4–shaped API at `/api/data/v9.2/`. Use it to develop and test integrations with synthetic data; it is not Microsoft Dataverse or a drop-in replacement.
+
+## Run locally
+
+Requirements: Go 1.24.11 or later, PostgreSQL 17 (tested), and a single-tenant Entra ID app registration for the API.
+
+1. In Entra, expose a delegated API scope (for example, `user_impersonation`) and configure the API registration to issue v2 access tokens with security group object IDs in the group claim. Configure and consent a client to request this scope. An ID token, an app-only token, and a token for Microsoft Graph must not be sent to this API.
+2. Create a local database. Store configuration in your environment or a secret manager, not in Git. Run the migration and bootstrap as a database operator:
+
+   ```sh
+   export DATABASE_URL='postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/localdataverse?sslmode=disable'
+   go run ./cmd/localdataverse migrate
+   go run ./cmd/localdataverse bootstrap-admin YOUR_ENTRA_USER_OBJECT_GUID
+   ```
+
+3. Set `ENTRA_TENANT_ID` to your tenant GUID, `ENTRA_AUDIENCE` to the API app's client GUID (the v2 access-token audience), and `ENTRA_SCOPE` to the bare scope name. Start with `go run ./cmd/localdataverse serve`. The server binds to loopback on port 8080 by default. It does not enable anonymous access or include an insecure development token. If you need remote access, put an appropriately configured HTTPS reverse proxy in front; don't make PostgreSQL accessible to API callers.
+
+   ```sh
+   curl -H "Authorization: Bearer $ACCESS_TOKEN" \
+     'http://127.0.0.1:8080/api/data/v9.2/accounts?$select=name&$count=true'
+   ```
+
+## Compatibility in this revision
+
+| Area | Implemented | Not implemented |
+| --- | --- | --- |
+| Identity | Single-tenant Entra v2 delegated bearer tokens; signed group IDs; provisioned active local users | App-only auth, Microsoft Graph group-overage resolution, multi-tenancy |
+| Roles | Cumulative direct and group assignments; 8 operation names; basic, BU, descendant-BU and organization privilege depths; team inheritance and record shares in policy | Full hierarchy, access-team, miscellaneous/privacy behavior, field sharing, and Dataverse administration APIs |
+| Record and field access | User-owned Accounts data, record-scope enforcement on CRUD, separate secured-column create/read/write grants, and local System Administrator bypass of those permissions | General custom-table metadata, team-owner creation over HTTP, assignment/sharing actions, relationship operations |
+| Web API | Service document, `$metadata`, partial `WhoAmI` (UserId), GUID-key Accounts CRUD, `$select`, `$count`, `$top`, simple equality and ordering on unprotected properties | `$batch`, changesets, alt keys, upsert, ETags, server-driven paging, general OData expressions, FetchXML, `$expand`, bulk operations, actions/functions, and platform-wide entity parity |
+
+The secured example column is `secret`. It is not queryable and is omitted from unauthorized read projections. Clients cannot supply ownership or role fields. Unknown query options are rejected rather than ignored. The collection implementation is capped at a 10,000-row database scan and fails instead of silently truncating authorization results.
+
+Only a local database assignment grants System Administrator; a token's Entra app roles do not grant that role. A System Administrator still needs a valid token and an active local account. There is no HTTP bootstrap route. Provision non-admin subjects in `principals` and assign roles via `principal_roles` or `group_roles`; grant operations in `role_grants` and secured field rights in `role_field_grants`. See the migration and the PostgreSQL test fixtures for concrete examples. For real deployments, give the API a dedicated DB credential without migration/bootstrap or policy-table write privileges. This local slice is not a hardened production security boundary: it does not implement database row-level security or continuous Entra access evaluation. Entra group membership is as current as the presented access token; overage tokens fail closed.
+
+## Tests
+
+```sh
+go vet ./...
+go test -race -cover ./...
+LOCALDATAVERSE_STORE_TEST_DSN='postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/DISPOSABLE_DB?sslmode=disable' go test -race -count=1 ./...
+```
+
+Use a disposable, otherwise-empty database for integration tests; the tests run migrations and create and clean up fixtures. CI provisions PostgreSQL. The suite tests signed synthetic tokens, a privilege/depth matrix, protected column and query behavior, and real-PostgreSQL HTTP CRUD and access denial. It does not contact a live Entra tenant or compare behavior with a Dataverse sandbox.
+
+Next compatibility milestones: add a disposable Dataverse differential test harness, then metadata-driven entities and relationships, conditional writes and alternate keys, and transactional batch plus bulk verbs. Add positive and negative permission contract cases before exposing each new route.
