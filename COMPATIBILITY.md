@@ -14,6 +14,17 @@ The compatibility target is observable Dataverse Web API v9.2 behavior: data and
 | Operational and client evidence | Start from a clean Compose project, migrate an existing volume, run the full suite against isolated PostgreSQL and exercise representative client workflows without changing the requests. Run synthetic end-to-end regressions across the large schema, including concurrent requests and negative authorization cases. |
 | Human review | Follow the [audit guide](ARCHITECTURE.md), verify trust boundaries and the operation-to-privilege map, and resolve material findings before inviting migration. |
 
+## First milestone: EntityDefinitions and Attributes
+
+Treat table and attribute metadata as a migration blocker. Use one typed catalog to keep the service document, CSDL, discovery API, and eventually record routes consistent. The following are implementation and test targets, not supported features yet.
+
+1. **Discovery:** List `EntityDefinitions`, read a table or attribute by `LogicalName` or `MetadataId`, and list `/Attributes`. Test stable IDs, primary attributes, names, attribute types, labels, and required-level settings. Distinguish keyed from collection responses and verify which properties survive projection.
+2. **Query behavior:** Cover `$select`, primitive/enum/managed-property `$filter`, `$expand=Attributes(...)` with nested options, and `LabelLanguages`. Do not apply the record endpoint's paging model to metadata. Test unknown properties, nonexistent keys, and malformed options.
+3. **Derived types:** Verify concrete metadata type casts, lookup targets, numeric precision, and local and global options via `OptionSet`, `GlobalOptionSet` and `GlobalOptionSetDefinitions`. Include mismatched casts and missing definitions.
+4. **Schema changes:** Cover table and attribute management, relationship/key definition discovery, and metadata change tracking. Test discovery and mutation permissions separately. Failed changes must leave catalog and record storage consistent.
+
+Run these cases on standard-shaped and synthetic custom entities, including the large-schema fixture. Use [Microsoft's table metadata query guide](https://learn.microsoft.com/en-us/power-apps/developer/data-platform/webapi/query-metadata-web-api) to derive the cases and keep documented expectations separate from sandbox verification.
+
 Build a replayable conformance corpus that records request, status, relevant headers and canonicalized response, including database effects for writes. Generate deterministic data and normalize volatile IDs or times only where the comparison contract calls for it. Keep public documentation cases distinct from cases verified against a disposable Dataverse environment. Never use a production tenant or imply real-platform parity on the basis of self-tests alone. A comparison against a real sandbox requires separately authorized access, synthetic data and controlled cleanup.
 
 Report missing operations and behavioral mismatches as first-class test results. Before inviting a migration trial, publish the verified surface, known incompatibilities, versioned test results, and a short list of any remaining assumptions.
