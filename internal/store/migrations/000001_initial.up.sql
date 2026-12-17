@@ -1,0 +1,13 @@
+CREATE TABLE business_units(id uuid PRIMARY KEY,parent_id uuid REFERENCES business_units,CHECK(id<>parent_id));
+CREATE TABLE principals(id uuid PRIMARY KEY,business_unit uuid NOT NULL REFERENCES business_units,active bool NOT NULL DEFAULT true);
+CREATE TABLE roles(id text PRIMARY KEY,admin bool NOT NULL DEFAULT false,CHECK(NOT admin OR id='systemadministrator'));
+INSERT INTO roles(id,admin) VALUES('systemadministrator',true);
+CREATE TABLE principal_roles(principal_id uuid NOT NULL REFERENCES principals,role_id text NOT NULL REFERENCES roles,PRIMARY KEY(principal_id,role_id));
+CREATE TABLE group_roles(group_id uuid NOT NULL,role_id text NOT NULL REFERENCES roles,business_unit uuid NOT NULL REFERENCES business_units,direct_basic bool NOT NULL DEFAULT true,PRIMARY KEY(group_id,role_id,business_unit));
+CREATE TABLE role_grants(role_id text NOT NULL REFERENCES roles,entity text NOT NULL,operation text NOT NULL CHECK(operation IN ('create','read','write','delete','append','appendto','assign','share')),depth text NOT NULL CHECK(depth IN ('basic','local','deep','global')),PRIMARY KEY(role_id,entity,operation));
+CREATE TABLE role_field_grants(role_id text NOT NULL REFERENCES roles,entity text NOT NULL,field text NOT NULL,operation text NOT NULL CHECK(operation IN ('create','read','write')),PRIMARY KEY(role_id,entity,field,operation));
+CREATE TABLE accounts(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),owner_id uuid REFERENCES principals,owner_team uuid,business_unit uuid NOT NULL REFERENCES business_units,name text NOT NULL,secret text,CHECK ((owner_id IS NULL) <> (owner_team IS NULL)));
+CREATE INDEX accounts_owner ON accounts(owner_id);
+CREATE INDEX accounts_team ON accounts(owner_team);
+CREATE INDEX accounts_bu ON accounts(business_unit);
+CREATE TABLE account_shares(account_id uuid NOT NULL REFERENCES accounts ON DELETE CASCADE,grantee_id uuid NOT NULL,grantee_is_team bool NOT NULL DEFAULT false,operation text NOT NULL CHECK(operation IN ('read','write','delete','append','appendto','assign','share')),PRIMARY KEY(account_id,grantee_id,grantee_is_team,operation));
