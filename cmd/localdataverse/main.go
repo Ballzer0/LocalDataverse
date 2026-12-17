@@ -43,6 +43,24 @@ func bootstrap(ctx context.Context, db *store.Store, object string) error {
 	}
 	return tx.Commit(ctx)
 }
+
+// Standalone requests bind only to loopback. Compose explicitly opts in to an
+// IPv4 wildcard inside the container and publishes the port on host loopback.
+func listenAddr(addr string, containerBind bool) (string, error) {
+	if addr == "" {
+		return "127.0.0.1:8080", nil
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return "", errors.New("HTTP_ADDR must contain an IP address and port")
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() || containerBind && host == "0.0.0.0" {
+		return addr, nil
+	}
+	return "", errors.New("HTTP_ADDR must bind to loopback unless using the Compose container binding")
+}
+
 func run() error {
 	args := os.Args[1:]
 	if len(args) == 0 {
@@ -70,17 +88,9 @@ func run() error {
 	if e != nil {
 		return fmt.Errorf("initialize Entra verifier: %w", e)
 	}
-	addr := os.Getenv("HTTP_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:8080"
-	}
-	host, _, e := net.SplitHostPort(addr)
+	addr, e := listenAddr(os.Getenv("HTTP_ADDR"), os.Getenv("LOCALDATAVERSE_CONTAINER_BIND") == "1")
 	if e != nil {
-		return errors.New("HTTP_ADDR must be a loopback host and port")
-	}
-	parsed := net.ParseIP(host)
-	if parsed == nil || !parsed.IsLoopback() {
-		return errors.New("bind to a loopback IP; use an HTTPS reverse proxy for remote access")
+		return e
 	}
 	h := &http.Server{Addr: addr, Handler: api.New(auth, db), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 64 << 10}
 	done := make(chan error, 1)

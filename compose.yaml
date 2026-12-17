@@ -1,0 +1,73 @@
+x-app: &app
+  image: localdataverse-api:local
+  build:
+    context: .
+    target: runtime
+
+x-postgres: &postgres
+  image: postgres:17-bookworm
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+    interval: 2s
+    timeout: 3s
+    retries: 20
+
+services:
+  db:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: localdataverse
+      POSTGRES_PASSWORD: localdev-only
+      POSTGRES_DB: localdataverse
+    volumes:
+      - data:/var/lib/postgresql/data
+
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://localdataverse:localdev-only@db:5432/localdataverse?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    environment:
+      DATABASE_URL: postgres://localdataverse:localdev-only@db:5432/localdataverse?sslmode=disable
+      HTTP_ADDR: "0.0.0.0:8080"
+      LOCALDATAVERSE_CONTAINER_BIND: "1"
+      ENTRA_TENANT_ID: "${ENTRA_TENANT_ID:-}"
+      ENTRA_AUDIENCE: "${ENTRA_AUDIENCE:-}"
+      ENTRA_SCOPE: "${ENTRA_SCOPE:-user_impersonation}"
+    ports:
+      - "127.0.0.1:${LOCALDATAVERSE_PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  test-db:
+    <<: *postgres
+    profiles: [test]
+    environment:
+      POSTGRES_USER: localtest
+      POSTGRES_PASSWORD: localtest-only
+      POSTGRES_DB: localtest
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  test:
+    profiles: [test]
+    build:
+      context: .
+      target: test
+    environment:
+      LOCALDATAVERSE_STORE_TEST_DSN: postgres://localtest:localtest-only@test-db:5432/localtest?sslmode=disable
+    depends_on:
+      test-db:
+        condition: service_healthy
+
+volumes:
+  data:

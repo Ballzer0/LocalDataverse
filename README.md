@@ -2,7 +2,35 @@
 
 A workspace for a local Dataverse development tool. It is a backend-only Go application with PostgreSQL, versioned golang-migrate migrations, and an OData v4–shaped API at `/api/data/v9.2/`. Use it to develop and test integrations with synthetic data; it is not Microsoft Dataverse or a drop-in replacement.
 
-## Run locally
+## Quick start with Docker Compose
+
+Install Docker with the Compose v2 plugin. Go and PostgreSQL do not need to be installed on your host.
+
+**Run the tests first, with no Entra setup:**
+
+```sh
+docker compose run --rm --build test
+docker compose --profile test stop test-db
+```
+
+The test container runs `go vet` and the full race-enabled Go suite, including PostgreSQL-backed HTTP and authorization tests. It uses its own disposable PostgreSQL container with in-memory storage and synthetic tokens; it doesn't touch your development database. Stop `test-db` to reset it.
+
+**Run the API with Entra authentication:**
+
+1. Configure a single-tenant Entra API app and client as described below. Copy `.env.example` to `.env` and fill in `ENTRA_TENANT_ID` and `ENTRA_AUDIENCE`. Leave `ENTRA_SCOPE` at `user_impersonation` unless you picked another scope.
+2. In the repository directory, run:
+
+   ```sh
+   docker compose up --build -d
+   docker compose logs api migrate
+   docker compose run --rm api bootstrap-admin YOUR_ENTRA_USER_OBJECT_GUID
+   ```
+
+Compose waits for PostgreSQL and applies migrations before starting the API. The API is published on `127.0.0.1:8080` by default; PostgreSQL isn't published to the host. Use a delegated access token for requests. The built-in database password is for local development only. Do not deploy this Compose configuration as a public or production service.
+
+Run `docker compose down` to stop the stack and keep your data. After pulling an update, rerun `docker compose up --build -d` to rebuild and apply migrations. To discard your local database, use `docker compose down -v` (this deletes the data).
+
+## Run without Docker
 
 Requirements: Go 1.24.11 or later, PostgreSQL 17 (tested), and a single-tenant Entra ID app registration for the API.
 
@@ -23,6 +51,8 @@ Requirements: Go 1.24.11 or later, PostgreSQL 17 (tested), and a single-tenant E
    ```
 
 ## Compatibility in this revision
+
+See [migration readiness and conformance gates](COMPATIBILITY.md) for the path from this initial API to application migration.
 
 | Area | Implemented | Not implemented |
 | --- | --- | --- |

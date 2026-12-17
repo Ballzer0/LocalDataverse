@@ -4,3 +4,5 @@
 *.key
 /bin/
 /coverage.out
+
+!.env.example
