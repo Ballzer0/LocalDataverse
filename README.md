@@ -43,6 +43,6 @@ go test -race -cover ./...
 LOCALDATAVERSE_STORE_TEST_DSN='postgres://DB_USER:DB_PASSWORD@127.0.0.1:5432/DISPOSABLE_DB?sslmode=disable' go test -race -count=1 ./...
 ```
 
-Use a disposable, otherwise-empty database for integration tests; the tests run migrations and create and clean up fixtures. CI provisions PostgreSQL. The suite tests signed synthetic tokens, a privilege/depth matrix, protected column and query behavior, and real-PostgreSQL HTTP CRUD and access denial. It does not contact a live Entra tenant or compare behavior with a Dataverse sandbox.
+Use a disposable, otherwise-empty database for integration tests; the tests run migrations and create and clean up fixtures. The suite tests signed synthetic tokens, a privilege/depth matrix, protected column and query behavior, and real-PostgreSQL HTTP CRUD and access denial. It does not contact a live Entra tenant or compare behavior with a Dataverse sandbox.
 
 Next compatibility milestones: add a disposable Dataverse differential test harness, then metadata-driven entities and relationships, conditional writes and alternate keys, and transactional batch plus bulk verbs. Add positive and negative permission contract cases before exposing each new route.
