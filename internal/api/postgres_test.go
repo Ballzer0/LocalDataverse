@@ -132,7 +132,17 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !ok || table["LogicalName"] != "account" || len(table) != 3 {
 		t.Fatalf("unexpected table projection: %s", raw)
 	}
-	request("GET", meta+"("+tableID+")", "reader", "", 200)
+	_, discovered := request("GET", meta+"("+tableID+")?$select=EntitySetName", "reader", "", 200)
+	var discovery struct{ EntitySetName string }
+	if err := json.Unmarshal([]byte(discovered), &discovery); err != nil {
+		t.Fatal(err)
+	}
+	if discovery.EntitySetName == "" || !strings.HasPrefix(path, apiPath+discovery.EntitySetName+"(") {
+		t.Fatalf("discovery and record routes disagree: %s, %s", discovered, path)
+	}
+	recordURL := apiPath + discovery.EntitySetName + strings.TrimPrefix(path, apiPath+discovery.EntitySetName)
+	request("GET", recordURL, "reader", "", 200)
+
 	request("GET", keyed+"/Attributes", "reader", "", 200)
 	_, raw = request("GET", keyed+"/Attributes(LogicalName='secret')", "reader", "", 200)
 	var attr map[string]any
@@ -208,7 +218,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)
 	}
-	request("GET", path, "reader", "", 403)
+	request("GET", recordURL, "reader", "", 403)
 	request("GET", keyed+"/Attributes", "reader", "", 200)
 	request("GET", path, "unknown", "", 403)
 	request("DELETE", path, "admin", "", 204)

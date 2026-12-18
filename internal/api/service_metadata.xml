@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx"><edmx:DataServices>
+<Schema Namespace="Microsoft.Dynamics.CRM" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+<EntityType Name="account"><Key><PropertyRef Name="accountid"/></Key><Property Name="accountid" Type="Edm.Guid" Nullable="false"/><Property Name="name" Type="Edm.String" Nullable="false"/><Property Name="secret" Type="Edm.String"/></EntityType>
+<EntityType Name="MetadataBase" Abstract="true">
+  <Key><PropertyRef Name="MetadataId"/></Key>
+  <Property Name="MetadataId" Type="Edm.Guid" Nullable="false"/>
+</EntityType>
+<EntityType Name="EntityMetadata" BaseType="Microsoft.Dynamics.CRM.MetadataBase">
+  <Property Name="LogicalName" Type="Edm.String"/>
+  <Property Name="SchemaName" Type="Edm.String"/>
+  <Property Name="EntitySetName" Type="Edm.String"/>
+  <Property Name="LogicalCollectionName" Type="Edm.String"/>
+  <Property Name="PrimaryIdAttribute" Type="Edm.String"/>
+  <Property Name="PrimaryNameAttribute" Type="Edm.String"/>
+  <Property Name="OwnershipType" Type="Microsoft.Dynamics.CRM.OwnershipTypes"/>
+  <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
+  <Property Name="Description" Type="Microsoft.Dynamics.CRM.Label"/>
+  <NavigationProperty Name="Attributes" Type="Collection(Microsoft.Dynamics.CRM.AttributeMetadata)" ContainsTarget="true"/>
+</EntityType>
+<EntityType Name="AttributeMetadata" BaseType="Microsoft.Dynamics.CRM.MetadataBase">
+  <Property Name="LogicalName" Type="Edm.String"/>
+  <Property Name="SchemaName" Type="Edm.String"/>
+  <Property Name="AttributeType" Type="Microsoft.Dynamics.CRM.AttributeTypeCode"/>
+  <Property Name="IsPrimaryId" Type="Edm.Boolean"/>
+  <Property Name="IsSecured" Type="Edm.Boolean"/>
+  <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
+  <Property Name="Description" Type="Microsoft.Dynamics.CRM.Label"/>
+</EntityType>
+<EnumType Name="OwnershipTypes">
+  <Member Name="UserOwned" Value="1"/>
+  <Member Name="OrganizationOwned" Value="8"/>
+</EnumType>
+<EnumType Name="AttributeTypeCode">
+  <Member Name="String" Value="14"/>
+  <Member Name="Uniqueidentifier" Value="15"/>
+</EnumType>
+<ComplexType Name="LocalizedLabel">
+  <Property Name="Label" Type="Edm.String"/>
+  <Property Name="LanguageCode" Type="Edm.Int32" Nullable="false"/>
+</ComplexType>
+<ComplexType Name="Label">
+  <Property Name="LocalizedLabels" Type="Collection(Microsoft.Dynamics.CRM.LocalizedLabel)" Nullable="false"/>
+  <Property Name="UserLocalizedLabel" Type="Microsoft.Dynamics.CRM.LocalizedLabel"/>
+</ComplexType>
+<ComplexType Name="WhoAmIResponse"><Property Name="UserId" Type="Edm.Guid" Nullable="false"/></ComplexType>
+<Function Name="WhoAmI"><ReturnType Type="Microsoft.Dynamics.CRM.WhoAmIResponse"/></Function>
+<EntityContainer Name="Default"><EntitySet Name="accounts" EntityType="Microsoft.Dynamics.CRM.account"/>
+<EntitySet Name="EntityDefinitions" EntityType="Microsoft.Dynamics.CRM.EntityMetadata"/>
+<FunctionImport Name="WhoAmI" Function="Microsoft.Dynamics.CRM.WhoAmI"/></EntityContainer>
+</Schema></edmx:DataServices></edmx:Edmx>

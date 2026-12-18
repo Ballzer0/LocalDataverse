@@ -101,7 +101,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	path := strings.TrimPrefix(r.URL.Path, base)
-	if path == "EntityDefinitions" || strings.HasPrefix(path, "EntityDefinitions(") {
+	if path == entityDefinitionsSet || strings.HasPrefix(path, entityDefinitionsSet+"(") {
 		s.serveMetadata(w, r, path)
 		return
 	}
@@ -122,7 +122,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "WhoAmI", "WhoAmI()":
 			jsonReply(w, 200, map[string]any{"@odata.context": "$metadata#Microsoft.Dynamics.CRM.WhoAmIResponse", "UserId": p.ID})
 		default:
-			jsonReply(w, 200, map[string]any{"@odata.context": "$metadata", "value": []map[string]string{{"name": "accounts", "kind": "EntitySet", "url": "accounts"}}})
+			jsonReply(w, 200, map[string]any{"@odata.context": "$metadata", "value": serviceEntries()})
 		}
 		return
 	}
@@ -420,12 +420,3 @@ func parseQuery(raw string, item bool) (query, error) {
 	}
 	return q, nil
 }
-
-const metadata = `<?xml version="1.0" encoding="utf-8"?>
-<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx"><edmx:DataServices>
-<Schema Namespace="Microsoft.Dynamics.CRM" xmlns="http://docs.oasis-open.org/odata/ns/edm">
-<EntityType Name="account"><Key><PropertyRef Name="accountid"/></Key><Property Name="accountid" Type="Edm.Guid" Nullable="false"/><Property Name="name" Type="Edm.String" Nullable="false"/><Property Name="secret" Type="Edm.String"/></EntityType>
-<ComplexType Name="WhoAmIResponse"><Property Name="UserId" Type="Edm.Guid" Nullable="false"/></ComplexType>
-<Function Name="WhoAmI"><ReturnType Type="Microsoft.Dynamics.CRM.WhoAmIResponse"/></Function>
-<EntityContainer Name="Default"><EntitySet Name="accounts" EntityType="Microsoft.Dynamics.CRM.account"/><FunctionImport Name="WhoAmI" Function="Microsoft.Dynamics.CRM.WhoAmI"/></EntityContainer>
-</Schema></edmx:DataServices></edmx:Edmx>`

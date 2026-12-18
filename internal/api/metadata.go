@@ -118,7 +118,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		return
 	}
 	parts := strings.Split(path, "/")
-	key, ok := metadataKey(parts[0], "EntityDefinitions")
+	key, ok := metadataKey(parts[0], entityDefinitionsSet)
 	if !ok {
 		problem(w, 400, "Invalid entity metadata key.")
 		return
@@ -156,7 +156,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		problem(w, 404, "Metadata resource not found.")
 		return
 	}
-	contextURL := "$metadata#EntityDefinitions"
+	contextURL := "$metadata#" + entityDefinitionsSet
 	if len(parts) == 1 {
 		out := make([]map[string]any, 0, len(tables))
 		for _, t := range tables {

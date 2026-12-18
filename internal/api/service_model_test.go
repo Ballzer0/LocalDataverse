@@ -1,0 +1,99 @@
+package api
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/Ballzer0/LocalDataverse/internal/catalog"
+)
+
+func TestMetadataServiceModel(t *testing.T) {
+	handler := New(testVerifier{}, &testStore{}, nil)
+	root := request(t, handler, http.MethodGet, "", "reader", "")
+	csdl := request(t, handler, http.MethodGet, "$metadata", "reader", "")
+	if root.Code != 200 || csdl.Code != 200 {
+		t.Fatalf("service root %d, CSDL %d", root.Code, csdl.Code)
+	}
+	var rootDoc struct {
+		Value []struct{ Name, URL, Kind string }
+	}
+	if err := json.Unmarshal(root.Body.Bytes(), &rootDoc); err != nil {
+		t.Fatal(err)
+	}
+	type namedType struct {
+		Name string `xml:"Name,attr"`
+		Type string `xml:"Type,attr"`
+	}
+	var doc struct {
+		Schema struct {
+			Container struct {
+				Sets []struct {
+					Name string `xml:"Name,attr"`
+					Type string `xml:"EntityType,attr"`
+				} `xml:"EntitySet"`
+			} `xml:"EntityContainer"`
+			Types []struct {
+				Name       string      `xml:"Name,attr"`
+				Base       string      `xml:"BaseType,attr"`
+				Properties []namedType `xml:"Property"`
+				Navigation []namedType `xml:"NavigationProperty"`
+			} `xml:"EntityType"`
+		} `xml:"DataServices>Schema"`
+	}
+	if err := xml.Unmarshal(csdl.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	sets := map[string]string{}
+	for _, entry := range doc.Schema.Container.Sets {
+		sets[entry.Name] = entry.Type
+	}
+	if len(sets) != len(rootDoc.Value) ||
+		sets[entityDefinitionsSet] != "Microsoft.Dynamics.CRM.EntityMetadata" ||
+		sets[entity] != "Microsoft.Dynamics.CRM.account" {
+		t.Fatalf("unexpected entity sets: %#v", sets)
+	}
+	for _, entry := range rootDoc.Value {
+		if sets[entry.Name] == "" || entry.URL != entry.Name || entry.Kind != "EntitySet" {
+			t.Fatalf("service advertises an inconsistent entry: %#v", entry)
+		}
+	}
+	samples := map[string]map[string]any{
+		"EntityMetadata":    tableProperties(catalog.Table{}, 0),
+		"AttributeMetadata": attributeProperties(catalog.Attribute{}, 0),
+	}
+	modelsChecked, navChecked := 0, false
+	for _, typ := range doc.Schema.Types {
+		sample, ok := samples[typ.Name]
+		if !ok {
+			continue
+		}
+		modelsChecked++
+		names := map[string]bool{}
+		if strings.HasSuffix(typ.Base, ".MetadataBase") {
+			names["MetadataId"] = true
+		}
+		for _, field := range typ.Properties {
+			names[field.Name] = true
+		}
+		if len(names) != len(sample) {
+			t.Errorf("%s model has %d fields while JSON has %d", typ.Name, len(names), len(sample))
+		}
+		for name := range sample {
+			if !names[name] {
+				t.Errorf("%s JSON property %s is absent from CSDL", typ.Name, name)
+			}
+		}
+		for _, property := range typ.Navigation {
+			if typ.Name == "EntityMetadata" && property.Name == "Attributes" &&
+				property.Type == "Collection(Microsoft.Dynamics.CRM.AttributeMetadata)" {
+				navChecked = true
+			}
+		}
+	}
+	if modelsChecked != len(samples) || !navChecked {
+		t.Fatal("CSDL does not declare the implemented navigation and both metadata types")
+	}
+}
