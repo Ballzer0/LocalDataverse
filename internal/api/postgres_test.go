@@ -148,15 +148,55 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", meta+"(LogicalName='missing')/Attributes", "reader", "", 404)
 	request("GET", meta+"?%24expand=Attributes", "reader", "", 400)
 	t.Cleanup(func() {
+		if _, err := fixtures.Exec(ctx, "DELETE FROM catalog_attributes WHERE table_id IN (SELECT id FROM catalog_tables WHERE logical_name LIKE 'testcatalog%')"); err != nil {
+			t.Error(err)
+		}
 		if _, err := fixtures.Exec(ctx, "DELETE FROM catalog_tables WHERE logical_name LIKE 'testcatalog%'"); err != nil {
 			t.Error(err)
 		}
 	})
-	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_tables
-		SELECT gen_random_uuid(), 'testcatalog'||i, 'TestCatalog'||i, 'testcatalogs'||i, 'testid', 'name', 'UserOwned'
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
+		SELECT gen_random_uuid(), 'testcatalog'||i, 'TestCatalog'||i, 'testcatalogs'||i, 'testid', 'name', 'UserOwned', 'testlogicalcollection'||i
 		FROM generate_series(1,120) AS i`); err != nil {
 		t.Fatal(err)
 	}
+	_, raw = request("GET", meta+"(LogicalName='testcatalog1')?$select=EntitySetName,LogicalCollectionName", "reader", "", 200)
+	var custom map[string]any
+	if err := json.Unmarshal([]byte(raw), &custom); err != nil {
+		t.Fatal(err)
+	}
+	customID, ok := custom["MetadataId"].(string)
+	if !ok || custom["EntitySetName"] != "testcatalogs1" || custom["LogicalCollectionName"] != "testlogicalcollection1" {
+		t.Fatalf("incorrect custom metadata: %s", raw)
+	}
+	request("GET", meta+"("+customID+")", "reader", "", 200)
+	_, raw = request("GET", keyed+"/Attributes(LogicalName='name')?$select=DisplayName,Description", "reader", "", 200)
+	var labels struct{ DisplayName, Description metadataLabel }
+	if err := json.Unmarshal([]byte(raw), &labels); err != nil {
+		t.Fatal(err)
+	}
+	if len(labels.DisplayName.LocalizedLabels) != 2 || len(labels.Description.LocalizedLabels) != 2 ||
+		labels.DisplayName.UserLocalizedLabel == nil || labels.DisplayName.UserLocalizedLabel.LanguageCode != 1033 {
+		t.Fatalf("incorrect localized labels: %s", raw)
+	}
+	_, raw = request("GET", keyed+"/Attributes(LogicalName='name')?$select=DisplayName&LabelLanguages=1044", "reader", "", 200)
+	labels = struct{ DisplayName, Description metadataLabel }{}
+	if err := json.Unmarshal([]byte(raw), &labels); err != nil {
+		t.Fatal(err)
+	}
+	if len(labels.DisplayName.LocalizedLabels) != 1 || labels.DisplayName.LocalizedLabels[0].Label != "Kontonavn" {
+		t.Fatalf("incorrect language filter: %s", raw)
+	}
+	_, raw = request("GET", keyed+"/Attributes(LogicalName='secret')?$select=Description", "reader", "", 200)
+	labels = struct{ DisplayName, Description metadataLabel }{}
+	if err := json.Unmarshal([]byte(raw), &labels); err != nil {
+		t.Fatal(err)
+	}
+	if labels.Description.LocalizedLabels == nil || len(labels.Description.LocalizedLabels) != 0 || labels.Description.UserLocalizedLabel != nil {
+		t.Fatalf("incorrect missing label: %s", raw)
+	}
+	request("GET", meta+"?LabelLanguages=1044&LabelLanguages=1033", "reader", "", 400)
+	request("GET", meta+"?LabelLanguages=wrong", "reader", "", 400)
 	_, raw = request("GET", meta+"?$select=LogicalName", "reader", "", 200)
 	var list struct{ Value []map[string]any }
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {
@@ -169,6 +209,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(e)
 	}
 	request("GET", path, "reader", "", 403)
+	request("GET", keyed+"/Attributes", "reader", "", 200)
 	request("GET", path, "unknown", "", 403)
 	request("DELETE", path, "admin", "", 204)
 }

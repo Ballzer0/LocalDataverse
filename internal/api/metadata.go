@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/catalog"
@@ -28,24 +29,64 @@ func metadataKey(segment, set string) (string, bool) {
 	return "", false
 }
 
-func metaSelect(raw string, sample map[string]any) (map[string]bool, bool) {
-	if raw == "" {
-		return nil, true
-	}
+type metadataQuery struct {
+	selected map[string]bool
+	language int
+}
+
+func parseMetadataQuery(raw string, sample map[string]any) (metadataQuery, bool) {
+	var out metadataQuery
 	q, err := url.ParseQuery(raw)
-	if err != nil || len(q) != 1 || len(q["$select"]) != 1 {
-		return nil, false
+	if err != nil {
+		return out, false
 	}
-	out := map[string]bool{}
-	for _, k := range strings.Split(q.Get("$select"), ",") {
-		k = strings.TrimSpace(k)
-		if _, exists := sample[k]; !exists || out[k] {
-			return nil, false
+	for key, vals := range q {
+		if len(vals) != 1 {
+			return metadataQuery{}, false
 		}
-		out[k] = true
+		switch key {
+		case "$select":
+			out.selected = map[string]bool{}
+			for _, k := range strings.Split(vals[0], ",") {
+				k = strings.TrimSpace(k)
+				if _, exists := sample[k]; !exists || out.selected[k] {
+					return metadataQuery{}, false
+				}
+				out.selected[k] = true
+			}
+			out.selected["MetadataId"] = true
+		case "LabelLanguages":
+			n, err := strconv.Atoi(vals[0])
+			if err != nil || n < 1000 || n > 99999 || strconv.Itoa(n) != vals[0] {
+				return metadataQuery{}, false
+			}
+			out.language = n
+		default:
+			return metadataQuery{}, false
+		}
 	}
-	out["MetadataId"] = true
 	return out, true
+}
+
+type metadataLabel struct {
+	LocalizedLabels    []catalog.LocalizedLabel
+	UserLocalizedLabel *catalog.LocalizedLabel
+}
+
+func labelProperty(labels []catalog.LocalizedLabel, language int) metadataLabel {
+	// The emulator has no user-language settings yet; use English (US).
+	const defaultUserLanguage = 1033
+	out := metadataLabel{LocalizedLabels: make([]catalog.LocalizedLabel, 0, len(labels))}
+	for _, label := range labels {
+		if label.LanguageCode == defaultUserLanguage {
+			copy := label
+			out.UserLocalizedLabel = &copy
+		}
+		if language == 0 || label.LanguageCode == language {
+			out.LocalizedLabels = append(out.LocalizedLabels, label)
+		}
+	}
+	return out
 }
 
 func metadataProjection(row map[string]any, selected map[string]bool) map[string]any {
@@ -59,14 +100,15 @@ func metadataProjection(row map[string]any, selected map[string]bool) map[string
 	return row
 }
 
-func tableProperties(t catalog.Table) map[string]any {
+func tableProperties(t catalog.Table, language int) map[string]any {
 	return map[string]any{"MetadataId": t.ID, "LogicalName": t.LogicalName, "SchemaName": t.SchemaName,
-		"EntitySetName": t.EntitySetName, "PrimaryIdAttribute": t.PrimaryID, "PrimaryNameAttribute": t.PrimaryName, "OwnershipType": t.Ownership}
+		"EntitySetName": t.EntitySetName, "PrimaryIdAttribute": t.PrimaryID, "PrimaryNameAttribute": t.PrimaryName, "OwnershipType": t.Ownership, "LogicalCollectionName": t.LogicalCollectionName,
+		"DisplayName": labelProperty(t.DisplayName, language), "Description": labelProperty(t.Description, language)}
 }
 
-func attributeProperties(a catalog.Attribute) map[string]any {
+func attributeProperties(a catalog.Attribute, language int) map[string]any {
 	return map[string]any{"MetadataId": a.ID, "LogicalName": a.LogicalName, "SchemaName": a.SchemaName,
-		"AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured}
+		"AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured, "DisplayName": labelProperty(a.DisplayName, language), "Description": labelProperty(a.Description, language)}
 }
 
 // Called only after normal bearer authentication and active local provisioning.
@@ -82,7 +124,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		return
 	}
 	var attrKey string
-	properties := tableProperties(catalog.Table{})
+	properties := tableProperties(catalog.Table{}, 0)
 	switch {
 	case len(parts) == 1:
 	case len(parts) == 2 && key != "":
@@ -91,12 +133,12 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 			problem(w, 404, "Metadata resource not found.")
 			return
 		}
-		properties = attributeProperties(catalog.Attribute{})
+		properties = attributeProperties(catalog.Attribute{}, 0)
 	default:
 		problem(w, 404, "Metadata resource not found.")
 		return
 	}
-	selected, ok := metaSelect(r.URL.RawQuery, properties)
+	query, ok := parseMetadataQuery(r.URL.RawQuery, properties)
 	if !ok {
 		problem(w, 400, "Unsupported or invalid metadata query option.")
 		return
@@ -118,7 +160,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 	if len(parts) == 1 {
 		out := make([]map[string]any, 0, len(tables))
 		for _, t := range tables {
-			out = append(out, metadataProjection(tableProperties(t), selected))
+			out = append(out, metadataProjection(tableProperties(t, query.language), query.selected))
 		}
 		replyMetadata(w, contextURL, key != "", out)
 		return
@@ -131,7 +173,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 	}
 	out := make([]map[string]any, 0, len(attrs))
 	for _, a := range attrs {
-		out = append(out, metadataProjection(attributeProperties(a), selected))
+		out = append(out, metadataProjection(attributeProperties(a, query.language), query.selected))
 	}
 	replyMetadata(w, contextURL+"("+tableID+")/Attributes", attrKey != "", out)
 }

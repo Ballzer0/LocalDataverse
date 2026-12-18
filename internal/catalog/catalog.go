@@ -3,23 +3,32 @@ package catalog
 
 import "context"
 
+// LocalizedLabel is a versioned translation, keyed by the Dataverse LCID.
+type LocalizedLabel struct {
+	Label        string
+	LanguageCode int
+}
+
 type Table struct {
-	ID            string
-	LogicalName   string
-	SchemaName    string
-	EntitySetName string
-	PrimaryID     string
-	PrimaryName   string
-	Ownership     string
+	ID                       string
+	LogicalName              string
+	SchemaName               string
+	EntitySetName            string
+	LogicalCollectionName    string
+	PrimaryID                string
+	PrimaryName              string
+	Ownership                string
+	DisplayName, Description []LocalizedLabel
 }
 
 type Attribute struct {
-	ID          string
-	LogicalName string
-	SchemaName  string
-	Type        string
-	PrimaryID   bool
-	Secured     bool
+	ID                       string
+	LogicalName              string
+	SchemaName               string
+	Type                     string
+	PrimaryID                bool
+	Secured                  bool
+	DisplayName, Description []LocalizedLabel
 }
 
 type Reader interface {

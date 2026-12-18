@@ -16,7 +16,7 @@ The compatibility target is observable Dataverse Web API v9.2 behavior: data and
 
 ## First milestone: EntityDefinitions and Attributes
 
-Treat table and attribute metadata as a migration blocker. Use one typed catalog to keep the service document, CSDL, discovery API, and eventually record routes consistent. The following are implementation and test targets, not supported features yet.
+Treat table and attribute metadata as a migration blocker. The discovery subset now tests localized names and descriptions, missing descriptions, and distinct entity-set and logical collection names. CSDL/service-model alignment and custom record routing are still open; the discover-to-read contract does not pass end to end. Use one typed catalog to keep the service document, CSDL, discovery API, and eventually record routes consistent. The following are implementation and test targets, not supported features yet.
 
 1. **Discovery:** List `EntityDefinitions`, read a table or attribute by `LogicalName` or `MetadataId`, and list `/Attributes`. Test stable IDs, primary attributes, names, attribute types, labels, and required-level settings. Distinguish keyed from collection responses and verify which properties survive projection.
 2. **Query behavior:** Cover `$select`, primitive/enum/managed-property `$filter`, `$expand=Attributes(...)` with nested options, and `LabelLanguages`. Do not apply the record endpoint's paging model to metadata. Test unknown properties, nonexistent keys, and malformed options.
