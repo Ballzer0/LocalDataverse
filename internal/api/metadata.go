@@ -2,9 +2,7 @@ package api
 
 import (
 	"net/http"
-	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/catalog"
@@ -27,45 +25,6 @@ func metadataKey(segment, set string) (string, bool) {
 		return match[1], true
 	}
 	return "", false
-}
-
-type metadataQuery struct {
-	selected map[string]bool
-	language int
-}
-
-func parseMetadataQuery(raw string, sample map[string]any) (metadataQuery, bool) {
-	var out metadataQuery
-	q, err := url.ParseQuery(raw)
-	if err != nil {
-		return out, false
-	}
-	for key, vals := range q {
-		if len(vals) != 1 {
-			return metadataQuery{}, false
-		}
-		switch key {
-		case "$select":
-			out.selected = map[string]bool{}
-			for _, k := range strings.Split(vals[0], ",") {
-				k = strings.TrimSpace(k)
-				if _, exists := sample[k]; !exists || out.selected[k] {
-					return metadataQuery{}, false
-				}
-				out.selected[k] = true
-			}
-			out.selected["MetadataId"] = true
-		case "LabelLanguages":
-			n, err := strconv.Atoi(vals[0])
-			if err != nil || n < 1000 || n > 99999 || strconv.Itoa(n) != vals[0] {
-				return metadataQuery{}, false
-			}
-			out.language = n
-		default:
-			return metadataQuery{}, false
-		}
-	}
-	return out, true
 }
 
 type metadataLabel struct {
@@ -124,21 +83,27 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		return
 	}
 	var attrKey string
-	properties := tableProperties(catalog.Table{}, 0)
+	scope := tableCollection
 	switch {
 	case len(parts) == 1:
+		if key != "" {
+			scope = keyedTable
+		}
 	case len(parts) == 2 && key != "":
 		attrKey, ok = metadataKey(parts[1], "Attributes")
 		if !ok {
 			problem(w, 404, "Metadata resource not found.")
 			return
 		}
-		properties = attributeProperties(catalog.Attribute{}, 0)
+		scope = attributeCollection
+		if attrKey != "" {
+			scope = keyedAttribute
+		}
 	default:
 		problem(w, 404, "Metadata resource not found.")
 		return
 	}
-	query, ok := parseMetadataQuery(r.URL.RawQuery, properties)
+	query, ok := parseMetadataQuery(r.URL.RawQuery, scope)
 	if !ok {
 		problem(w, 400, "Unsupported or invalid metadata query option.")
 		return
@@ -147,7 +112,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		problem(w, 501, "Metadata catalog unavailable.")
 		return
 	}
-	tables, err := s.catalog.Tables(r.Context(), key)
+	tables, err := s.catalog.Tables(r.Context(), metadataLookup(key, query.logicalName))
 	if err != nil {
 		storeProblem(w, err)
 		return
@@ -160,22 +125,50 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 	if len(parts) == 1 {
 		out := make([]map[string]any, 0, len(tables))
 		for _, t := range tables {
-			out = append(out, metadataProjection(tableProperties(t, query.language), query.selected))
+			row := metadataProjection(tableProperties(t, query.language), query.selected)
+			if query.attributes != nil {
+				nested := *query.attributes
+				nested.language = query.language
+				attrs, err := s.metadataAttributes(r, t.ID, "", nested)
+				if err != nil {
+					storeProblem(w, err)
+					return
+				}
+				row["Attributes"] = attrs
+			}
+			out = append(out, row)
 		}
 		replyMetadata(w, contextURL, key != "", out)
 		return
 	}
 	tableID := tables[0].ID
-	attrs, err := s.catalog.Attributes(r.Context(), tableID, attrKey)
+	out, err := s.metadataAttributes(r, tableID, attrKey, query)
 	if err != nil {
 		storeProblem(w, err)
 		return
 	}
+	replyMetadata(w, contextURL+"("+tableID+")/Attributes", attrKey != "", out)
+}
+
+func metadataLookup(key, nameFilter string) string {
+	if key != "" {
+		return key
+	}
+	return nameFilter
+}
+
+func (s *server) metadataAttributes(r *http.Request, tableID, key string, query metadataQuery) ([]map[string]any, error) {
+	attrs, err := s.catalog.Attributes(r.Context(), tableID, metadataLookup(key, query.logicalName))
+	if err != nil {
+		return nil, err
+	}
 	out := make([]map[string]any, 0, len(attrs))
 	for _, a := range attrs {
-		out = append(out, metadataProjection(attributeProperties(a, query.language), query.selected))
+		if query.attributeType == "" || a.Type == query.attributeType {
+			out = append(out, metadataProjection(attributeProperties(a, query.language), query.selected))
+		}
 	}
-	replyMetadata(w, contextURL+"("+tableID+")/Attributes", attrKey != "", out)
+	return out, nil
 }
 
 func replyMetadata(w http.ResponseWriter, contextURL string, keyed bool, rows []map[string]any) {

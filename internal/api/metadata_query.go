@@ -1,0 +1,121 @@
+package api
+
+import (
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/Ballzer0/LocalDataverse/internal/catalog"
+)
+
+var (
+	logicalNameFilter   = regexp.MustCompile("^LogicalName +eq +'([a-z][a-z0-9_]*)'$")
+	attributeTypeFilter = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier)'$")
+)
+
+type metadataScope uint8
+
+const (
+	tableCollection metadataScope = iota
+	keyedTable
+	attributeCollection
+	keyedAttribute
+	expandedAttributes
+)
+
+type metadataQuery struct {
+	selected      map[string]bool
+	language      int
+	logicalName   string
+	attributeType string
+	attributes    *metadataQuery
+}
+
+// Decode only the outer query string. The inner Attribute options have already
+// been decoded and use OData's semicolon delimiter, not form encoding.
+func parseMetadataQuery(raw string, scope metadataScope) (metadataQuery, bool) {
+	return parseMetadataOptions(raw, "&", scope, true)
+}
+
+func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode bool) (metadataQuery, bool) {
+	var out metadataQuery
+	if raw == "" {
+		return out, true
+	}
+	isAttribute := scope >= attributeCollection
+	sample := tableProperties(catalog.Table{}, 0)
+	if isAttribute {
+		sample = attributeProperties(catalog.Attribute{}, 0)
+	}
+	seen := map[string]bool{}
+	for _, option := range strings.Split(raw, delimiter) {
+		key, value, ok := strings.Cut(option, "=")
+		if !ok {
+			return metadataQuery{}, false
+		}
+		if decode {
+			var err error
+			key, err = url.QueryUnescape(key)
+			if err != nil {
+				return metadataQuery{}, false
+			}
+			value, err = url.QueryUnescape(value)
+			if err != nil {
+				return metadataQuery{}, false
+			}
+		}
+		if seen[key] {
+			return metadataQuery{}, false
+		}
+		seen[key] = true
+		switch key {
+		case "$select":
+			out.selected = map[string]bool{}
+			for _, k := range strings.Split(value, ",") {
+				k = strings.TrimSpace(k)
+				if _, exists := sample[k]; !exists || out.selected[k] {
+					return metadataQuery{}, false
+				}
+				out.selected[k] = true
+			}
+			out.selected["MetadataId"] = true
+		case "LabelLanguages":
+			n, err := strconv.Atoi(value)
+			if !decode || err != nil || n < 1000 || n > 99999 || strconv.Itoa(n) != value {
+				return metadataQuery{}, false
+			}
+			out.language = n
+		case "$filter":
+			if scope == keyedTable || scope == keyedAttribute {
+				return metadataQuery{}, false
+			}
+			if m := logicalNameFilter.FindStringSubmatch(value); m != nil {
+				out.logicalName = m[1]
+			} else if m := attributeTypeFilter.FindStringSubmatch(value); isAttribute && m != nil {
+				out.attributeType = m[1]
+			} else {
+				return metadataQuery{}, false
+			}
+		case "$expand":
+			if scope != keyedTable {
+				return metadataQuery{}, false
+			}
+			var nested metadataQuery
+			if value != "Attributes" {
+				inner, ok := strings.CutPrefix(value, "Attributes(")
+				if !ok || !strings.HasSuffix(inner, ")") || len(inner) <= 1 {
+					return metadataQuery{}, false
+				}
+				nested, ok = parseMetadataOptions(strings.TrimSuffix(inner, ")"), ";", expandedAttributes, false)
+				if !ok {
+					return metadataQuery{}, false
+				}
+			}
+			out.attributes = &nested
+		default:
+			return metadataQuery{}, false
+		}
+	}
+	return out, true
+}

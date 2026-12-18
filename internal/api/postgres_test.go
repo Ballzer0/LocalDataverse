@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -207,6 +208,54 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("GET", meta+"?LabelLanguages=1044&LabelLanguages=1033", "reader", "", 400)
 	request("GET", meta+"?LabelLanguages=wrong", "reader", "", 400)
+	eqName := url.QueryEscape("LogicalName eq 'account'")
+	_, raw = request("GET", meta+"?$filter="+eqName+"&$select=LogicalName", "reader", "", 200)
+	var filtered struct{ Value []map[string]any }
+	if err := json.Unmarshal([]byte(raw), &filtered); err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered.Value) != 1 || filtered.Value[0]["MetadataId"] != tableID {
+		t.Fatalf("expected one filtered table: %s", raw)
+	}
+	_, raw = request("GET", meta+"?$filter="+url.QueryEscape("LogicalName eq 'missing'"), "reader", "", 200)
+	if !strings.Contains(raw, `"value":[]`) {
+		t.Fatalf("expected empty collection: %s", raw)
+	}
+	attrFilter := "AttributeType eq Microsoft.Dynamics.CRM.AttributeTypeCode'String'"
+	expand := url.QueryEscape("Attributes($select=LogicalName,DisplayName;$filter=" + attrFilter + ")")
+	// Accept the OData semicolon inside the option whether encoded or literal.
+	for _, option := range []string{expand, strings.ReplaceAll(expand, "%3B", ";")} {
+		_, raw = request("GET", keyed+"?$select=LogicalName&LabelLanguages=1044&$expand="+option, "reader", "", 200)
+		var expanded struct {
+			LogicalName string
+			MetadataId  string
+			Attributes  []struct {
+				LogicalName string
+				MetadataId  string
+				SchemaName  *string
+				DisplayName metadataLabel
+			}
+		}
+		if err := json.Unmarshal([]byte(raw), &expanded); err != nil {
+			t.Fatal(err)
+		}
+		if expanded.LogicalName != "account" || expanded.MetadataId != tableID || len(expanded.Attributes) != 2 ||
+			expanded.Attributes[0].LogicalName != "name" || expanded.Attributes[0].MetadataId == "" ||
+			expanded.Attributes[0].SchemaName != nil || len(expanded.Attributes[0].DisplayName.LocalizedLabels) != 1 ||
+			expanded.Attributes[0].DisplayName.LocalizedLabels[0].LanguageCode != 1044 {
+			t.Fatalf("unexpected expanded response: %s", raw)
+		}
+	}
+	_, raw = request("GET", keyed+"/Attributes?$select=LogicalName&$filter="+url.QueryEscape(attrFilter), "reader", "", 200)
+	if strings.Contains(raw, "accountid") || !strings.Contains(raw, "secret") {
+		t.Fatalf("incorrect attribute type filter: %s", raw)
+	}
+	for _, invalid := range []string{"Attributes($select=LogicalName;$select=SchemaName)", "Attributes($expand=Attributes)", "Attributes()", "Keys"} {
+		request("GET", keyed+"?$expand="+url.QueryEscape(invalid), "reader", "", 400)
+	}
+	request("GET", keyed+"?$filter="+eqName, "reader", "", 400)
+	request("GET", keyed+"?$expand="+expand, "unknown", "", 403)
+
 	_, raw = request("GET", meta+"?$select=LogicalName", "reader", "", 200)
 	var list struct{ Value []map[string]any }
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {
