@@ -15,10 +15,19 @@ const MaxCustomTop = 1000
 // A nil projection requests all supported readable properties. The primary key
 // is always included. Fields absent from the result must not be inferred.
 type CustomReader interface {
-	// CustomRecords uses a primary-key order. A top of -1 requests the
-	// complete collection and returns ErrListLimit instead of truncating.
-	CustomRecords(ctx context.Context, p security.Principal, entitySet string, selected map[string]bool, top int) ([]map[string]*string, error)
+	CustomRecords(ctx context.Context, p security.Principal, entitySet string, selected map[string]bool, request PageRequest) (RecordPage, error)
 	CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (map[string]*string, error)
+}
+
+// PageRequest is either an explicit Top (Top >= 0) or UUID keyset paging.
+type PageRequest struct {
+	Top, PageSize int
+	After         string
+}
+
+type RecordPage struct {
+	Rows      []map[string]*string
+	NextAfter string
 }
 
 // ReadModel is the discoverable subset of migration-defined record routes.

@@ -27,24 +27,26 @@ func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySe
 	if id == "" {
 		return nil, records.ErrNotFound
 	}
-	rows, err := s.readCustomRecords(ctx, p, entitySet, id, selected, -1)
+	page, err := s.readCustomRecords(ctx, p, entitySet, id, selected, records.PageRequest{})
 	if err != nil {
 		return nil, err
 	}
-	return rows[0], nil
+	return page.Rows[0], nil
 }
 
-func (s *Store) CustomRecords(ctx context.Context, p security.Principal, entitySet string, selected map[string]bool, top int) ([]map[string]*string, error) {
-	if top < -1 || top > records.MaxCustomTop {
-		return nil, records.ErrListLimit
+func (s *Store) CustomRecords(ctx context.Context, p security.Principal, entitySet string, selected map[string]bool, request records.PageRequest) (records.RecordPage, error) {
+	if request.Top < -1 || request.Top > records.MaxCustomTop ||
+		(request.Top >= 0 && request.After != "") ||
+		(request.Top < 0 && (request.PageSize < 1 || request.PageSize > records.MaxCustomTop)) {
+		return records.RecordPage{}, records.ErrListLimit
 	}
-	return s.readCustomRecords(ctx, p, entitySet, "", selected, top)
+	return s.readCustomRecords(ctx, p, entitySet, "", selected, request)
 }
 
-func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, top int) ([]map[string]*string, error) {
+func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, request records.PageRequest) (records.RecordPage, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return nil, err
+		return records.RecordPage{}, err
 	}
 	defer tx.Rollback(ctx)
 	var tableID, relation, primary, ownership string
@@ -52,37 +54,37 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		WHERE t.entity_set_name=$1`, entitySet).Scan(&tableID, &relation, &primary, &ownership)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, records.ErrNotFound
+		return records.RecordPage{}, records.ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return records.RecordPage{}, err
 	}
 	// Organization-owned is the only supported model. No fallback to broad
 	// access for a user-owned table, even when the caller is an administrator.
 	if ownership != "OrganizationOwned" {
-		return nil, records.ErrNotFound
+		return records.RecordPage{}, records.ErrNotFound
 	}
 	if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
-		return nil, records.ErrForbidden
+		return records.RecordPage{}, records.ErrForbidden
 	}
 	if !recordIdentifier.MatchString(relation) || !recordIdentifier.MatchString(primary) {
-		return nil, fmt.Errorf("invalid custom record route")
+		return records.RecordPage{}, fmt.Errorf("invalid custom record route")
 	}
 	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
 		WHERE table_id=$1::uuid ORDER BY logical_name`, tableID)
 	if err != nil {
-		return nil, err
+		return records.RecordPage{}, err
 	}
 	columns, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (c customColumn, e error) {
 		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary)
 		return
 	})
 	if err != nil {
-		return nil, err
+		return records.RecordPage{}, err
 	}
 	names, projection, err := customProjection(p, entitySet, primary, columns, selected)
 	if err != nil {
-		return nil, err
+		return records.RecordPage{}, err
 	}
 	// The relation and every column come exclusively from the migration-owned
 	// catalog, are checked and quoted, and are independent of request input.
@@ -91,14 +93,18 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	if id != "" {
 		rows, err = tx.Query(ctx, q+" WHERE "+keyColumn+"=$1::uuid LIMIT 2", id)
 	} else {
-		limit := top
-		if top < 0 {
-			limit = records.MaxCustomTop + 1
+		limit := request.Top
+		if request.Top < 0 {
+			limit = request.PageSize + 1
 		}
-		rows, err = tx.Query(ctx, q+" ORDER BY "+keyColumn+" LIMIT $1", limit)
+		if request.After == "" {
+			rows, err = tx.Query(ctx, q+" ORDER BY "+keyColumn+" LIMIT $1", limit)
+		} else {
+			rows, err = tx.Query(ctx, q+" WHERE "+keyColumn+">$2::uuid ORDER BY "+keyColumn+" LIMIT $1", limit, request.After)
+		}
 	}
 	if err != nil {
-		return nil, err
+		return records.RecordPage{}, err
 	}
 	decode := func(r pgx.CollectableRow) (map[string]*string, error) {
 		values := make([]*string, len(names))
@@ -120,25 +126,31 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		var row map[string]*string
 		row, err = pgx.CollectExactlyOneRow(rows, decode)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, records.ErrNotFound
+			return records.RecordPage{}, records.ErrNotFound
 		}
 		result = []map[string]*string{row}
 	} else {
 		result, err = pgx.CollectRows(rows, decode)
-		if len(result) > records.MaxCustomTop {
-			return nil, records.ErrListLimit
-		}
 	}
 	if err != nil {
-		return nil, err
+		return records.RecordPage{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return records.RecordPage{}, err
 	}
 	if result == nil {
 		result = []map[string]*string{}
 	}
-	return result, nil
+	page := records.RecordPage{Rows: result}
+	if id == "" && request.Top < 0 && len(result) > request.PageSize {
+		page.Rows = result[:request.PageSize]
+		last := page.Rows[request.PageSize-1][primary]
+		if last == nil {
+			return records.RecordPage{}, fmt.Errorf("null custom cursor key")
+		}
+		page.NextAfter = *last
+	}
+	return page, nil
 }
 
 func customProjection(p security.Principal, entitySet, primary string, columns []customColumn, selected map[string]bool) ([]string, []string, error) {

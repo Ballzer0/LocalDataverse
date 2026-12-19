@@ -77,7 +77,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	srv := httptest.NewServer(New(testVerifier{}, db, db))
 	defer srv.Close()
-	request := func(method, path, token, body string, want int) (http.Header, string) {
+	request := func(method, path, token, body string, want int, prefer ...string) (http.Header, string) {
 		t.Helper()
 		req, e := http.NewRequestWithContext(ctx, method, srv.URL+path, strings.NewReader(body))
 		if e != nil {
@@ -85,6 +85,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
+		for _, value := range prefer {
+			req.Header.Add("Prefer", value)
+		}
 		res, e := srv.Client().Do(req)
 		if e != nil {
 			t.Fatal(e)
@@ -670,10 +673,44 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if len(collection.Value) != 2 || collection.Value[0]["title"] != "extra-1" || collection.Value[1]["title"] != "extra-2" {
 		t.Fatalf("collection limit or order not applied: %s", raw)
 	}
-	_, raw = request("GET", customCollection, "reader", "", 501)
-	if strings.Contains(raw, `"value"`) {
-		t.Fatalf("overflow returned partial rows: %s", raw)
+	readPage := func(raw string) (rows []map[string]any, next string) {
+		t.Helper()
+		var page struct {
+			Value []map[string]any
+			Next  string `json:"@odata.nextLink"`
+		}
+		if err := json.Unmarshal([]byte(raw), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page.Value, page.Next
 	}
+	_, raw = request("GET", customCollection+"?$select=title,private", "reader", "", 200)
+	full, next := readPage(raw)
+	if len(full) != 1000 || next == "" || full[999]["title"] != "extra-1000" {
+		t.Fatal("first page did not contain exactly 1000 rows in UUID order")
+	}
+	h, raw := request("GET", next, "reader", "", 200)
+	last, again := readPage(raw)
+	if len(last) != 1 || again != "" || last[0]["title"] != "Route fixture" || last[0]["private"] != nil || h.Get("Preference-Applied") != "" {
+		t.Fatalf("continuation did not preserve projection or finish: %s", raw)
+	}
+	h, raw = request("GET", customCollection+"?$select=title", "reader", "", 200, "odata.maxpagesize=2")
+	small, smallNext := readPage(raw)
+	if len(small) != 2 || smallNext == "" || h.Get("Preference-Applied") != "odata.maxpagesize=2" {
+		t.Fatalf("page preference ignored: %s", raw)
+	}
+	h, raw = request("GET", smallNext, "reader", "", 200, "odata.maxpagesize=2")
+	second, third := readPage(raw)
+	if len(second) != 2 || third == "" || second[0]["title"] != "extra-3" || second[1]["title"] != "extra-4" || h.Get("Preference-Applied") != "odata.maxpagesize=2" {
+		t.Fatalf("incorrect second page: %s", raw)
+	}
+	request("GET", smallNext, "reader", "", 400, "odata.maxpagesize=3")
+	request("GET", customCollection+"?$top=2", "reader", "", 400, "odata.maxpagesize=2")
+	request("GET", customCollection, "reader", "", 400, "odata.maxpagesize=0")
+	request("GET", customCollection+"?$skiptoken=invalid", "reader", "", 400)
+	request("GET", strings.Replace(smallNext, "fixture_records", "different_records", 1), "reader", "", 400)
+	request("GET", smallNext+"&$top=2", "reader", "", 400)
+
 	request("GET", customRecordPath+"?$select=internal_note", "admin", "", 400)
 	request("GET", customRecordPath+"?$filter=title", "reader", "", 400)
 	request("GET", base+route.EntitySetName+"("+adminID+")", "reader", "", 404)
@@ -700,6 +737,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", recordURL, "reader", "", 403)
 	request("GET", customRecordPath, "reader", "", 403)
 	request("GET", customCollection+"?$top=2", "reader", "", 403)
+	request("GET", next, "reader", "", 403)
 	request("GET", keyed+"/Attributes", "reader", "", 200)
 	request("GET", path, "unknown", "", 403)
 	request("DELETE", path, "admin", "", 204)
