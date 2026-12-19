@@ -302,6 +302,71 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatalf("expected empty mismatched collection: %s", raw)
 	}
 
+	// Exercise logical target names, polymorphic casts, and read-only behavior.
+	if _, err := fixtures.Exec(ctx, `WITH links AS (
+		INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)
+		SELECT gen_random_uuid(),$1::uuid,label,label,kind
+		FROM (VALUES ('parent','Lookup'),('customer','Customer'),('owner','Owner')) v(label,kind)
+		RETURNING id,logical_name,attribute_type
+	)
+	INSERT INTO catalog_lookup_targets(attribute_id,attribute_type,target_table_id)
+	SELECT id,attribute_type,targets.target
+	FROM links CROSS JOIN LATERAL (
+		SELECT $2::uuid AS target WHERE logical_name IN ('parent','customer')
+		UNION ALL SELECT $1::uuid WHERE logical_name='customer'
+	) targets`, customID, tableID); err != nil {
+		t.Fatal(err)
+	}
+	customAttrs := meta + "(" + customID + ")/Attributes"
+	customerPath := customAttrs + "(LogicalName='customer')/" + lookupAttributeCast
+	_, raw = request("GET", customerPath+"?$select=Targets", "reader", "", 200)
+	var customer struct {
+		MetadataID string `json:"MetadataId"`
+		Targets    []string
+	}
+	if err := json.Unmarshal([]byte(raw), &customer); err != nil {
+		t.Fatal(err)
+	}
+	if customer.MetadataID == "" || strings.Join(customer.Targets, ",") != "account,testcatalog1" {
+		t.Fatalf("lookup targets must be catalog logical names: %s", raw)
+	}
+	request("GET", customAttrs+"("+customer.MetadataID+")/"+lookupAttributeCast, "reader", "", 200)
+	request("GET", customAttrs+"(LogicalName='label')/"+lookupAttributeCast, "reader", "", 404)
+	request("GET", customAttrs+"?$select=Targets", "reader", "", 400)
+	request("GET", customerPath, "unknown", "", 403)
+	request("PATCH", customerPath, "admin", `{"Targets":["account"]}`, 405)
+	_, raw = request("GET", customAttrs+"/"+lookupAttributeCast+"?$select=LogicalName,Targets", "reader", "", 200)
+	var lookups struct {
+		Value []struct {
+			LogicalName string
+			Targets     []string
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &lookups); err != nil {
+		t.Fatal(err)
+	}
+	if len(lookups.Value) != 3 || lookups.Value[0].LogicalName != "customer" ||
+		lookups.Value[1].LogicalName != "owner" || lookups.Value[1].Targets == nil || len(lookups.Value[1].Targets) != 0 ||
+		lookups.Value[2].LogicalName != "parent" || strings.Join(lookups.Value[2].Targets, ",") != "account" {
+		t.Fatalf("unexpected Lookup collection: %s", raw)
+	}
+	_, raw = request("GET", customAttrs+"/"+lookupAttributeCast+"?$select=LogicalName&$filter="+
+		url.QueryEscape("AttributeType eq Microsoft.Dynamics.CRM.AttributeTypeCode'Customer'"), "reader", "", 200)
+	lookups.Value = nil
+	if err := json.Unmarshal([]byte(raw), &lookups); err != nil {
+		t.Fatal(err)
+	}
+	if len(lookups.Value) != 1 || lookups.Value[0].LogicalName != "customer" {
+		t.Fatalf("Lookup cast and filter must intersect: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_lookup_targets
+		SELECT $1,'Lookup',id FROM catalog_tables WHERE logical_name='testcatalog2'`, customer.MetadataID); err == nil {
+		t.Fatal("catalog allowed a lookup target to misstate its source attribute type")
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_lookup_targets VALUES ($1,'Customer',gen_random_uuid())`, customer.MetadataID); err == nil {
+		t.Fatal("catalog allowed a lookup target to reference an unknown table")
+	}
+
 	_, raw = request("GET", meta+"?$select=LogicalName", "reader", "", 200)
 	var list struct{ Value []map[string]any }
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {

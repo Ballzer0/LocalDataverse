@@ -69,24 +69,40 @@ const (
 	crmTypeNamespace    = "Microsoft.Dynamics.CRM."
 	stringAttributeCast = crmTypeNamespace + "StringAttributeMetadata"
 	guidAttributeCast   = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
+	lookupAttributeCast = crmTypeNamespace + "LookupAttributeMetadata"
 )
 
-func attributeCastType(cast string) string {
+func supportedAttributeCast(cast string) bool {
+	return cast == stringAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast
+}
+
+func matchesAttributeCast(cast, attributeType string) bool {
 	switch cast {
+	case "":
+		return true
 	case stringAttributeCast:
-		return "String"
+		return attributeType == "String"
 	case guidAttributeCast:
-		return "Uniqueidentifier"
+		return attributeType == "Uniqueidentifier"
+	case lookupAttributeCast:
+		return attributeType == "Lookup" || attributeType == "Customer" || attributeType == "Owner"
 	default:
-		return ""
+		return false
 	}
 }
 
 func attributeProperties(a catalog.Attribute, language int, cast string) map[string]any {
 	row := map[string]any{"MetadataId": a.ID, "LogicalName": a.LogicalName, "SchemaName": a.SchemaName,
 		"AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured, "DisplayName": labelProperty(a.DisplayName, language), "Description": labelProperty(a.Description, language)}
-	if cast == stringAttributeCast {
+	switch cast {
+	case stringAttributeCast:
 		row["MaxLength"] = a.StringMaxLength
+	case lookupAttributeCast:
+		targets := a.LookupTargets
+		if targets == nil {
+			targets = []string{}
+		}
+		row["Targets"] = targets
 	}
 	return row
 }
@@ -118,7 +134,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		}
 		if len(parts) == 3 {
 			cast = parts[2]
-			if attributeCastType(cast) == "" {
+			if !supportedAttributeCast(cast) {
 				problem(w, 404, "Metadata type not found.")
 				return
 			}
@@ -196,7 +212,7 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 	}
 	out := make([]map[string]any, 0, len(attrs))
 	for _, a := range attrs {
-		if castType := attributeCastType(query.cast); castType != "" && a.Type != castType {
+		if !matchesAttributeCast(query.cast, a.Type) {
 			continue
 		}
 		if query.attributeType != "" && a.Type != query.attributeType {

@@ -11,7 +11,7 @@ import (
 
 var (
 	logicalNameFilter   = regexp.MustCompile("^LogicalName +eq +'([a-z][a-z0-9_]*)'$")
-	attributeTypeFilter = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier)'$")
+	attributeTypeFilter = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier|Lookup|Customer|Owner)'$")
 )
 
 type metadataScope uint8

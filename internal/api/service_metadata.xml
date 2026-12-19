@@ -31,11 +31,17 @@
   <Property Name="MaxLength" Type="Edm.Int32"/>
 </EntityType>
 <EntityType Name="UniqueIdentifierAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata"/>
+<EntityType Name="LookupAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
+  <Property Name="Targets" Type="Collection(Edm.String)" Nullable="false"/>
+</EntityType>
 <EnumType Name="OwnershipTypes">
   <Member Name="UserOwned" Value="1"/>
   <Member Name="OrganizationOwned" Value="8"/>
 </EnumType>
 <EnumType Name="AttributeTypeCode">
+  <Member Name="Customer" Value="1"/>
+  <Member Name="Lookup" Value="6"/>
+  <Member Name="Owner" Value="9"/>
   <Member Name="String" Value="14"/>
   <Member Name="Uniqueidentifier" Value="15"/>
 </EnumType>

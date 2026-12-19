@@ -64,6 +64,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, 0, ""),
 		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),
 		"UniqueIdentifierAttributeMetadata": attributeProperties(catalog.Attribute{}, 0, guidAttributeCast),
+		"LookupAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, lookupAttributeCast),
 	}
 	// Resolve inherited fields explicitly; derived casts must match the served model.
 	typeProperties := map[string]map[string]bool{}
@@ -71,6 +72,9 @@ func TestMetadataServiceModel(t *testing.T) {
 		props := map[string]bool{}
 		for _, field := range typ.Properties {
 			props[field.Name] = true
+			if typ.Name == "LookupAttributeMetadata" && field.Name == "Targets" && field.Type != "Collection(Edm.String)" {
+				t.Errorf("unexpected Targets CSDL type: %s", field.Type)
+			}
 		}
 		typeProperties[typ.Name] = props
 	}
@@ -83,7 +87,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		modelsChecked++
 		names := map[string]bool{}
 		expectedBase := crmTypeNamespace + "MetadataBase"
-		if typ.Name == "StringAttributeMetadata" || typ.Name == "UniqueIdentifierAttributeMetadata" {
+		if supportedAttributeCast(crmTypeNamespace + typ.Name) {
 			expectedBase = crmTypeNamespace + "AttributeMetadata"
 			for name := range typeProperties["AttributeMetadata"] {
 				names[name] = true

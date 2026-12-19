@@ -29,6 +29,7 @@ type Attribute struct {
 	PrimaryID                bool
 	Secured                  bool
 	StringMaxLength          *int32
+	LookupTargets            []string
 	DisplayName, Description []LocalizedLabel
 }
 

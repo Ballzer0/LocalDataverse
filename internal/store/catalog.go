@@ -27,8 +27,10 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 }
 
 func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.Attribute, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id::text,logical_name,schema_name,attribute_type,is_primary_id,is_secured,display_name,description,string_max_length
-		FROM catalog_attributes WHERE table_id=$1::uuid AND ($2='' OR logical_name=$2 OR id::text=$2) ORDER BY logical_name`, tableID, key)
+	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,
+			ARRAY(SELECT t.logical_name FROM catalog_lookup_targets l JOIN catalog_tables t ON t.id=l.target_table_id
+				WHERE l.attribute_id=a.id ORDER BY t.logical_name COLLATE "C")
+		FROM catalog_attributes a WHERE a.table_id=$1::uuid AND ($2='' OR a.logical_name=$2 OR a.id::text=$2) ORDER BY a.logical_name`, tableID, key)
 	if err != nil {
 		return nil, err
 	}
@@ -36,7 +38,7 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 	out := make([]catalog.Attribute, 0)
 	for rows.Next() {
 		var a catalog.Attribute
-		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength); err != nil {
+		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.LookupTargets); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
