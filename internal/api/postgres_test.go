@@ -617,6 +617,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 
 	customRecordPath := base + route.EntitySetName + "(" + routeRowID + ")"
 	request("GET", customRecordPath, "reader", "", 403) // Metadata access and Accounts privileges do not grant this read.
+	customCollection := base + route.EntitySetName
+	request("GET", customCollection, "reader", "", 403)
+	request("GET", customCollection+"?$top=0", "reader", "", 403)
 	request("GET", customRecordPath, "unknown", "", 403)
 	request("GET", base+route.LogicalCollectionName+"("+routeRowID+")", "admin", "", 404)
 	request("GET", base+"testcatalogs1("+routeRowID+")", "admin", "", 404)
@@ -634,6 +637,42 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	if len(record) != 3 || record["id"] != routeRowID || record["title"] != "Route fixture" || record["@odata.context"] != "$metadata#fixture_records/$entity" {
 		t.Fatalf("unauthorized or incorrect projection: %s", raw)
+	}
+	_, raw = request("GET", customCollection+"?$select=title,private", "reader", "", 200)
+	var collection struct {
+		Context string `json:"@odata.context"`
+		Value   []map[string]any
+	}
+	if err := json.Unmarshal([]byte(raw), &collection); err != nil {
+		t.Fatal(err)
+	}
+	if collection.Context != "$metadata#fixture_records" || len(collection.Value) != 1 || collection.Value[0]["id"] != routeRowID ||
+		collection.Value[0]["title"] != "Route fixture" || len(collection.Value[0]) != 2 {
+		t.Fatalf("unauthorized or incorrect collection: %s", raw)
+	}
+	_, raw = request("GET", customCollection+"?$top=0", "reader", "", 200)
+	if !strings.Contains(raw, `"value":[]`) {
+		t.Fatalf("expected empty result: %s", raw)
+	}
+	for _, q := range []string{"?$top=1001", "?$top=-1", "?$top=1&$top=2", "?$orderby=private", "?$select=internal_note"} {
+		request("GET", customCollection+q, "reader", "", 400)
+	}
+	request("GET", customRecordPath+"?$top=1", "reader", "", 400)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.fixture_records(id,title)
+		SELECT ('00000000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid,'extra-'||i FROM generate_series(1,1000) i`); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", customCollection+"?$top=2&$select=title", "reader", "", 200)
+	collection.Value = nil
+	if err := json.Unmarshal([]byte(raw), &collection); err != nil {
+		t.Fatal(err)
+	}
+	if len(collection.Value) != 2 || collection.Value[0]["title"] != "extra-1" || collection.Value[1]["title"] != "extra-2" {
+		t.Fatalf("collection limit or order not applied: %s", raw)
+	}
+	_, raw = request("GET", customCollection, "reader", "", 501)
+	if strings.Contains(raw, `"value"`) {
+		t.Fatalf("overflow returned partial rows: %s", raw)
 	}
 	request("GET", customRecordPath+"?$select=internal_note", "admin", "", 400)
 	request("GET", customRecordPath+"?$filter=title", "reader", "", 400)
@@ -660,6 +699,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("GET", recordURL, "reader", "", 403)
 	request("GET", customRecordPath, "reader", "", 403)
+	request("GET", customCollection+"?$top=2", "reader", "", 403)
 	request("GET", keyed+"/Attributes", "reader", "", 200)
 	request("GET", path, "unknown", "", 403)
 	request("DELETE", path, "admin", "", 204)

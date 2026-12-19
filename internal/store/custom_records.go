@@ -24,6 +24,24 @@ type customColumn struct {
 }
 
 func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (map[string]*string, error) {
+	if id == "" {
+		return nil, records.ErrNotFound
+	}
+	rows, err := s.readCustomRecords(ctx, p, entitySet, id, selected, -1)
+	if err != nil {
+		return nil, err
+	}
+	return rows[0], nil
+}
+
+func (s *Store) CustomRecords(ctx context.Context, p security.Principal, entitySet string, selected map[string]bool, top int) ([]map[string]*string, error) {
+	if top < -1 || top > records.MaxCustomTop {
+		return nil, records.ErrListLimit
+	}
+	return s.readCustomRecords(ctx, p, entitySet, "", selected, top)
+}
+
+func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, top int) ([]map[string]*string, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, err
@@ -68,13 +86,21 @@ func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySe
 	}
 	// The relation and every column come exclusively from the migration-owned
 	// catalog, are checked and quoted, and are independent of request input.
-	q := "SELECT " + strings.Join(projection, ",") + " FROM " + pgx.Identifier{"record_data", relation}.Sanitize() +
-		" WHERE " + pgx.Identifier{primary}.Sanitize() + "=$1::uuid LIMIT 2"
-	rows, err = tx.Query(ctx, q, id)
+	keyColumn := pgx.Identifier{primary}.Sanitize()
+	q := "SELECT " + strings.Join(projection, ",") + " FROM " + pgx.Identifier{"record_data", relation}.Sanitize()
+	if id != "" {
+		rows, err = tx.Query(ctx, q+" WHERE "+keyColumn+"=$1::uuid LIMIT 2", id)
+	} else {
+		limit := top
+		if top < 0 {
+			limit = records.MaxCustomTop + 1
+		}
+		rows, err = tx.Query(ctx, q+" ORDER BY "+keyColumn+" LIMIT $1", limit)
+	}
 	if err != nil {
 		return nil, err
 	}
-	record, err := pgx.CollectExactlyOneRow(rows, func(r pgx.CollectableRow) (map[string]*string, error) {
+	decode := func(r pgx.CollectableRow) (map[string]*string, error) {
 		values := make([]*string, len(names))
 		dest := make([]any, len(values))
 		for i := range values {
@@ -88,9 +114,20 @@ func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySe
 			out[name] = values[i]
 		}
 		return out, nil
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, records.ErrNotFound
+	}
+	var result []map[string]*string
+	if id != "" {
+		var row map[string]*string
+		row, err = pgx.CollectExactlyOneRow(rows, decode)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, records.ErrNotFound
+		}
+		result = []map[string]*string{row}
+	} else {
+		result, err = pgx.CollectRows(rows, decode)
+		if len(result) > records.MaxCustomTop {
+			return nil, records.ErrListLimit
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -98,7 +135,10 @@ func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySe
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return record, nil
+	if result == nil {
+		result = []map[string]*string{}
+	}
+	return result, nil
 }
 
 func customProjection(p security.Principal, entitySet, primary string, columns []customColumn, selected map[string]bool) ([]string, []string, error) {

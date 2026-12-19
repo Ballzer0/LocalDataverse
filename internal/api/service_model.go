@@ -58,9 +58,9 @@ type csdlRecordSet struct {
 	Restrictions string   `xml:",innerxml"`
 }
 
-// Custom records currently support keyed GET only, not collection reads or writes.
-const keyedOnly = `<Annotation Term="Capabilities.ReadRestrictions"><Record>
-<PropertyValue Property="Readable" Bool="false"/>
+// Custom records support reads only.
+const readOnly = `<Annotation Term="Capabilities.ReadRestrictions"><Record>
+<PropertyValue Property="Readable" Bool="true"/>
 <PropertyValue Property="ReadByKeyRestrictions"><Record><PropertyValue Property="Readable" Bool="true"/></Record></PropertyValue>
 </Record></Annotation>
 <Annotation Term="Capabilities.InsertRestrictions"><Record><PropertyValue Property="Insertable" Bool="false"/></Record></Annotation>
@@ -91,7 +91,7 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 		if err := typeEncoder.Encode(typ); err != nil {
 			return "", err
 		}
-		if err := setEncoder.Encode(csdlRecordSet{Name: set.EntitySet, Type: crmTypeNamespace + set.LogicalName, Restrictions: keyedOnly}); err != nil {
+		if err := setEncoder.Encode(csdlRecordSet{Name: set.EntitySet, Type: crmTypeNamespace + set.LogicalName, Restrictions: readOnly}); err != nil {
 			return "", err
 		}
 	}
