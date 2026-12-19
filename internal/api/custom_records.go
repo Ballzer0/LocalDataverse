@@ -22,8 +22,7 @@ var customProperty = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 var customTop = regexp.MustCompile(`^[0-9]+$`)
 
 func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, path string) {
-	reader, ok := s.records.(records.CustomReader)
-	if !ok || r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodDelete {
 		problem(w, 404, "Resource not found.")
 		return
 	}
@@ -31,6 +30,15 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	if key := customKeyedPath.FindStringSubmatch(path); key != nil && guid.MatchString(key[2]) {
 		entitySet, id = key[1], strings.ToLower(key[2])
 	} else if !customProperty.MatchString(path) {
+		problem(w, 404, "Resource not found.")
+		return
+	}
+	if r.Method == http.MethodDelete {
+		s.deleteCustomRecord(w, r, p, entitySet, id)
+		return
+	}
+	reader, ok := s.records.(records.CustomReader)
+	if !ok {
 		problem(w, 404, "Resource not found.")
 		return
 	}
@@ -235,4 +243,21 @@ func customPagePreference(headers []string) (int, bool, bool) {
 		}
 	}
 	return size, found, true
+}
+
+func (s *server) deleteCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string) {
+	deleter, ok := s.records.(records.CustomDeleter)
+	if id == "" || !ok {
+		problem(w, 404, "Resource not found.")
+		return
+	}
+	if r.URL.RawQuery != "" || r.ContentLength != 0 {
+		problem(w, 400, "Delete takes no query options or request body.")
+		return
+	}
+	if err := deleter.DeleteCustomRecord(r.Context(), p, entitySet, id); err != nil {
+		operationProblem(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

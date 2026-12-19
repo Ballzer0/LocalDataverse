@@ -22,6 +22,11 @@ type CustomReader interface {
 	CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (map[string]*string, error)
 }
 
+// CustomDeleter deletes one GUID-keyed record on a migration-enabled route.
+type CustomDeleter interface {
+	DeleteCustomRecord(context.Context, security.Principal, string, string) error
+}
+
 // PageRequest is either an explicit Top (Top >= 0) or UUID keyset paging.
 type PageRequest struct {
 	Top, PageSize int
@@ -56,6 +61,7 @@ type ReadModel interface {
 type ReadSet struct {
 	EntitySet, LogicalName, PrimaryKey string
 	Properties                         []ReadProperty
+	Deletable                          bool
 }
 
 type ReadProperty struct {

@@ -28,7 +28,7 @@ BEGIN
    INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id,is_secured)
      SELECT ('ab000004-0000-4000-8000-'||lpad((3*i+seq)::text,12,'0'))::uuid,tid,c,c,k,c='id',c='private'
      FROM (VALUES ('id','Uniqueidentifier',0),('title','String',1),('private','String',2)) v(c,k,seq);
-   INSERT INTO catalog_record_routes VALUES(tid,physical);
+   INSERT INTO catalog_record_routes(table_id,relation_name) VALUES(tid,physical);
    IF i % 2 = 0 THEN
      INSERT INTO role_grants VALUES('scale-reader',set_name,'read','global');
    END IF;

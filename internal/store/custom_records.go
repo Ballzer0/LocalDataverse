@@ -15,6 +15,7 @@ import (
 
 var _ records.CustomReader = (*Store)(nil)
 var _ records.ReadModel = (*Store)(nil)
+var _ records.CustomDeleter = (*Store)(nil)
 
 var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
@@ -49,27 +50,11 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		return records.RecordPage{}, err
 	}
 	defer tx.Rollback(ctx)
-	var tableID, relation, primary, ownership string
-	err = tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership
-		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&tableID, &relation, &primary, &ownership)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return records.RecordPage{}, records.ErrNotFound
-	}
+	route, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
 	if err != nil {
 		return records.RecordPage{}, err
 	}
-	// Organization-owned is the only supported model. No fallback to broad
-	// access for a user-owned table, even when the caller is an administrator.
-	if ownership != "OrganizationOwned" {
-		return records.RecordPage{}, records.ErrNotFound
-	}
-	if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
-		return records.RecordPage{}, records.ErrForbidden
-	}
-	if !recordIdentifier.MatchString(relation) || !recordIdentifier.MatchString(primary) {
-		return records.RecordPage{}, fmt.Errorf("invalid custom record route")
-	}
+	tableID, relation, primary := route.tableID, route.relation, route.primary
 	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
 		WHERE table_id=$1::uuid ORDER BY logical_name`, tableID)
 	if err != nil {
@@ -168,6 +153,74 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	return page, nil
 }
 
+type customRoute struct {
+	tableID, relation, primary string
+}
+
+func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string) (customRoute, error) {
+	var route customRoute
+	var ownership string
+	var allowDelete bool
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete
+		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
+		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return customRoute{}, records.ErrNotFound
+	}
+	if err != nil {
+		return customRoute{}, err
+	}
+	if ownership != "OrganizationOwned" || (op != "read" && (op != "delete" || !allowDelete)) {
+		return customRoute{}, records.ErrNotFound
+	}
+	if !security.Can(p, entitySet, op, security.Record{OrganizationOwned: true}) {
+		return customRoute{}, records.ErrForbidden
+	}
+	if !recordIdentifier.MatchString(route.relation) || !recordIdentifier.MatchString(route.primary) {
+		return customRoute{}, fmt.Errorf("invalid custom record route")
+	}
+	return route, nil
+}
+
+func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string) error {
+	if id == "" {
+		return records.ErrNotFound
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	route, err := loadCustomRoute(ctx, tx, p, entitySet, "delete")
+	if err != nil {
+		return err
+	}
+	var key customColumn
+	err = tx.QueryRow(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
+	WHERE table_id=$1::uuid AND logical_name=$2`, route.tableID, route.primary).
+		Scan(&key.name, &key.kind, &key.secured, &key.primary)
+	if err != nil {
+		return err
+	}
+	if !key.validPrimary() {
+		return fmt.Errorf("invalid custom record primary key")
+	}
+	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
+	column := pgx.Identifier{route.primary}.Sanitize()
+	tag, err := tx.Exec(ctx, "DELETE FROM "+relation+" WHERE "+column+"=$1::uuid", id)
+	if err != nil {
+		return err
+	}
+	switch tag.RowsAffected() {
+	case 0:
+		return records.ErrNotFound
+	case 1:
+		return tx.Commit(ctx)
+	default:
+		return fmt.Errorf("custom record deletion did not affect exactly one row")
+	}
+}
+
 // Filtering on a field can disclose its contents through row membership,
 // even when projection omits it. Apply the same read privilege to predicates.
 func customFilterCondition(p security.Principal, entitySet string, columns []customColumn, filter records.EqualityFilter) (string, string, error) {
@@ -231,7 +284,7 @@ func (c customColumn) validPrimary() bool {
 }
 
 func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
-	rows, err := s.pool.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,
+	rows, err := s.pool.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,
 		COALESCE(a.logical_name,''),COALESCE(a.attribute_type,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false)
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
@@ -251,13 +304,14 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 	}
 	for rows.Next() {
 		var set, logical, key string
+		var deletable bool
 		var column customColumn
-		if err := rows.Scan(&set, &logical, &key, &column.name, &column.kind, &column.secured, &column.primary); err != nil {
+		if err := rows.Scan(&set, &logical, &key, &deletable, &column.name, &column.kind, &column.secured, &column.primary); err != nil {
 			return nil, err
 		}
 		if current.EntitySet != set {
 			flush()
-			current = records.ReadSet{EntitySet: set, LogicalName: logical, PrimaryKey: key}
+			current = records.ReadSet{EntitySet: set, LogicalName: logical, PrimaryKey: key, Deletable: deletable}
 			validKey = false
 		}
 		if supportedCustomColumn(column) {

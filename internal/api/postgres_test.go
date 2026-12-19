@@ -545,7 +545,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		`UPDATE catalog_attributes SET display_name='[{"Label":"Title","LanguageCode":1033},{"Label":"Tittel","LanguageCode":1044}]',
 			description='[{"Label":"Record title","LanguageCode":1033},{"Label":"Posttittel","LanguageCode":1044}]'
 			WHERE table_id='` + routeTableID + `' AND logical_name='title'`,
-		`INSERT INTO catalog_record_routes VALUES ('` + routeTableID + `','fixture_records')`,
+		`INSERT INTO catalog_record_routes(table_id,relation_name) VALUES ('` + routeTableID + `','fixture_records')`,
 	} {
 		if _, err := fixtures.Exec(ctx, q); err != nil {
 			t.Fatal(err)
@@ -784,6 +784,41 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !strings.Contains(raw, "Route fixture") {
 		t.Fatalf("unsupported mutation changed the record: %s", raw)
 	}
+
+	const secondCustomID = "28596acc-1c8f-441f-b1e6-c90233888712"
+	deleteURL := customCollection + "(" + secondCustomID + ")"
+	if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.fixture_records(id,title) VALUES ($1,'Delete fixture')`, secondCustomID); err != nil {
+		t.Fatal(err)
+	}
+	request("DELETE", deleteURL, "admin", "", 404) // Reads alone must not opt into writes.
+	request("GET", deleteURL, "admin", "", 200)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_delete=true WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	if !strings.Contains(raw, `Property="Deletable" Bool="true"`) {
+		t.Fatal("CSDL did not advertise the enabled operation")
+	}
+	request("DELETE", deleteURL, "reader", "", 403) // Existing global read is insufficient.
+	request("GET", deleteURL, "reader", "", 200)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','delete','basic')`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("DELETE", deleteURL, "reader", "", 403)
+	if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity='fixture_records' AND operation='delete'`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("DELETE", customCollection, "reader", "", 404)
+	request("DELETE", deleteURL+"?$select=title", "reader", "", 400)
+	request("DELETE", deleteURL, "reader", `{"title":"unexpected"}`, 400)
+	request("GET", deleteURL, "reader", "", 200)
+	_, raw = request("DELETE", deleteURL, "reader", "", 204)
+	if raw != "" {
+		t.Fatalf("DELETE returned a body: %s", raw)
+	}
+	request("GET", deleteURL, "admin", "", 404)
+	request("DELETE", deleteURL, "admin", "", 404)
+	request("GET", customRecordPath, "admin", "", 200)
 
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)
