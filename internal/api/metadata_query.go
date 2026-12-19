@@ -26,14 +26,13 @@ const (
 )
 
 type metadataQuery struct {
-	selected          map[string]bool
-	cast              string
-	language          int
-	logicalName       string
-	attributeType     string
-	attributes        *metadataQuery
-	expandLocalChoice bool
-	choiceOptionsOnly bool
+	selected      map[string]bool
+	cast          string
+	language      int
+	logicalName   string
+	attributeType string
+	attributes    *metadataQuery
+	choiceExpands map[string]bool // true requests only Options and the key
 }
 
 // Decode only the outer query string. The inner Attribute options have already
@@ -104,9 +103,11 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				return metadataQuery{}, false
 			}
 		case "$expand":
-			if isAttribute && cast == picklistAttributeCast && (value == "OptionSet" || value == "OptionSet($select=Options)") {
-				out.expandLocalChoice = true
-				out.choiceOptionsOnly = value != "OptionSet"
+			if isAttribute && cast == picklistAttributeCast {
+				out.choiceExpands, ok = parseChoiceExpands(value)
+				if !ok {
+					return metadataQuery{}, false
+				}
 				continue
 			}
 			if scope != keyedTable {
@@ -127,6 +128,22 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 		default:
 			return metadataQuery{}, false
 		}
+	}
+	return out, true
+}
+
+func parseChoiceExpands(value string) (map[string]bool, bool) {
+	out := map[string]bool{}
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		name := strings.TrimSuffix(item, "($select=Options)")
+		if name != "OptionSet" && name != "GlobalOptionSet" {
+			return nil, false
+		}
+		if _, duplicate := out[name]; duplicate {
+			return nil, false
+		}
+		out[name] = name != item
 	}
 	return out, true
 }

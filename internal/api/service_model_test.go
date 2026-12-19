@@ -82,11 +82,12 @@ func TestMetadataServiceModel(t *testing.T) {
 		typeProperties[typ.Name] = props
 	}
 	modelsChecked, navChecked := 0, false
-	choiceNavChecked := false
+	choiceNavChecked, globalNavChecked := false, false
 	for _, typ := range doc.Schema.Types {
 		if typ.Name == "EnumAttributeMetadata" && typ.Base == crmTypeNamespace+"AttributeMetadata" {
 			for _, n := range typ.Navigation {
 				choiceNavChecked = choiceNavChecked || (n.Name == "OptionSet" && n.Type == crmTypeNamespace+"OptionSetMetadata")
+				globalNavChecked = globalNavChecked || (n.Name == "GlobalOptionSet" && n.Type == crmTypeNamespace+"OptionSetMetadata")
 			}
 		}
 		sample, ok := samples[typ.Name]
@@ -133,7 +134,7 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 		}
 	}
-	if modelsChecked != len(samples) || !navChecked || !choiceNavChecked {
+	if modelsChecked != len(samples) || !navChecked || !choiceNavChecked || !globalNavChecked {
 		t.Fatal("CSDL does not declare the implemented navigation and all metadata types")
 	}
 }

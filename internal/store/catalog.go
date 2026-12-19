@@ -30,8 +30,9 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,
 			ARRAY(SELECT t.logical_name FROM catalog_lookup_targets l JOIN catalog_tables t ON t.id=l.target_table_id
 				WHERE l.attribute_id=a.id ORDER BY t.logical_name COLLATE "C"),
-			CASE WHEN c.id IS NOT NULL THEN `+choiceJSON+` END
-		FROM catalog_attributes a LEFT JOIN catalog_choices c ON c.attribute_id=a.id WHERE a.table_id=$1::uuid AND ($2='' OR a.logical_name=$2 OR a.id::text=$2) ORDER BY a.logical_name`, tableID, key)
+			(SELECT `+choiceJSON+` FROM catalog_choices c WHERE c.attribute_id=a.id),
+			(SELECT `+choiceJSON+` FROM catalog_choices c WHERE c.id=a.global_choice_id)
+		FROM catalog_attributes a WHERE a.table_id=$1::uuid AND ($2='' OR a.logical_name=$2 OR a.id::text=$2) ORDER BY a.logical_name`, tableID, key)
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +40,7 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 	out := make([]catalog.Attribute, 0)
 	for rows.Next() {
 		var a catalog.Attribute
-		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.LookupTargets, &a.LocalChoice); err != nil {
+		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

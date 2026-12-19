@@ -36,6 +36,7 @@
 </EntityType>
 <EntityType Name="EnumAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata" Abstract="true">
   <NavigationProperty Name="OptionSet" Type="Microsoft.Dynamics.CRM.OptionSetMetadata" ContainsTarget="true"/>
+  <NavigationProperty Name="GlobalOptionSet" Type="Microsoft.Dynamics.CRM.OptionSetMetadata"/>
 </EntityType>
 <EntityType Name="PicklistAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.EnumAttributeMetadata"/>
 <EntityType Name="OptionSetMetadataBase" BaseType="Microsoft.Dynamics.CRM.MetadataBase" Abstract="true">

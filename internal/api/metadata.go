@@ -222,12 +222,16 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 			continue
 		}
 		row := metadataProjection(attributeProperties(a, query.language, query.cast), query.selected)
-		if query.expandLocalChoice {
-			choice := choiceProperties(a.LocalChoice, query.language, true)
-			if choice != nil && query.choiceOptionsOnly {
+		for name, optionsOnly := range query.choiceExpands {
+			definition := a.LocalChoice
+			if name == "GlobalOptionSet" {
+				definition = a.GlobalChoice
+			}
+			choice := choiceProperties(definition, query.language, true)
+			if choice != nil && optionsOnly {
 				choice = metadataProjection(choice, map[string]bool{"MetadataId": true, "Options": true})
 			}
-			row["OptionSet"] = choice
+			row[name] = choice
 		}
 		out = append(out, row)
 	}

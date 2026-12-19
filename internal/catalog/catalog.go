@@ -43,6 +43,7 @@ type Attribute struct {
 	StringMaxLength          *int32
 	LookupTargets            []string
 	LocalChoice              *ChoiceSet
+	GlobalChoice             *ChoiceSet
 	DisplayName, Description []LocalizedLabel
 }
 

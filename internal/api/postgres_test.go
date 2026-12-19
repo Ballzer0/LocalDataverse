@@ -425,6 +425,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 
 	const globalID = "28596acc-1c8f-441f-b1e6-c90233888663"
 	t.Cleanup(func() {
+		if _, err := fixtures.Exec(ctx, "UPDATE catalog_attributes SET global_choice_id=NULL WHERE global_choice_id=$1", globalID); err != nil {
+			t.Error(err)
+		}
 		if _, err := fixtures.Exec(ctx, "DELETE FROM catalog_choices WHERE id=$1", globalID); err != nil {
 			t.Error(err)
 		}
@@ -456,6 +459,55 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", globalSetPath+"()", "reader", "", 400)
 	request("GET", globalPath, "unknown", "", 403)
 	request("PATCH", globalPath, "admin", `{"Name":"changed"}`, 405)
+
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET global_choice_id=$1
+		WHERE table_id=$2 AND logical_name='unconfigured'`, globalID, customID); err != nil {
+		t.Fatal(err)
+	}
+	globalAttr := customAttrs + "(LogicalName='unconfigured')/" + picklistAttributeCast
+	_, raw = request("GET", globalAttr+"?$expand=OptionSet,GlobalOptionSet&LabelLanguages=1044", "reader", "", 200)
+	var expandedChoice struct {
+		OptionSet       *json.RawMessage
+		GlobalOptionSet *struct {
+			ID       string `json:"MetadataId"`
+			IsGlobal bool
+			Options  []struct {
+				Value int
+				Label metadataLabel
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &expandedChoice); err != nil {
+		t.Fatal(err)
+	}
+	g := expandedChoice.GlobalOptionSet
+	if expandedChoice.OptionSet != nil || g == nil || g.ID != globalID || !g.IsGlobal ||
+		len(g.Options) != 1 || g.Options[0].Value != 100 || len(g.Options[0].Label.LocalizedLabels) != 1 ||
+		g.Options[0].Label.LocalizedLabels[0].Label != "Grønn" {
+		t.Fatalf("unexpected expanded global choice: %s", raw)
+	}
+	_, raw = request("GET", picklist+"?$expand=GlobalOptionSet,OptionSet($select=Options)", "reader", "", 200)
+	if !strings.Contains(raw, `"GlobalOptionSet":null`) || !strings.Contains(raw, choiceID) || strings.Contains(raw, `"IsGlobal"`) {
+		t.Fatalf("local choice must retain its own option set: %s", raw)
+	}
+	_, raw = request("GET", customAttrs+"/"+picklistAttributeCast+"?$expand=GlobalOptionSet($select=Options)", "reader", "", 200)
+	if !strings.Contains(raw, globalID) || !strings.Contains(raw, `"GlobalOptionSet":null`) || strings.Contains(raw, `"IsGlobal"`) {
+		t.Fatalf("unexpected collection expansion: %s", raw)
+	}
+	request("GET", globalAttr+"?$expand=OptionSet,OptionSet", "reader", "", 400)
+	request("GET", globalAttr+"?$expand=GlobalOptionSet($select=Unknown)", "reader", "", 400)
+	request("GET", globalAttr+"?$expand=GlobalOptionSet", "unknown", "", 403)
+	request("PATCH", globalAttr, "admin", `{"GlobalOptionSet":null}`, 405)
+	for _, invalid := range []struct{ choiceID, attr string }{
+		{choiceID, "unconfigured"}, // A local choice cannot be shared.
+		{globalID, "colour"},       // A local and global choice cannot coexist.
+		{globalID, "label"},        // Only Picklist attributes can reference a choice.
+	} {
+		if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET global_choice_id=$1
+			WHERE table_id=$2 AND logical_name=$3`, invalid.choiceID, customID, invalid.attr); err == nil {
+			t.Fatalf("database accepted invalid choice link for %s", invalid.attr)
+		}
+	}
 
 	_, raw = request("GET", meta+"?$select=LogicalName", "reader", "", 200)
 	var list struct{ Value []map[string]any }
