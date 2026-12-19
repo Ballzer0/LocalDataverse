@@ -223,7 +223,7 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 		}
 		row := metadataProjection(attributeProperties(a, query.language, query.cast), query.selected)
 		if query.expandLocalChoice {
-			choice := localChoiceProperties(a.LocalChoice, query.language)
+			choice := choiceProperties(a.LocalChoice, query.language, true)
 			if choice != nil && query.choiceOptionsOnly {
 				choice = metadataProjection(choice, map[string]bool{"MetadataId": true, "Options": true})
 			}
@@ -234,9 +234,13 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 	return out, nil
 }
 
-func localChoiceProperties(c *catalog.LocalChoice, language int) map[string]any {
+func choiceProperties(c *catalog.ChoiceSet, language int, concrete bool) map[string]any {
 	if c == nil {
 		return nil
+	}
+	row := map[string]any{"MetadataId": c.ID, "Name": c.Name, "IsGlobal": c.IsGlobal, "OptionSetType": "Picklist"}
+	if !concrete {
+		return row
 	}
 	type option struct {
 		Value int32
@@ -246,7 +250,8 @@ func localChoiceProperties(c *catalog.LocalChoice, language int) map[string]any 
 	for _, o := range c.Options {
 		options = append(options, option{Value: o.Value, Label: labelProperty(o.Label, language)})
 	}
-	return map[string]any{"MetadataId": c.ID, "Name": c.Name, "IsGlobal": false, "OptionSetType": "Picklist", "Options": options}
+	row["Options"] = options
+	return row
 }
 
 func replyMetadata(w http.ResponseWriter, contextURL string, keyed bool, rows []map[string]any) {

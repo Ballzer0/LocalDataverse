@@ -373,11 +373,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		SELECT gen_random_uuid(),$1::uuid,n,n,'Picklist' FROM (VALUES ('colour'),('unconfigured')) v(n)
 		RETURNING id,logical_name
 	), choice AS (
-		INSERT INTO catalog_local_choices(id,attribute_id,name)
+		INSERT INTO catalog_choices(id,attribute_id,name)
 		SELECT $2::uuid,id,'test_colours' FROM attrs WHERE logical_name='colour'
 		RETURNING id
 	)
-	INSERT INTO catalog_local_choice_options(choice_id,value,position,label)
+	INSERT INTO catalog_choice_options(choice_id,value,position,label)
 	SELECT id,value,position,label FROM choice CROSS JOIN (VALUES
 		(10,1,'[{"Label":"Blue","LanguageCode":1033}]'::jsonb),
 		(40,0,'[{"Label":"Red","LanguageCode":1033},{"Label":"Rød","LanguageCode":1044}]'::jsonb)
@@ -422,6 +422,40 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", picklist+"?$expand=OptionSet", "unknown", "", 403)
 	request("PATCH", picklist, "admin", `{"OptionSet":null}`, 405)
 	request("GET", customAttrs+"(LogicalName='label')/"+picklistAttributeCast, "reader", "", 404)
+
+	const globalID = "28596acc-1c8f-441f-b1e6-c90233888663"
+	t.Cleanup(func() {
+		if _, err := fixtures.Exec(ctx, "DELETE FROM catalog_choices WHERE id=$1", globalID); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := fixtures.Exec(ctx, `WITH choice AS (
+		INSERT INTO catalog_choices (id,name) VALUES ($1,'test_global_colours') RETURNING id
+	) INSERT INTO catalog_choice_options (choice_id,value,position,label)
+	SELECT id,100,0,'[{"Label":"Green","LanguageCode":1033},{"Label":"Grønn","LanguageCode":1044}]'::jsonb FROM choice`, globalID); err != nil {
+		t.Fatal(err)
+	}
+	globalSetPath := base + globalChoicesSet
+	globalPath := globalSetPath + "(Name='test_global_colours')"
+	_, raw = request("GET", globalPath, "reader", "", 200)
+	if !strings.Contains(raw, globalID) || !strings.Contains(raw, `"IsGlobal":true`) || strings.Contains(raw, `"Options"`) {
+		t.Fatalf("unexpected base global choice: %s", raw)
+	}
+	_, raw = request("GET", globalSetPath+"("+globalID+")/"+optionSetCast+"?$select=Options&LabelLanguages=1044", "reader", "", 200)
+	if !strings.Contains(raw, globalID) || !strings.Contains(raw, `"Label":"Grønn"`) || !strings.Contains(raw, `"Value":100`) || strings.Contains(raw, `"IsGlobal"`) {
+		t.Fatalf("unexpected concrete global choice projection: %s", raw)
+	}
+	_, raw = request("GET", globalSetPath+"/"+optionSetCast, "reader", "", 200)
+	if !strings.Contains(raw, globalID) || strings.Contains(raw, choiceID) {
+		t.Fatalf("global collection included local choice or omitted global choice: %s", raw)
+	}
+	request("GET", globalSetPath+"("+choiceID+")", "reader", "", 404)
+	request("GET", globalPath+"?$select=Options", "reader", "", 400)
+	request("GET", globalPath+"/Microsoft.Dynamics.CRM.BooleanOptionSetMetadata", "reader", "", 404)
+	request("GET", globalSetPath+"(Name='unknown')", "reader", "", 404)
+	request("GET", globalSetPath+"()", "reader", "", 400)
+	request("GET", globalPath, "unknown", "", 403)
+	request("PATCH", globalPath, "admin", `{"Name":"changed"}`, 405)
 
 	_, raw = request("GET", meta+"?$select=LogicalName", "reader", "", 200)
 	var list struct{ Value []map[string]any }

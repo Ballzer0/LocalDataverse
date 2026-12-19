@@ -105,6 +105,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveMetadata(w, r, path)
 		return
 	}
+	if path == globalChoicesSet || strings.HasPrefix(path, globalChoicesSet+"(") || strings.HasPrefix(path, globalChoicesSet+"/") {
+		s.serveGlobalChoices(w, r, path)
+		return
+	}
 	switch path {
 	case "", "$metadata", "WhoAmI", "WhoAmI()":
 		if r.Method != http.MethodGet {

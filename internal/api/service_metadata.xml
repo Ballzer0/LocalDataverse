@@ -38,10 +38,12 @@
   <NavigationProperty Name="OptionSet" Type="Microsoft.Dynamics.CRM.OptionSetMetadata" ContainsTarget="true"/>
 </EntityType>
 <EntityType Name="PicklistAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.EnumAttributeMetadata"/>
-<EntityType Name="OptionSetMetadata" BaseType="Microsoft.Dynamics.CRM.MetadataBase">
+<EntityType Name="OptionSetMetadataBase" BaseType="Microsoft.Dynamics.CRM.MetadataBase" Abstract="true">
   <Property Name="Name" Type="Edm.String"/>
   <Property Name="IsGlobal" Type="Edm.Boolean" Nullable="false"/>
   <Property Name="OptionSetType" Type="Microsoft.Dynamics.CRM.OptionSetType" Nullable="false"/>
+</EntityType>
+<EntityType Name="OptionSetMetadata" BaseType="Microsoft.Dynamics.CRM.OptionSetMetadataBase">
   <Property Name="Options" Type="Collection(Microsoft.Dynamics.CRM.OptionMetadata)" Nullable="false"/>
 </EntityType>
 <ComplexType Name="OptionMetadata">
@@ -73,5 +75,6 @@
 <Function Name="WhoAmI"><ReturnType Type="Microsoft.Dynamics.CRM.WhoAmIResponse"/></Function>
 <EntityContainer Name="Default"><EntitySet Name="accounts" EntityType="Microsoft.Dynamics.CRM.account"/>
 <EntitySet Name="EntityDefinitions" EntityType="Microsoft.Dynamics.CRM.EntityMetadata"/>
+<EntitySet Name="GlobalOptionSetDefinitions" EntityType="Microsoft.Dynamics.CRM.OptionSetMetadataBase"/>
 <FunctionImport Name="WhoAmI" Function="Microsoft.Dynamics.CRM.WhoAmI"/></EntityContainer>
 </Schema></edmx:DataServices></edmx:Edmx>

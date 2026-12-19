@@ -51,6 +51,7 @@ func TestMetadataServiceModel(t *testing.T) {
 	}
 	if len(sets) != len(rootDoc.Value) ||
 		sets[entityDefinitionsSet] != "Microsoft.Dynamics.CRM.EntityMetadata" ||
+		sets[globalChoicesSet] != "Microsoft.Dynamics.CRM.OptionSetMetadataBase" ||
 		sets[entity] != "Microsoft.Dynamics.CRM.account" {
 		t.Fatalf("unexpected entity sets: %#v", sets)
 	}
@@ -65,7 +66,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),
 		"UniqueIdentifierAttributeMetadata": attributeProperties(catalog.Attribute{}, 0, guidAttributeCast),
 		"PicklistAttributeMetadata":         attributeProperties(catalog.Attribute{}, 0, picklistAttributeCast),
-		"OptionSetMetadata":                 localChoiceProperties(&catalog.LocalChoice{}, 0),
+		"OptionSetMetadata":                 choiceProperties(&catalog.ChoiceSet{}, 0, true),
 		"LookupAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, lookupAttributeCast),
 	}
 	// Resolve inherited fields explicitly; derived casts must match the served model.
@@ -103,6 +104,12 @@ func TestMetadataServiceModel(t *testing.T) {
 		}
 		if typ.Name == "PicklistAttributeMetadata" {
 			expectedBase = crmTypeNamespace + "EnumAttributeMetadata"
+		}
+		if typ.Name == "OptionSetMetadata" {
+			expectedBase = crmTypeNamespace + "OptionSetMetadataBase"
+			for name := range typeProperties["OptionSetMetadataBase"] {
+				names[name] = true
+			}
 		}
 		if typ.Base != expectedBase {
 			t.Errorf("%s base type = %q, want %q", typ.Name, typ.Base, expectedBase)

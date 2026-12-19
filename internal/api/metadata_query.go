@@ -22,6 +22,7 @@ const (
 	attributeCollection
 	keyedAttribute
 	expandedAttributes
+	globalChoices
 )
 
 type metadataQuery struct {
@@ -46,10 +47,12 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 	if raw == "" {
 		return out, true
 	}
-	isAttribute := scope >= attributeCollection
+	isAttribute := scope == attributeCollection || scope == keyedAttribute || scope == expandedAttributes
 	sample := tableProperties(catalog.Table{}, 0)
 	if isAttribute {
 		sample = attributeProperties(catalog.Attribute{}, 0, cast)
+	} else if scope == globalChoices {
+		sample = choiceProperties(&catalog.ChoiceSet{}, 0, cast != "")
 	}
 	seen := map[string]bool{}
 	for _, option := range strings.Split(raw, delimiter) {
@@ -90,7 +93,7 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 			}
 			out.language = n
 		case "$filter":
-			if scope == keyedTable || scope == keyedAttribute {
+			if scope == keyedTable || scope == keyedAttribute || scope == globalChoices {
 				return metadataQuery{}, false
 			}
 			if m := logicalNameFilter.FindStringSubmatch(value); m != nil {

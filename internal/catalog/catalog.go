@@ -26,10 +26,11 @@ type ChoiceOption struct {
 	Label []LocalizedLabel
 }
 
-type LocalChoice struct {
-	ID      string
-	Name    string
-	Options []ChoiceOption
+type ChoiceSet struct {
+	ID       string
+	Name     string
+	IsGlobal bool
+	Options  []ChoiceOption
 }
 
 type Attribute struct {
@@ -41,7 +42,7 @@ type Attribute struct {
 	Secured                  bool
 	StringMaxLength          *int32
 	LookupTargets            []string
-	LocalChoice              *LocalChoice
+	LocalChoice              *ChoiceSet
 	DisplayName, Description []LocalizedLabel
 }
 
@@ -49,4 +50,5 @@ type Reader interface {
 	// An empty key lists definitions. A nonempty key is an ID or logical name.
 	Tables(ctx context.Context, key string) ([]Table, error)
 	Attributes(ctx context.Context, tableID, key string) ([]Attribute, error)
+	GlobalChoices(ctx context.Context, key string) ([]ChoiceSet, error)
 }

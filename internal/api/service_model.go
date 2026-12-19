@@ -10,10 +10,12 @@ import _ "embed"
 var metadata string
 
 const entityDefinitionsSet = "EntityDefinitions"
+const globalChoicesSet = "GlobalOptionSetDefinitions"
 
 func serviceEntries() []map[string]string {
 	return []map[string]string{
 		{"name": entity, "kind": "EntitySet", "url": entity},
 		{"name": entityDefinitionsSet, "kind": "EntitySet", "url": entityDefinitionsSet},
+		{"name": globalChoicesSet, "kind": "EntitySet", "url": globalChoicesSet},
 	}
 }
