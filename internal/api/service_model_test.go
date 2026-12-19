@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/Ballzer0/LocalDataverse/internal/catalog"
@@ -61,8 +60,19 @@ func TestMetadataServiceModel(t *testing.T) {
 		}
 	}
 	samples := map[string]map[string]any{
-		"EntityMetadata":    tableProperties(catalog.Table{}, 0),
-		"AttributeMetadata": attributeProperties(catalog.Attribute{}, 0),
+		"EntityMetadata":                    tableProperties(catalog.Table{}, 0),
+		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, 0, ""),
+		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),
+		"UniqueIdentifierAttributeMetadata": attributeProperties(catalog.Attribute{}, 0, guidAttributeCast),
+	}
+	// Resolve inherited fields explicitly; derived casts must match the served model.
+	typeProperties := map[string]map[string]bool{}
+	for _, typ := range doc.Schema.Types {
+		props := map[string]bool{}
+		for _, field := range typ.Properties {
+			props[field.Name] = true
+		}
+		typeProperties[typ.Name] = props
 	}
 	modelsChecked, navChecked := 0, false
 	for _, typ := range doc.Schema.Types {
@@ -72,9 +82,17 @@ func TestMetadataServiceModel(t *testing.T) {
 		}
 		modelsChecked++
 		names := map[string]bool{}
-		if strings.HasSuffix(typ.Base, ".MetadataBase") {
-			names["MetadataId"] = true
+		expectedBase := crmTypeNamespace + "MetadataBase"
+		if typ.Name == "StringAttributeMetadata" || typ.Name == "UniqueIdentifierAttributeMetadata" {
+			expectedBase = crmTypeNamespace + "AttributeMetadata"
+			for name := range typeProperties["AttributeMetadata"] {
+				names[name] = true
+			}
 		}
+		if typ.Base != expectedBase {
+			t.Errorf("%s base type = %q, want %q", typ.Name, typ.Base, expectedBase)
+		}
+		names["MetadataId"] = true
 		for _, field := range typ.Properties {
 			names[field.Name] = true
 		}
@@ -94,6 +112,6 @@ func TestMetadataServiceModel(t *testing.T) {
 		}
 	}
 	if modelsChecked != len(samples) || !navChecked {
-		t.Fatal("CSDL does not declare the implemented navigation and both metadata types")
+		t.Fatal("CSDL does not declare the implemented navigation and all metadata types")
 	}
 }

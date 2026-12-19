@@ -65,9 +65,30 @@ func tableProperties(t catalog.Table, language int) map[string]any {
 		"DisplayName": labelProperty(t.DisplayName, language), "Description": labelProperty(t.Description, language)}
 }
 
-func attributeProperties(a catalog.Attribute, language int) map[string]any {
-	return map[string]any{"MetadataId": a.ID, "LogicalName": a.LogicalName, "SchemaName": a.SchemaName,
+const (
+	crmTypeNamespace    = "Microsoft.Dynamics.CRM."
+	stringAttributeCast = crmTypeNamespace + "StringAttributeMetadata"
+	guidAttributeCast   = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
+)
+
+func attributeCastType(cast string) string {
+	switch cast {
+	case stringAttributeCast:
+		return "String"
+	case guidAttributeCast:
+		return "Uniqueidentifier"
+	default:
+		return ""
+	}
+}
+
+func attributeProperties(a catalog.Attribute, language int, cast string) map[string]any {
+	row := map[string]any{"MetadataId": a.ID, "LogicalName": a.LogicalName, "SchemaName": a.SchemaName,
 		"AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured, "DisplayName": labelProperty(a.DisplayName, language), "Description": labelProperty(a.Description, language)}
+	if cast == stringAttributeCast {
+		row["MaxLength"] = a.StringMaxLength
+	}
+	return row
 }
 
 // Called only after normal bearer authentication and active local provisioning.
@@ -82,18 +103,25 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		problem(w, 400, "Invalid entity metadata key.")
 		return
 	}
-	var attrKey string
+	var attrKey, cast string
 	scope := tableCollection
 	switch {
 	case len(parts) == 1:
 		if key != "" {
 			scope = keyedTable
 		}
-	case len(parts) == 2 && key != "":
+	case (len(parts) == 2 || len(parts) == 3) && key != "":
 		attrKey, ok = metadataKey(parts[1], "Attributes")
 		if !ok {
 			problem(w, 404, "Metadata resource not found.")
 			return
+		}
+		if len(parts) == 3 {
+			cast = parts[2]
+			if attributeCastType(cast) == "" {
+				problem(w, 404, "Metadata type not found.")
+				return
+			}
 		}
 		scope = attributeCollection
 		if attrKey != "" {
@@ -103,7 +131,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		problem(w, 404, "Metadata resource not found.")
 		return
 	}
-	query, ok := parseMetadataQuery(r.URL.RawQuery, scope)
+	query, ok := parseMetadataQuery(r.URL.RawQuery, scope, cast)
 	if !ok {
 		problem(w, 400, "Unsupported or invalid metadata query option.")
 		return
@@ -147,7 +175,11 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		storeProblem(w, err)
 		return
 	}
-	replyMetadata(w, contextURL+"("+tableID+")/Attributes", attrKey != "", out)
+	contextURL += "(" + tableID + ")/Attributes"
+	if cast != "" {
+		contextURL += "/" + cast
+	}
+	replyMetadata(w, contextURL, attrKey != "", out)
 }
 
 func metadataLookup(key, nameFilter string) string {
@@ -164,9 +196,13 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 	}
 	out := make([]map[string]any, 0, len(attrs))
 	for _, a := range attrs {
-		if query.attributeType == "" || a.Type == query.attributeType {
-			out = append(out, metadataProjection(attributeProperties(a, query.language), query.selected))
+		if castType := attributeCastType(query.cast); castType != "" && a.Type != castType {
+			continue
 		}
+		if query.attributeType != "" && a.Type != query.attributeType {
+			continue
+		}
+		out = append(out, metadataProjection(attributeProperties(a, query.language, query.cast), query.selected))
 	}
 	return out, nil
 }

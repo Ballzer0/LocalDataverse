@@ -28,6 +28,7 @@ type Attribute struct {
 	Type                     string
 	PrimaryID                bool
 	Secured                  bool
+	StringMaxLength          *int32
 	DisplayName, Description []LocalizedLabel
 }
 

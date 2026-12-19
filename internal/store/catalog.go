@@ -27,7 +27,7 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 }
 
 func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.Attribute, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id::text,logical_name,schema_name,attribute_type,is_primary_id,is_secured,display_name,description
+	rows, err := s.pool.Query(ctx, `SELECT id::text,logical_name,schema_name,attribute_type,is_primary_id,is_secured,display_name,description,string_max_length
 		FROM catalog_attributes WHERE table_id=$1::uuid AND ($2='' OR logical_name=$2 OR id::text=$2) ORDER BY logical_name`, tableID, key)
 	if err != nil {
 		return nil, err
@@ -36,7 +36,7 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 	out := make([]catalog.Attribute, 0)
 	for rows.Next() {
 		var a catalog.Attribute
-		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description); err != nil {
+		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

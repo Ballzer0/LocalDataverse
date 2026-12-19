@@ -27,6 +27,10 @@
   <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
   <Property Name="Description" Type="Microsoft.Dynamics.CRM.Label"/>
 </EntityType>
+<EntityType Name="StringAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
+  <Property Name="MaxLength" Type="Edm.Int32"/>
+</EntityType>
+<EntityType Name="UniqueIdentifierAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata"/>
 <EnumType Name="OwnershipTypes">
   <Member Name="UserOwned" Value="1"/>
   <Member Name="OrganizationOwned" Value="8"/>

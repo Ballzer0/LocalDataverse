@@ -256,6 +256,52 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", keyed+"?$filter="+eqName, "reader", "", 400)
 	request("GET", keyed+"?$expand="+expand, "unknown", "", 403)
 
+	// Derived fields are available only through their concrete type path.
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,string_max_length)
+		VALUES (gen_random_uuid(),$1,'label','Label','String',120)`, customID); err != nil {
+		t.Fatal(err)
+	}
+	castByName := keyed + "/Attributes(LogicalName='name')/" + stringAttributeCast
+	_, raw = request("GET", castByName+"?$select=LogicalName,MaxLength", "reader", "", 200)
+	var typed map[string]any
+	if err := json.Unmarshal([]byte(raw), &typed); err != nil {
+		t.Fatal(err)
+	}
+	maxLength, present := typed["MaxLength"]
+	nameID, ok := typed["MetadataId"].(string)
+	if !present || maxLength != nil || !ok || typed["LogicalName"] != "name" ||
+		typed["@odata.context"] != "$metadata#EntityDefinitions("+tableID+")/Attributes/"+stringAttributeCast+"/$entity" {
+		t.Fatalf("unexpected keyed String cast: %s", raw)
+	}
+	request("GET", keyed+"/Attributes("+nameID+")/"+stringAttributeCast, "reader", "", 200)
+	request("GET", keyed+"/Attributes("+nameID+")/"+guidAttributeCast, "reader", "", 404)
+	request("GET", keyed+"/Attributes(LogicalName='accountid')/"+guidAttributeCast, "reader", "", 200)
+	request("GET", keyed+"/Attributes/CRM.StringAttributeMetadata", "reader", "", 404)
+	request("GET", keyed+"/Attributes?$select=MaxLength", "reader", "", 400)
+	request("GET", keyed+"/Attributes/"+guidAttributeCast+"?$select=MaxLength", "reader", "", 400)
+	request("GET", castByName, "unknown", "", 403)
+	request("PATCH", castByName, "admin", `{"MaxLength":40}`, 405)
+	_, raw = request("GET", keyed+"/Attributes/"+stringAttributeCast+"?$select=LogicalName", "reader", "", 200)
+	var typedList struct{ Value []map[string]any }
+	if err := json.Unmarshal([]byte(raw), &typedList); err != nil {
+		t.Fatal(err)
+	}
+	if len(typedList.Value) != 2 || typedList.Value[0]["LogicalName"] != "name" || typedList.Value[1]["LogicalName"] != "secret" {
+		t.Fatalf("unexpected String collection cast: %s", raw)
+	}
+	_, raw = request("GET", meta+"("+customID+")/Attributes/"+stringAttributeCast+"?$select=MaxLength", "reader", "", 200)
+	typedList.Value = nil
+	if err := json.Unmarshal([]byte(raw), &typedList); err != nil {
+		t.Fatal(err)
+	}
+	if len(typedList.Value) != 1 || typedList.Value[0]["MaxLength"] != float64(120) {
+		t.Fatalf("migration-managed string length was not read: %s", raw)
+	}
+	_, raw = request("GET", meta+"("+customID+")/Attributes/"+guidAttributeCast, "reader", "", 200)
+	if !strings.Contains(raw, `"value":[]`) {
+		t.Fatalf("expected empty mismatched collection: %s", raw)
+	}
+
 	_, raw = request("GET", meta+"?$select=LogicalName", "reader", "", 200)
 	var list struct{ Value []map[string]any }
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {

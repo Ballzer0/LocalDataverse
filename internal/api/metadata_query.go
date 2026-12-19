@@ -26,6 +26,7 @@ const (
 
 type metadataQuery struct {
 	selected      map[string]bool
+	cast          string
 	language      int
 	logicalName   string
 	attributeType string
@@ -34,19 +35,19 @@ type metadataQuery struct {
 
 // Decode only the outer query string. The inner Attribute options have already
 // been decoded and use OData's semicolon delimiter, not form encoding.
-func parseMetadataQuery(raw string, scope metadataScope) (metadataQuery, bool) {
-	return parseMetadataOptions(raw, "&", scope, true)
+func parseMetadataQuery(raw string, scope metadataScope, cast string) (metadataQuery, bool) {
+	return parseMetadataOptions(raw, "&", scope, true, cast)
 }
 
-func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode bool) (metadataQuery, bool) {
-	var out metadataQuery
+func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode bool, cast string) (metadataQuery, bool) {
+	out := metadataQuery{cast: cast}
 	if raw == "" {
 		return out, true
 	}
 	isAttribute := scope >= attributeCollection
 	sample := tableProperties(catalog.Table{}, 0)
 	if isAttribute {
-		sample = attributeProperties(catalog.Attribute{}, 0)
+		sample = attributeProperties(catalog.Attribute{}, 0, cast)
 	}
 	seen := map[string]bool{}
 	for _, option := range strings.Split(raw, delimiter) {
@@ -107,7 +108,7 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				if !ok || !strings.HasSuffix(inner, ")") || len(inner) <= 1 {
 					return metadataQuery{}, false
 				}
-				nested, ok = parseMetadataOptions(strings.TrimSuffix(inner, ")"), ";", expandedAttributes, false)
+				nested, ok = parseMetadataOptions(strings.TrimSuffix(inner, ")"), ";", expandedAttributes, false, "")
 				if !ok {
 					return metadataQuery{}, false
 				}
