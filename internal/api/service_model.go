@@ -1,10 +1,17 @@
 package api
 
-import _ "embed"
+import (
+	"context"
+	_ "embed"
+	"encoding/xml"
+	"fmt"
+	"strings"
 
-// The CSDL describes only operations and types this implementation serves.
-// Metadata discovery may describe additional migration-defined tables, but
-// those tables are not yet advertised as routable record sets.
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+)
+
+// The fixed OData types and Accounts model are embedded; custom record sets
+// are appended from the migration-managed read model.
 //
 //go:embed service_metadata.xml
 var metadata string
@@ -18,4 +25,76 @@ func serviceEntries() []map[string]string {
 		{"name": entityDefinitionsSet, "kind": "EntitySet", "url": entityDefinitionsSet},
 		{"name": globalChoicesSet, "kind": "EntitySet", "url": globalChoicesSet},
 	}
+}
+
+func (s *server) customReadSets(ctx context.Context) ([]records.ReadSet, error) {
+	if catalog, ok := s.records.(records.ReadModel); ok {
+		return catalog.CustomReadSets(ctx)
+	}
+	return nil, nil
+}
+
+type csdlRecordProperty struct {
+	Name     string `xml:"Name,attr"`
+	Type     string `xml:"Type,attr"`
+	Nullable string `xml:"Nullable,attr,omitempty"`
+}
+
+type csdlRecordType struct {
+	XMLName xml.Name `xml:"EntityType"`
+	Name    string   `xml:"Name,attr"`
+	Key     struct {
+		PropertyRef struct {
+			Name string `xml:"Name,attr"`
+		}
+	}
+	Properties []csdlRecordProperty `xml:"Property"`
+}
+
+type csdlRecordSet struct {
+	XMLName      xml.Name `xml:"EntitySet"`
+	Name         string   `xml:"Name,attr"`
+	Type         string   `xml:"EntityType,attr"`
+	Restrictions string   `xml:",innerxml"`
+}
+
+// Custom records currently support keyed GET only, not collection reads or writes.
+const keyedOnly = `<Annotation Term="Capabilities.ReadRestrictions"><Record>
+<PropertyValue Property="Readable" Bool="false"/>
+<PropertyValue Property="ReadByKeyRestrictions"><Record><PropertyValue Property="Readable" Bool="true"/></Record></PropertyValue>
+</Record></Annotation>
+<Annotation Term="Capabilities.InsertRestrictions"><Record><PropertyValue Property="Insertable" Bool="false"/></Record></Annotation>
+<Annotation Term="Capabilities.UpdateRestrictions"><Record><PropertyValue Property="Updatable" Bool="false"/></Record></Annotation>
+<Annotation Term="Capabilities.DeleteRestrictions"><Record><PropertyValue Property="Deletable" Bool="false"/></Record></Annotation>`
+
+func serviceCSDL(sets []records.ReadSet) (string, error) {
+	var types, entitySets strings.Builder
+	typeEncoder, setEncoder := xml.NewEncoder(&types), xml.NewEncoder(&entitySets)
+	for _, set := range sets {
+		typ := csdlRecordType{Name: set.LogicalName}
+		typ.Key.PropertyRef.Name = set.PrimaryKey
+		for _, prop := range set.Properties {
+			d := csdlRecordProperty{Name: prop.Name}
+			switch prop.Kind {
+			case "String":
+				d.Type = "Edm.String"
+			case "Uniqueidentifier":
+				d.Type = "Edm.Guid"
+			default:
+				return "", fmt.Errorf("unsupported record model property kind")
+			}
+			if prop.Name == set.PrimaryKey {
+				d.Nullable = "false"
+			}
+			typ.Properties = append(typ.Properties, d)
+		}
+		if err := typeEncoder.Encode(typ); err != nil {
+			return "", err
+		}
+		if err := setEncoder.Encode(csdlRecordSet{Name: set.EntitySet, Type: crmTypeNamespace + set.LogicalName, Restrictions: keyedOnly}); err != nil {
+			return "", err
+		}
+	}
+	out := strings.Replace(metadata, "<!-- custom record types -->", types.String(), 1)
+	return strings.Replace(out, "<!-- custom record sets -->", entitySets.String(), 1), nil
 }

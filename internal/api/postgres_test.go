@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -538,6 +539,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id,is_secured)
 			SELECT gen_random_uuid(),'` + routeTableID + `',col,col,kind,col='id',col='private'
 			FROM (VALUES ('id','Uniqueidentifier'),('title','String'),('private','String')) v(col,kind)`,
+		`UPDATE catalog_attributes SET display_name='[{"Label":"Title","LanguageCode":1033},{"Label":"Tittel","LanguageCode":1044}]',
+			description='[{"Label":"Record title","LanguageCode":1033},{"Label":"Posttittel","LanguageCode":1044}]'
+			WHERE table_id='` + routeTableID + `' AND logical_name='title'`,
 		`INSERT INTO catalog_record_routes VALUES ('` + routeTableID + `','fixture_records')`,
 	} {
 		if _, err := fixtures.Exec(ctx, q); err != nil {
@@ -555,7 +559,62 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if route.MetadataID != routeTableID || route.EntitySetName != "fixture_records" || route.LogicalCollectionName != "testcatalogroutes" {
 		t.Fatalf("discovery did not reflect the migration fixture: %s", raw)
 	}
-	request("GET", meta+"("+route.MetadataID+")/Attributes", "reader", "", 200)
+	_, raw = request("GET", meta+"("+route.MetadataID+")/Attributes?$select=LogicalName,DisplayName,Description", "reader", "", 200)
+	if !strings.Contains(raw, `"Label":"Tittel"`) || !strings.Contains(raw, `"Label":"Posttittel"`) || !strings.Contains(raw, `"Label":"Record title"`) ||
+		!strings.Contains(raw, `"Description":{"LocalizedLabels":[],"UserLocalizedLabel":null}`) {
+		t.Fatalf("localized and missing catalog labels: %s", raw)
+	}
+	_, raw = request("GET", base, "reader", "", 200)
+	var service struct {
+		Value []struct{ Name, Kind, URL string }
+	}
+	if err := json.Unmarshal([]byte(raw), &service); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range service.Value {
+		if entry.Name == route.EntitySetName {
+			found = entry.URL == route.EntitySetName && entry.Kind == "EntitySet"
+		}
+		if entry.Name == route.LogicalCollectionName || entry.Name == "testcatalogs1" {
+			t.Fatalf("advertised unroutable table: %s", raw)
+		}
+	}
+	if !found {
+		t.Fatalf("service root did not advertise the discovered entity set: %s", raw)
+	}
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	var csdl struct {
+		Sets  []csdlRecordSet  `xml:"DataServices>Schema>EntityContainer>EntitySet"`
+		Types []csdlRecordType `xml:"DataServices>Schema>EntityType"`
+	}
+	if err := xml.Unmarshal([]byte(raw), &csdl); err != nil {
+		t.Fatal(err)
+	}
+	setOK, typeOK := false, false
+	for _, set := range csdl.Sets {
+		if set.Name == route.EntitySetName {
+			setOK = set.Type == crmTypeNamespace+"testcatalogroute" &&
+				strings.Contains(set.Restrictions, "ReadByKeyRestrictions") && strings.Contains(set.Restrictions, "Insertable")
+		}
+		if set.Name == route.LogicalCollectionName || set.Name == "testcatalogs1" {
+			t.Fatal("CSDL advertised unroutable table")
+		}
+	}
+	for _, typ := range csdl.Types {
+		if typ.Name != "testcatalogroute" {
+			continue
+		}
+		want := map[string]string{"id": "Edm.Guid", "title": "Edm.String", "private": "Edm.String"}
+		typeOK = typ.Key.PropertyRef.Name == "id" && len(typ.Properties) == len(want)
+		for _, col := range typ.Properties {
+			typeOK = typeOK && want[col.Name] == col.Type && (col.Name != "id" || col.Nullable == "false")
+		}
+	}
+	if !setOK || !typeOK {
+		t.Fatal("CSDL does not describe the discovered keyed record route")
+	}
+
 	customRecordPath := base + route.EntitySetName + "(" + routeRowID + ")"
 	request("GET", customRecordPath, "reader", "", 403) // Metadata access and Accounts privileges do not grant this read.
 	request("GET", customRecordPath, "unknown", "", 403)

@@ -112,12 +112,31 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch path {
 		case "$metadata":
+			sets, err := s.customReadSets(r.Context())
+			if err != nil {
+				operationProblem(w, err)
+				return
+			}
+			csdl, err := serviceCSDL(sets)
+			if err != nil {
+				operationProblem(w, err)
+				return
+			}
 			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-			_, _ = io.WriteString(w, metadata)
+			_, _ = io.WriteString(w, csdl)
 		case "WhoAmI", "WhoAmI()":
 			jsonReply(w, 200, map[string]any{"@odata.context": "$metadata#Microsoft.Dynamics.CRM.WhoAmIResponse", "UserId": p.ID})
 		default:
-			jsonReply(w, 200, map[string]any{"@odata.context": "$metadata", "value": serviceEntries()})
+			sets, err := s.customReadSets(r.Context())
+			if err != nil {
+				operationProblem(w, err)
+				return
+			}
+			entries := serviceEntries()
+			for _, set := range sets {
+				entries = append(entries, map[string]string{"name": set.EntitySet, "kind": "EntitySet", "url": set.EntitySet})
+			}
+			jsonReply(w, 200, map[string]any{"@odata.context": "$metadata", "value": entries})
 		}
 		return
 	}

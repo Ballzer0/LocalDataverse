@@ -15,3 +15,19 @@ var ErrInvalidProjection = errors.New("invalid record projection")
 type CustomReader interface {
 	CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (map[string]*string, error)
 }
+
+// ReadModel is the discoverable subset of migration-defined record routes.
+// It describes shape only, independent of the calling principal's grants.
+type ReadModel interface {
+	CustomReadSets(context.Context) ([]ReadSet, error)
+}
+
+type ReadSet struct {
+	EntitySet, LogicalName, PrimaryKey string
+	Properties                         []ReadProperty
+}
+
+type ReadProperty struct {
+	Name string
+	Kind string
+}

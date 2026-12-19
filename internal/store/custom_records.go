@@ -14,12 +14,13 @@ import (
 )
 
 var _ records.CustomReader = (*Store)(nil)
+var _ records.ReadModel = (*Store)(nil)
 
 var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
 type customColumn struct {
-	name, kind string
-	secured    bool
+	name, kind       string
+	secured, primary bool
 }
 
 func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (map[string]*string, error) {
@@ -49,13 +50,13 @@ func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySe
 	if !recordIdentifier.MatchString(relation) || !recordIdentifier.MatchString(primary) {
 		return nil, fmt.Errorf("invalid custom record route")
 	}
-	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured FROM catalog_attributes
+	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
 		WHERE table_id=$1::uuid ORDER BY logical_name`, tableID)
 	if err != nil {
 		return nil, err
 	}
 	columns, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (c customColumn, e error) {
-		e = r.Scan(&c.name, &c.kind, &c.secured)
+		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary)
 		return
 	})
 	if err != nil {
@@ -105,12 +106,12 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 	var names, projection []string
 	primaryFound := false
 	for _, c := range columns {
-		if !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier") {
+		if !supportedCustomColumn(c) {
 			continue
 		}
 		available[c.name] = true
 		if c.name == primary {
-			primaryFound = c.kind == "Uniqueidentifier" && !c.secured
+			primaryFound = c.validPrimary()
 		} else if selected != nil && !selected[c.name] {
 			continue
 		}
@@ -128,4 +129,56 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 		}
 	}
 	return names, projection, nil
+}
+
+func supportedCustomColumn(c customColumn) bool {
+	return recordIdentifier.MatchString(c.name) && (c.kind == "String" || c.kind == "Uniqueidentifier")
+}
+
+func (c customColumn) validPrimary() bool {
+	return supportedCustomColumn(c) && c.kind == "Uniqueidentifier" && c.primary && !c.secured
+}
+
+func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
+	rows, err := s.pool.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,
+		COALESCE(a.logical_name,''),COALESCE(a.attribute_type,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false)
+		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
+		LEFT JOIN catalog_attributes a ON a.table_id=t.id
+		WHERE t.ownership='OrganizationOwned'
+		ORDER BY t.entity_set_name COLLATE "C",a.logical_name COLLATE "C"`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []records.ReadSet
+	var current records.ReadSet
+	validKey := false
+	flush := func() {
+		if validKey && recordIdentifier.MatchString(current.EntitySet) && recordIdentifier.MatchString(current.LogicalName) {
+			out = append(out, current)
+		}
+	}
+	for rows.Next() {
+		var set, logical, key string
+		var column customColumn
+		if err := rows.Scan(&set, &logical, &key, &column.name, &column.kind, &column.secured, &column.primary); err != nil {
+			return nil, err
+		}
+		if current.EntitySet != set {
+			flush()
+			current = records.ReadSet{EntitySet: set, LogicalName: logical, PrimaryKey: key}
+			validKey = false
+		}
+		if supportedCustomColumn(column) {
+			current.Properties = append(current.Properties, records.ReadProperty{Name: column.name, Kind: column.kind})
+		}
+		if column.name == key {
+			validKey = column.validPrimary()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	flush()
+	return out, nil
 }
