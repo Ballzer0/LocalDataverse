@@ -1,0 +1,4 @@
+BEGIN;
+DELETE FROM catalog_attributes WHERE id='ab000005-0000-4000-8000-000000000001';
+ALTER TABLE record_data.scale_relation_120 DROP COLUMN note;
+COMMIT;
