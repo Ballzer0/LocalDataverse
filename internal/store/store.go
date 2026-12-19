@@ -15,14 +15,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
 
-var (
-	ErrForbidden = errors.New("operation not permitted")
-	ErrNotFound  = errors.New("record not found")
-	ErrListLimit = errors.New("account scan limit reached")
-)
+var _ records.Backend = (*Store)(nil)
 
 //go:embed migrations/*.sql
 var migrations embed.FS
@@ -95,7 +92,7 @@ func (s *Store) Principal(ctx context.Context, oid string, groups []string) (sec
 	defer tx.Rollback(ctx)
 	e = tx.QueryRow(ctx, `SELECT id::text FROM principals WHERE id=$1::uuid AND active`, oid).Scan(&p.ID)
 	if errors.Is(e, pgx.ErrNoRows) {
-		return p, ErrForbidden
+		return p, records.ErrForbidden
 	}
 	if e != nil {
 		return p, e
@@ -141,11 +138,6 @@ func (s *Store) Principal(ctx context.Context, oid string, groups []string) (sec
 	return p, nil
 }
 
-type Account struct {
-	ID, OwnerID, BusinessUnit, OwnerTeam, Name string
-	Secret                                     *string
-}
-
 const entity = "accounts"
 const field = "secret"
 
@@ -162,15 +154,14 @@ const accountQuery = `SELECT a.id::text,COALESCE(a.owner_id::text,''),a.business
 
 type scanner interface{ Scan(...any) error }
 
-func scanAccount(row scanner) (a Account, r security.Record, e error) {
-	e = row.Scan(&a.ID, &a.OwnerID, &a.BusinessUnit, &a.OwnerTeam, &a.Name, &a.Secret, &r.Ancestors, &r.Shared)
-	r.OwnerID, r.OwnerTeam, r.BusinessUnit = a.OwnerID, a.OwnerTeam, a.BusinessUnit
+func scanAccount(row scanner) (a records.Account, r security.Record, e error) {
+	e = row.Scan(&a.ID, &r.OwnerID, &r.BusinessUnit, &r.OwnerTeam, &a.Name, &a.Secret, &r.Ancestors, &r.Shared)
 	return
 }
 
-func (s *Store) Accounts(ctx context.Context, p security.Principal) ([]Account, error) {
+func (s *Store) Accounts(ctx context.Context, p security.Principal) ([]records.Account, error) {
 	if !security.HasPrivilege(p, entity, "read") {
-		return nil, ErrForbidden
+		return nil, records.ErrForbidden
 	}
 	const limit = 10000
 	rows, e := s.pool.Query(ctx, accountQuery+` ORDER BY a.id LIMIT 10001`, p.ID, security.CanField(p, entity, field, "read", true), p.Teams, "read")
@@ -178,12 +169,12 @@ func (s *Store) Accounts(ctx context.Context, p security.Principal) ([]Account, 
 		return nil, e
 	}
 	defer rows.Close()
-	out := make([]Account, 0)
+	out := make([]records.Account, 0)
 	scanned := 0
 	for rows.Next() {
 		scanned++
 		if scanned > limit {
-			return nil, ErrListLimit
+			return nil, records.ErrListLimit
 		}
 		a, r, e := scanAccount(rows)
 		if e != nil {
@@ -203,9 +194,9 @@ type fetcher interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func fetch(ctx context.Context, q fetcher, p security.Principal, id, op string, lock bool) (Account, error) {
+func fetch(ctx context.Context, q fetcher, p security.Principal, id, op string, lock bool) (records.Account, error) {
 	if !security.HasPrivilege(p, entity, op) {
-		return Account{}, ErrForbidden
+		return records.Account{}, records.ErrForbidden
 	}
 	stmt := accountQuery + ` WHERE a.id=$5::uuid`
 	if lock {
@@ -213,59 +204,60 @@ func fetch(ctx context.Context, q fetcher, p security.Principal, id, op string, 
 	}
 	a, r, e := scanAccount(q.QueryRow(ctx, stmt, p.ID, op == "read" && security.CanField(p, entity, field, "read", true), p.Teams, op, id))
 	if errors.Is(e, pgx.ErrNoRows) {
-		return Account{}, ErrNotFound
+		return records.Account{}, records.ErrNotFound
 	}
 	if e != nil {
-		return Account{}, e
+		return records.Account{}, e
 	}
 	if !security.Can(p, entity, op, r) {
-		return Account{}, ErrNotFound
+		return records.Account{}, records.ErrNotFound
 	}
 	return a, nil
 }
-func (s *Store) Account(ctx context.Context, p security.Principal, id string) (Account, error) {
+func (s *Store) Account(ctx context.Context, p security.Principal, id string) (records.Account, error) {
 	return fetch(ctx, s.pool, p, id, "read", false)
 }
-func (s *Store) CreateAccount(ctx context.Context, p security.Principal, name string, secret *string) (Account, error) {
+func (s *Store) CreateAccount(ctx context.Context, p security.Principal, name string, secret *string) (records.Account, error) {
 	if secret != nil && !security.CanField(p, entity, field, "create", true) {
-		return Account{}, ErrForbidden
+		return records.Account{}, records.ErrForbidden
 	}
 	tx, e := s.pool.Begin(ctx)
 	if e != nil {
-		return Account{}, e
+		return records.Account{}, e
 	}
 	defer tx.Rollback(ctx)
-	var a Account
-	var ancestors []string
+	var a records.Account
+	var facts security.Record
+	facts.OwnerID = p.ID
 	e = tx.QueryRow(ctx, `SELECT p.business_unit::text,ARRAY(WITH RECURSIVE parents(id) AS (
  SELECT parent_id FROM business_units WHERE id=p.business_unit AND parent_id IS NOT NULL
  UNION SELECT b.parent_id FROM business_units b JOIN parents t ON b.id=t.id WHERE b.parent_id IS NOT NULL
- ) SELECT id::text FROM parents) FROM principals p WHERE p.id=$1::uuid AND p.active FOR SHARE OF p`, p.ID).Scan(&a.BusinessUnit, &ancestors)
+ ) SELECT id::text FROM parents) FROM principals p WHERE p.id=$1::uuid AND p.active FOR SHARE OF p`, p.ID).Scan(&facts.BusinessUnit, &facts.Ancestors)
 	if errors.Is(e, pgx.ErrNoRows) {
-		return Account{}, ErrForbidden
+		return records.Account{}, records.ErrForbidden
 	}
 	if e != nil {
-		return Account{}, e
+		return records.Account{}, e
 	}
-	a.OwnerID, a.Name = p.ID, name
-	if !security.Can(p, entity, "create", security.Record{OwnerID: p.ID, BusinessUnit: a.BusinessUnit, Ancestors: ancestors}) {
-		return Account{}, ErrForbidden
+	a.Name = name
+	if !security.Can(p, entity, "create", facts) {
+		return records.Account{}, records.ErrForbidden
 	}
-	e = tx.QueryRow(ctx, `INSERT INTO accounts(owner_id,business_unit,name,secret) VALUES($1::uuid,$2::uuid,$3,$4) RETURNING id::text`, p.ID, a.BusinessUnit, name, secret).Scan(&a.ID)
+	e = tx.QueryRow(ctx, `INSERT INTO accounts(owner_id,business_unit,name,secret) VALUES($1::uuid,$2::uuid,$3,$4) RETURNING id::text`, p.ID, facts.BusinessUnit, name, secret).Scan(&a.ID)
 	if e != nil {
-		return Account{}, e
+		return records.Account{}, e
 	}
 	if e = tx.Commit(ctx); e != nil {
-		return Account{}, e
+		return records.Account{}, e
 	}
-	if security.CanField(p, entity, field, "read", true) && security.Can(p, entity, "read", security.Record{OwnerID: p.ID, BusinessUnit: a.BusinessUnit, Ancestors: ancestors}) {
+	if security.CanField(p, entity, field, "read", true) && security.Can(p, entity, "read", facts) {
 		a.Secret = secret
 	}
 	return a, nil
 }
 func (s *Store) PatchAccount(ctx context.Context, p security.Principal, id string, name *string, secret **string) error {
 	if secret != nil && !security.CanField(p, entity, field, "write", true) {
-		return ErrForbidden
+		return records.ErrForbidden
 	}
 	tx, e := s.pool.Begin(ctx)
 	if e != nil {

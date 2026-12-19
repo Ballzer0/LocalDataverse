@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	"github.com/Ballzer0/LocalDataverse/internal/identity"
+	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
-	"github.com/Ballzer0/LocalDataverse/internal/store"
 )
 
 const apiPath = "/api/data/v9.2/"
@@ -47,52 +47,52 @@ func (s *testStore) Principal(_ context.Context, oid string, groups []string) (s
 	s.lastPrincipal = oid
 	s.lastGroups = append([]string(nil), groups...)
 	if oid == unknownID {
-		return security.Principal{}, store.ErrForbidden
+		return security.Principal{}, records.ErrForbidden
 	}
 	return security.Principal{ID: oid, Admin: oid == adminID,
 		Grants: []security.Grant{{Entity: "accounts", Operation: "read", Depth: "global"}},
 	}, nil
 }
 
-func (s *testStore) Accounts(_ context.Context, _ security.Principal) ([]store.Account, error) {
+func (s *testStore) Accounts(_ context.Context, _ security.Principal) ([]records.Account, error) {
 	s.reads++
-	return []store.Account{testAccount()}, nil
+	return []records.Account{testAccount()}, nil
 }
-func testAccount() store.Account {
+func testAccount() records.Account {
 	secret := "protected-test-value"
-	return store.Account{ID: rowID, Name: "Sample", Secret: &secret}
+	return records.Account{ID: rowID, Name: "Sample", Secret: &secret}
 }
-func (s *testStore) Account(_ context.Context, _ security.Principal, id string) (store.Account, error) {
+func (s *testStore) Account(_ context.Context, _ security.Principal, id string) (records.Account, error) {
 	s.reads++
 	if id != rowID {
-		return store.Account{}, store.ErrNotFound
+		return records.Account{}, records.ErrNotFound
 	}
 	return testAccount(), nil
 }
-func (s *testStore) CreateAccount(_ context.Context, p security.Principal, _ string, _ *string) (store.Account, error) {
+func (s *testStore) CreateAccount(_ context.Context, p security.Principal, _ string, _ *string) (records.Account, error) {
 	s.writes++
 	if !p.Admin {
-		return store.Account{}, store.ErrForbidden
+		return records.Account{}, records.ErrForbidden
 	}
 	return testAccount(), nil
 }
 func (s *testStore) PatchAccount(_ context.Context, p security.Principal, id string, _ *string, _ **string) error {
 	s.writes++
 	if !p.Admin {
-		return store.ErrForbidden
+		return records.ErrForbidden
 	}
 	if id != rowID {
-		return store.ErrNotFound
+		return records.ErrNotFound
 	}
 	return nil
 }
 func (s *testStore) DeleteAccount(_ context.Context, p security.Principal, id string) error {
 	s.writes++
 	if !p.Admin {
-		return store.ErrForbidden
+		return records.ErrForbidden
 	}
 	if id != rowID {
-		return store.ErrNotFound
+		return records.ErrNotFound
 	}
 	return nil
 }

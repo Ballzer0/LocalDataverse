@@ -17,7 +17,9 @@ func TestProductionImportBoundaries(t *testing.T) {
 		forbidden []string
 	}{
 		{"../../cmd/localdataverse", storage},
-		{"../api", storage},
+		{"../api", append(append([]string{}, storage...), module+"internal/store")},
+		{"../records", append(append([]string{}, storage...), module+"internal/store", module+"internal/api", "net/http")},
+		{"../store", []string{module + "internal/api", "net/http"}},
 		{"../identity", append(append([]string{}, storage...), module)},
 		{"../security", append(append([]string{}, storage...), module, "net", "os")},
 	} {

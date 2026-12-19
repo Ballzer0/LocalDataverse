@@ -161,7 +161,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 	}
 	tables, err := s.catalog.Tables(r.Context(), metadataLookup(key, query.logicalName))
 	if err != nil {
-		storeProblem(w, err)
+		operationProblem(w, err)
 		return
 	}
 	if key != "" && len(tables) == 0 {
@@ -178,7 +178,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 				nested.language = query.language
 				attrs, err := s.metadataAttributes(r, t.ID, "", nested)
 				if err != nil {
-					storeProblem(w, err)
+					operationProblem(w, err)
 					return
 				}
 				row["Attributes"] = attrs
@@ -191,7 +191,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 	tableID := tables[0].ID
 	out, err := s.metadataAttributes(r, tableID, attrKey, query)
 	if err != nil {
-		storeProblem(w, err)
+		operationProblem(w, err)
 		return
 	}
 	contextURL += "(" + tableID + ")/Attributes"

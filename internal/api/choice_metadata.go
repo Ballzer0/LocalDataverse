@@ -50,7 +50,7 @@ func (s *server) serveGlobalChoices(w http.ResponseWriter, r *http.Request, path
 	}
 	choices, err := s.catalog.GlobalChoices(r.Context(), key)
 	if err != nil {
-		storeProblem(w, err)
+		operationProblem(w, err)
 		return
 	}
 	out := make([]map[string]any, 0, len(choices))

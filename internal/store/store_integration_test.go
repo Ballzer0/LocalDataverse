@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"testing"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
 )
 
 // Uses an otherwise empty disposable integration database.
@@ -90,14 +92,14 @@ func TestPostgresRoleResolutionAndProtectedFields(t *testing.T) {
 	if err != nil || got.Secret != nil {
 		t.Fatalf("single read must mask secured field: %v", err)
 	}
-	if err = s.DeleteAccount(ctx, p, rec.ID); !errors.Is(err, ErrForbidden) {
+	if err = s.DeleteAccount(ctx, p, rec.ID); !errors.Is(err, records.ErrForbidden) {
 		t.Fatalf("read role must not delete: %v", err)
 	}
 	unaffiliated, err := s.Principal(ctx, reader, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.Accounts(ctx, unaffiliated); !errors.Is(err, ErrForbidden) {
+	if _, err = s.Accounts(ctx, unaffiliated); !errors.Is(err, records.ErrForbidden) {
 		t.Fatalf("group membership removed: %v", err)
 	}
 }

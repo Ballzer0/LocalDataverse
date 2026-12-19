@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,8 +14,8 @@ import (
 
 	"github.com/Ballzer0/LocalDataverse/internal/catalog"
 	"github.com/Ballzer0/LocalDataverse/internal/identity"
+	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
-	"github.com/Ballzer0/LocalDataverse/internal/store"
 )
 
 const base = "/api/data/v9.2/"
@@ -25,22 +24,14 @@ const entity = "accounts"
 var guid = regexp.MustCompile(`^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
 var nameEq = regexp.MustCompile(`^name eq '((?:[^']|'')*)'$`)
 
-type Backend interface {
-	Principal(context.Context, string, []string) (security.Principal, error)
-	Accounts(context.Context, security.Principal) ([]store.Account, error)
-	Account(context.Context, security.Principal, string) (store.Account, error)
-	CreateAccount(context.Context, security.Principal, string, *string) (store.Account, error)
-	PatchAccount(context.Context, security.Principal, string, *string, **string) error
-	DeleteAccount(context.Context, security.Principal, string) error
-}
 type server struct {
 	auth    identity.Verifier
-	db      Backend
+	records records.Backend
 	catalog catalog.Reader
 }
 
-func New(auth identity.Verifier, db Backend, catalogReader catalog.Reader) http.Handler {
-	return &server{auth: auth, db: db, catalog: catalogReader}
+func New(auth identity.Verifier, backend records.Backend, catalogReader catalog.Reader) http.Handler {
+	return &server{auth: auth, records: backend, catalog: catalogReader}
 }
 
 func jsonReply(w http.ResponseWriter, status int, data any) {
@@ -51,11 +42,11 @@ func jsonReply(w http.ResponseWriter, status int, data any) {
 func problem(w http.ResponseWriter, status int, msg string) {
 	jsonReply(w, status, map[string]any{"error": map[string]string{"code": strconv.Itoa(status), "message": msg}})
 }
-func storeProblem(w http.ResponseWriter, err error) {
+func operationProblem(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, store.ErrForbidden):
+	case errors.Is(err, records.ErrForbidden):
 		problem(w, 403, "Access denied.")
-	case errors.Is(err, store.ErrNotFound):
+	case errors.Is(err, records.ErrNotFound):
 		problem(w, 404, "Resource not found.")
 	default:
 		problem(w, 500, "Request could not be completed.")
@@ -85,9 +76,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		problem(w, 401, "Invalid access token.")
 		return
 	}
-	p, err := s.db.Principal(r.Context(), id.ObjectID, id.Groups)
+	p, err := s.records.Principal(r.Context(), id.ObjectID, id.Groups)
 	if err != nil {
-		storeProblem(w, err)
+		operationProblem(w, err)
 		return
 	}
 	if p.ID == "" {
@@ -155,9 +146,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if key != "" {
-			a, err := s.db.Account(ctx, p, key)
+			a, err := s.records.Account(ctx, p, key)
 			if err != nil {
-				storeProblem(w, err)
+				operationProblem(w, err)
 				return
 			}
 			v := project(p, a, q.selects)
@@ -165,18 +156,18 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			jsonReply(w, 200, v)
 			return
 		}
-		list, err := s.db.Accounts(ctx, p)
+		list, err := s.records.Accounts(ctx, p)
 		if err != nil {
-			storeProblem(w, err)
+			operationProblem(w, err)
 			return
 		}
-		filtered := make([]store.Account, 0, len(list))
+		filtered := make([]records.Account, 0, len(list))
 		for _, a := range list {
 			if q.match(a) {
 				filtered = append(filtered, a)
 			}
 		}
-		slices.SortFunc(filtered, func(a, b store.Account) int {
+		slices.SortFunc(filtered, func(a, b records.Account) int {
 			c := 0
 			if q.order == "name" {
 				c = strings.Compare(a.Name, b.Name)
@@ -225,14 +216,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			problem(w, 400, "Omit secret rather than supplying null on create.")
 			return
 		}
-		a, err := s.db.CreateAccount(ctx, p, *in.name, secret)
+		a, err := s.records.CreateAccount(ctx, p, *in.name, secret)
 		if err != nil {
-			storeProblem(w, err)
+			operationProblem(w, err)
 			return
 		}
 		w.Header().Set("OData-EntityId", base+"accounts("+a.ID+")")
 		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "return=representation") {
-			readable, readErr := s.db.Account(ctx, p, a.ID)
+			readable, readErr := s.records.Account(ctx, p, a.ID)
 			if readErr != nil {
 				// The write committed. It must not become a read authorization bypass,
 				// or be reported as a failed write that a caller may retry.
@@ -259,14 +250,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			problem(w, 501, "PATCH response preferences are not implemented.")
 			return
 		}
-		if err := s.db.PatchAccount(ctx, p, key, in.name, in.secret); err != nil {
-			storeProblem(w, err)
+		if err := s.records.PatchAccount(ctx, p, key, in.name, in.secret); err != nil {
+			operationProblem(w, err)
 			return
 		}
 		w.WriteHeader(204)
 	case http.MethodDelete:
-		if err := s.db.DeleteAccount(ctx, p, key); err != nil {
-			storeProblem(w, err)
+		if err := s.records.DeleteAccount(ctx, p, key); err != nil {
+			operationProblem(w, err)
 			return
 		}
 		w.WriteHeader(204)
@@ -274,7 +265,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		unsupported(w, "GET, PATCH, DELETE")
 	}
 }
-func project(p security.Principal, a store.Account, selected map[string]bool) map[string]any {
+func project(p security.Principal, a records.Account, selected map[string]bool) map[string]any {
 	out := map[string]any{"accountid": a.ID}
 	if selected == nil || selected["name"] {
 		out["name"] = a.Name
@@ -353,7 +344,7 @@ type query struct {
 	filterName, filterID *string
 }
 
-func (q query) match(a store.Account) bool {
+func (q query) match(a records.Account) bool {
 	return (q.filterName == nil || a.Name == *q.filterName) && (q.filterID == nil || a.ID == *q.filterID)
 }
 func parseQuery(raw string, item bool) (query, error) {
