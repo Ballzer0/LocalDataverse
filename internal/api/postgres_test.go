@@ -517,10 +517,90 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if len(list.Value) < 121 {
 		t.Fatalf("metadata collection truncated: %d", len(list.Value))
 	}
+	const routeTableID = "28596acc-1c8f-441f-b1e6-c90233888710"
+	const routeRowID = "28596acc-1c8f-441f-b1e6-c90233888711"
+	t.Cleanup(func() {
+		for _, q := range []string{
+			"DELETE FROM role_field_grants WHERE entity='fixture_records'",
+			"DELETE FROM catalog_record_routes WHERE table_id='" + routeTableID + "'",
+			"DROP TABLE IF EXISTS record_data.fixture_records",
+		} {
+			if _, err := fixtures.Exec(ctx, q); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for _, q := range []string{
+		`CREATE TABLE record_data.fixture_records(id uuid PRIMARY KEY, title text NOT NULL, private text, internal_note text)`,
+		`INSERT INTO record_data.fixture_records VALUES ('` + routeRowID + `','Route fixture','Protected content','Uncataloged content')`,
+		`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
+			VALUES ('` + routeTableID + `','testcatalogroute','TestCatalogRoute','fixture_records','id','title','OrganizationOwned','testcatalogroutes')`,
+		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id,is_secured)
+			SELECT gen_random_uuid(),'` + routeTableID + `',col,col,kind,col='id',col='private'
+			FROM (VALUES ('id','Uniqueidentifier'),('title','String'),('private','String')) v(col,kind)`,
+		`INSERT INTO catalog_record_routes VALUES ('` + routeTableID + `','fixture_records')`,
+	} {
+		if _, err := fixtures.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, raw = request("GET", meta+"(LogicalName='testcatalogroute')?$select=EntitySetName,LogicalCollectionName", "reader", "", 200)
+	var route struct {
+		MetadataID                           string `json:"MetadataId"`
+		EntitySetName, LogicalCollectionName string
+	}
+	if err := json.Unmarshal([]byte(raw), &route); err != nil {
+		t.Fatal(err)
+	}
+	if route.MetadataID != routeTableID || route.EntitySetName != "fixture_records" || route.LogicalCollectionName != "testcatalogroutes" {
+		t.Fatalf("discovery did not reflect the migration fixture: %s", raw)
+	}
+	request("GET", meta+"("+route.MetadataID+")/Attributes", "reader", "", 200)
+	customRecordPath := base + route.EntitySetName + "(" + routeRowID + ")"
+	request("GET", customRecordPath, "reader", "", 403) // Metadata access and Accounts privileges do not grant this read.
+	request("GET", customRecordPath, "unknown", "", 403)
+	request("GET", base+route.LogicalCollectionName+"("+routeRowID+")", "admin", "", 404)
+	request("GET", base+"testcatalogs1("+routeRowID+")", "admin", "", 404)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','read','basic')`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", customRecordPath, "reader", "", 403) // Basic depth cannot read organization-owned records.
+	if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity='fixture_records'`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", customRecordPath+"?$select=title,private", "reader", "", 200)
+	var record map[string]any
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		t.Fatal(err)
+	}
+	if len(record) != 3 || record["id"] != routeRowID || record["title"] != "Route fixture" || record["@odata.context"] != "$metadata#fixture_records/$entity" {
+		t.Fatalf("unauthorized or incorrect projection: %s", raw)
+	}
+	request("GET", customRecordPath+"?$select=internal_note", "admin", "", 400)
+	request("GET", customRecordPath+"?$filter=title", "reader", "", 400)
+	request("GET", base+route.EntitySetName+"("+adminID+")", "reader", "", 404)
+	_, raw = request("GET", customRecordPath, "admin", "", 200)
+	if !strings.Contains(raw, "Protected content") || strings.Contains(raw, "Uncataloged content") {
+		t.Fatalf("admin route projection: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','private','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", customRecordPath+"?$select=private", "reader", "", 200)
+	if !strings.Contains(raw, "Protected content") || strings.Contains(raw, "Route fixture") {
+		t.Fatalf("field grant or projection failed: %s", raw)
+	}
+	request("PATCH", customRecordPath, "admin", `{"title":"changed"}`, 404)
+	_, raw = request("GET", customRecordPath, "admin", "", 200)
+	if !strings.Contains(raw, "Route fixture") {
+		t.Fatalf("unsupported mutation changed the record: %s", raw)
+	}
+
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)
 	}
 	request("GET", recordURL, "reader", "", 403)
+	request("GET", customRecordPath, "reader", "", 403)
 	request("GET", keyed+"/Attributes", "reader", "", 200)
 	request("GET", path, "unknown", "", 403)
 	request("DELETE", path, "admin", "", 204)

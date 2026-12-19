@@ -128,7 +128,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := ""
 	if path != entity {
 		if !strings.HasPrefix(path, "accounts(") || !strings.HasSuffix(path, ")") {
-			problem(w, 404, "Resource not found.")
+			s.serveCustomRecord(w, r, p, path)
 			return
 		}
 		key = strings.TrimSuffix(strings.TrimPrefix(path, "accounts("), ")")
