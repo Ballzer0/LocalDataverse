@@ -97,11 +97,26 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		if request.Top < 0 {
 			limit = request.PageSize + 1
 		}
-		if request.After == "" {
-			rows, err = tx.Query(ctx, q+" ORDER BY "+keyColumn+" LIMIT $1", limit)
-		} else {
-			rows, err = tx.Query(ctx, q+" WHERE "+keyColumn+">$2::uuid ORDER BY "+keyColumn+" LIMIT $1", limit, request.After)
+		args := []any{limit}
+		var predicates []string
+		if filter := request.Filter; filter != nil {
+			condition, param, err := customFilterCondition(p, entitySet, columns, *filter)
+			if err != nil {
+				return records.RecordPage{}, err
+			}
+			predicates = append(predicates, condition)
+			if filter.Kind != records.NullLiteral {
+				args = append(args, param)
+			}
 		}
+		if request.After != "" {
+			args = append(args, request.After)
+			predicates = append(predicates, keyColumn+fmt.Sprintf(">$%d::uuid", len(args)))
+		}
+		if len(predicates) > 0 {
+			q += " WHERE " + strings.Join(predicates, " AND ")
+		}
+		rows, err = tx.Query(ctx, q+" ORDER BY "+keyColumn+" LIMIT $1", args...)
 	}
 	if err != nil {
 		return records.RecordPage{}, err
@@ -151,6 +166,30 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		page.NextAfter = *last
 	}
 	return page, nil
+}
+
+// Filtering on a field can disclose its contents through row membership,
+// even when projection omits it. Apply the same read privilege to predicates.
+func customFilterCondition(p security.Principal, entitySet string, columns []customColumn, filter records.EqualityFilter) (string, string, error) {
+	for _, c := range columns {
+		if c.name != filter.Field || !supportedCustomColumn(c) {
+			continue
+		}
+		if !security.CanField(p, entitySet, c.name, "read", c.secured) {
+			return "", "", records.ErrForbidden
+		}
+		column := pgx.Identifier{c.name}.Sanitize()
+		switch {
+		case filter.Kind == records.NullLiteral:
+			return column + " IS NULL", "", nil
+		case filter.Kind == records.StringLiteral && c.kind == "String":
+			return "lower(" + column + ")=lower($2::text)", filter.Value, nil
+		case filter.Kind == records.GUIDLiteral && c.kind == "Uniqueidentifier":
+			return column + "=$2::uuid", filter.Value, nil
+		}
+		break
+	}
+	return "", "", records.ErrInvalidFilter
 }
 
 func customProjection(p security.Principal, entitySet, primary string, columns []customColumn, selected map[string]bool) ([]string, []string, error) {

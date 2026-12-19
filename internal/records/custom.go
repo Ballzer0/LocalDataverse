@@ -7,7 +7,10 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
 
-var ErrInvalidProjection = errors.New("invalid record projection")
+var (
+	ErrInvalidProjection = errors.New("invalid record projection")
+	ErrInvalidFilter     = errors.New("invalid record filter")
+)
 
 const MaxCustomTop = 1000
 
@@ -23,6 +26,20 @@ type CustomReader interface {
 type PageRequest struct {
 	Top, PageSize int
 	After         string
+	Filter        *EqualityFilter
+}
+
+type LiteralKind uint8
+
+const (
+	StringLiteral LiteralKind = iota + 1
+	GUIDLiteral
+	NullLiteral
+)
+
+type EqualityFilter struct {
+	Field, Value string
+	Kind         LiteralKind
 }
 
 type RecordPage struct {

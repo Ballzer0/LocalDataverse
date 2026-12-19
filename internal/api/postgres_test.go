@@ -725,6 +725,60 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !strings.Contains(raw, "Protected content") || strings.Contains(raw, "Route fixture") {
 		t.Fatalf("field grant or projection failed: %s", raw)
 	}
+	filterURL := func(filter string) string {
+		return customCollection + "?$select=title&$filter=" + url.QueryEscape(filter)
+	}
+	_, raw = request("GET", filterURL("title eq 'route fixture'"), "reader", "", 200)
+	matchingRows, _ := readPage(raw)
+	if len(matchingRows) != 1 || matchingRows[0]["id"] != routeRowID {
+		t.Fatalf("case-insensitive text equality: %s", raw)
+	}
+	_, raw = request("GET", filterURL("id eq "+strings.ToUpper(routeRowID)), "reader", "", 200)
+	matchingRows, _ = readPage(raw)
+	if len(matchingRows) != 1 || matchingRows[0]["id"] != routeRowID {
+		t.Fatalf("GUID equality: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title=$1 WHERE title='extra-999'`, "D'Angelo"); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", filterURL("title eq 'D''Angelo'"), "reader", "", 200)
+	matchingRows, _ = readPage(raw)
+	if len(matchingRows) != 1 || matchingRows[0]["title"] != "D'Angelo" {
+		t.Fatalf("escaped string equality: %s", raw)
+	}
+	for _, invalid := range []string{"id eq 'not-a-guid'", "title eq " + routeRowID, "internal_note eq 'Uncataloged content'", "title ne 'foo'", "title eq 'a' or title eq 'b'"} {
+		request("GET", filterURL(invalid), "reader", "", 400)
+	}
+	request("GET", customRecordPath+"?$filter="+url.QueryEscape("title eq 'Route fixture'"), "reader", "", 400)
+	_, raw = request("GET", filterURL("private eq 'Protected content'"), "reader", "", 200)
+	matchingRows, _ = readPage(raw)
+	if len(matchingRows) != 1 || matchingRows[0]["id"] != routeRowID || matchingRows[0]["private"] != nil {
+		t.Fatalf("authorized filter must not change projection: %s", raw)
+	}
+	_, raw = request("GET", filterURL("private eq null"), "reader", "", 200, "odata.maxpagesize=2")
+	matchingRows, filteredNext := readPage(raw)
+	if len(matchingRows) != 2 || filteredNext == "" {
+		t.Fatalf("matchingRows first page: %s", raw)
+	}
+	_, raw = request("GET", filteredNext, "reader", "", 200, "odata.maxpagesize=2")
+	matchingRows, again = readPage(raw)
+	if len(matchingRows) != 2 || again == "" || matchingRows[0]["title"] != "extra-3" {
+		t.Fatalf("matchingRows continuation: %s", raw)
+	}
+	later, err := url.Parse(filteredNext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := later.Query()
+	changed.Set("$filter", "title eq 'extra-3'")
+	later.RawQuery = changed.Encode()
+	request("GET", later.String(), "reader", "", 400)
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records'`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", filterURL("private eq 'Protected content'"), "reader", "", 403)
+	request("GET", filterURL("private eq null"), "reader", "", 403)
+	request("GET", filteredNext, "reader", "", 403, "odata.maxpagesize=2")
 	request("PATCH", customRecordPath, "admin", `{"title":"changed"}`, 404)
 	_, raw = request("GET", customRecordPath, "admin", "", 200)
 	if !strings.Contains(raw, "Route fixture") {

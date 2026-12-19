@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"maps"
@@ -33,7 +34,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	selected, top, cursor, ok := parseCustomReadOptions(r.URL.RawQuery, id != "")
+	query, ok := parseCustomReadOptions(r.URL.RawQuery, id != "")
 	if !ok {
 		problem(w, 400, "Unsupported or invalid custom record query.")
 		return
@@ -43,14 +44,14 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	var err error
 	if id == "" {
 		pageSize, preferred, valid := customPagePreference(r.Header.Values("Prefer"))
-		if !valid || (top >= 0 && preferred) {
+		if !valid || (query.top >= 0 && preferred) {
 			problem(w, 400, "Invalid custom page size or paging with $top.")
 			return
 		}
 		after := ""
-		if cursor != "" {
+		if query.cursor != "" {
 			var size int
-			after, size, valid = parseCustomCursor(cursor, entitySet)
+			after, size, valid = parseCustomCursor(query.cursor, entitySet, query.fingerprint())
 			if !valid || (preferred && size != pageSize) {
 				problem(w, 400, "Invalid custom continuation token or page size.")
 				return
@@ -58,24 +59,22 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			pageSize = size
 		}
 		var page records.RecordPage
-		page, err = reader.CustomRecords(r.Context(), p, entitySet, selected, records.PageRequest{Top: top, PageSize: pageSize, After: after})
+		page, err = reader.CustomRecords(r.Context(), p, entitySet, query.selected, records.PageRequest{Top: query.top, PageSize: pageSize, After: after, Filter: query.filter})
 		list := map[string]any{"@odata.context": contextURL, "value": page.Rows}
 		if err == nil {
 			if preferred {
 				w.Header().Set("Preference-Applied", "odata.maxpagesize="+strconv.Itoa(pageSize))
 			}
 			if page.NextAfter != "" {
-				next := url.Values{"$skiptoken": {encodeCustomCursor(entitySet, page.NextAfter, pageSize)}}
-				if selected != nil {
-					next.Set("$select", strings.Join(slices.Sorted(maps.Keys(selected)), ","))
-				}
+				next := query.linkOptions()
+				next.Set("$skiptoken", encodeCustomCursor(entitySet, page.NextAfter, pageSize, query.fingerprint()))
 				list["@odata.nextLink"] = base + entitySet + "?" + next.Encode()
 			}
 		}
 		payload = list
 	} else {
 		var row map[string]*string
-		row, err = reader.CustomRecord(r.Context(), p, entitySet, id, selected)
+		row, err = reader.CustomRecord(r.Context(), p, entitySet, id, query.selected)
 		if err == nil {
 			contextURL += "/$entity"
 			row["@odata.context"] = &contextURL
@@ -83,6 +82,8 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		payload = row
 	}
 	switch {
+	case errors.Is(err, records.ErrInvalidFilter):
+		problem(w, 400, "Invalid record filter.")
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")
 	case err != nil:
@@ -92,70 +93,126 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	}
 }
 
-func parseCustomReadOptions(raw string, keyed bool) (map[string]bool, int, string, bool) {
+type customReadQuery struct {
+	selected           map[string]bool
+	top                int
+	cursor, filterText string
+	filter             *records.EqualityFilter
+}
+
+func (q customReadQuery) linkOptions() url.Values {
+	options := url.Values{}
+	if q.selected != nil {
+		options.Set("$select", strings.Join(slices.Sorted(maps.Keys(q.selected)), ","))
+	}
+	if q.filter != nil {
+		options.Set("$filter", q.filterText)
+	}
+	return options
+}
+
+func (q customReadQuery) fingerprint() string {
+	sum := sha256.Sum256([]byte(q.linkOptions().Encode()))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func parseCustomReadOptions(raw string, keyed bool) (customReadQuery, bool) {
+	q := customReadQuery{top: -1}
 	if raw == "" {
-		return nil, -1, "", true
+		return q, true
 	}
 	if len(raw) > 8192 {
-		return nil, -1, "", false
+		return q, false
 	}
 	values, err := url.ParseQuery(raw)
 	if err != nil || len(values) == 0 {
-		return nil, -1, "", false
+		return q, false
 	}
-	var selected map[string]bool
-	top, cursor := -1, ""
 	for key, entries := range values {
 		if len(entries) != 1 {
-			return nil, -1, "", false
+			return q, false
 		}
+		value := entries[0]
 		switch key {
 		case "$select":
-			selected = map[string]bool{}
-			for _, name := range strings.Split(entries[0], ",") {
+			q.selected = map[string]bool{}
+			for _, name := range strings.Split(value, ",") {
 				name = strings.TrimSpace(name)
-				if !customProperty.MatchString(name) || selected[name] {
-					return nil, -1, "", false
+				if !customProperty.MatchString(name) || q.selected[name] {
+					return q, false
 				}
-				selected[name] = true
+				q.selected[name] = true
 			}
 		case "$top":
-			n, err := strconv.Atoi(entries[0])
-			if keyed || err != nil || !customTop.MatchString(entries[0]) || n > records.MaxCustomTop {
-				return nil, -1, "", false
+			n, err := strconv.Atoi(value)
+			if keyed || err != nil || !customTop.MatchString(value) || n > records.MaxCustomTop {
+				return q, false
 			}
-			top = n
+			q.top = n
 		case "$skiptoken":
-			if keyed || entries[0] == "" || len(entries[0]) > 200 {
-				return nil, -1, "", false
+			if keyed || value == "" || len(value) > 256 {
+				return q, false
 			}
-			cursor = entries[0]
+			q.cursor = value
+		case "$filter":
+			f, ok := parseCustomEquality(value)
+			if keyed || !ok {
+				return q, false
+			}
+			q.filter, q.filterText = &f, value
 		default:
-			return nil, -1, "", false
+			return q, false
 		}
 	}
-	if cursor != "" && top >= 0 {
-		return nil, -1, "", false
+	if q.cursor != "" && q.top >= 0 {
+		return q, false
 	}
-	return selected, top, cursor, true
+	// Keep enough room for the continuation URL we may emit.
+	if len(q.linkOptions().Encode()) > 7800 {
+		return q, false
+	}
+	return q, true
+}
+
+var customEquality = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +eq +(.*)$`)
+var odataStringLiteral = regexp.MustCompile(`^'(?:[^']|'')*'$`)
+
+func parseCustomEquality(text string) (records.EqualityFilter, bool) {
+	parts := customEquality.FindStringSubmatch(text)
+	if parts == nil {
+		return records.EqualityFilter{}, false
+	}
+	f := records.EqualityFilter{Field: parts[1]}
+	v := parts[2]
+	switch {
+	case v == "null":
+		f.Kind = records.NullLiteral
+	case guid.MatchString(v):
+		f.Kind, f.Value = records.GUIDLiteral, strings.ToLower(v)
+	case odataStringLiteral.MatchString(v) && !strings.ContainsRune(v, 0):
+		f.Kind, f.Value = records.StringLiteral, strings.ReplaceAll(v[1:len(v)-1], "''", "'")
+	default:
+		return f, false
+	}
+	return f, true
 }
 
 // A continuation is an untrusted bookmark, never authorization. Each page
 // resolves the current principal and applies the same table and field grants.
-func encodeCustomCursor(entitySet, id string, size int) string {
-	return base64.RawURLEncoding.EncodeToString([]byte("v1." + entitySet + "." + id + "." + strconv.Itoa(size)))
+func encodeCustomCursor(entitySet, id string, size int, fingerprint string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte("v2." + entitySet + "." + id + "." + strconv.Itoa(size) + "." + fingerprint))
 }
-func parseCustomCursor(token, entitySet string) (string, int, bool) {
+func parseCustomCursor(token, entitySet, fingerprint string) (string, int, bool) {
 	data, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	if err != nil {
 		return "", 0, false
 	}
 	parts := strings.Split(string(data), ".")
-	if len(parts) != 4 || parts[0] != "v1" || parts[1] != entitySet || !guid.MatchString(parts[2]) {
+	if len(parts) != 5 || parts[0] != "v2" || parts[4] != fingerprint || parts[1] != entitySet || !guid.MatchString(parts[2]) {
 		return "", 0, false
 	}
 	size, err := strconv.Atoi(parts[3])
-	if err != nil || size < 1 || size > records.MaxCustomTop || encodeCustomCursor(entitySet, parts[2], size) != token {
+	if err != nil || size < 1 || size > records.MaxCustomTop || encodeCustomCursor(entitySet, parts[2], size, fingerprint) != token {
 		return "", 0, false
 	}
 	return parts[2], size, true
