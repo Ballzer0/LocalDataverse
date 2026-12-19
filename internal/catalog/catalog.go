@@ -21,6 +21,17 @@ type Table struct {
 	DisplayName, Description []LocalizedLabel
 }
 
+type ChoiceOption struct {
+	Value int32
+	Label []LocalizedLabel
+}
+
+type LocalChoice struct {
+	ID      string
+	Name    string
+	Options []ChoiceOption
+}
+
 type Attribute struct {
 	ID                       string
 	LogicalName              string
@@ -30,6 +41,7 @@ type Attribute struct {
 	Secured                  bool
 	StringMaxLength          *int32
 	LookupTargets            []string
+	LocalChoice              *LocalChoice
 	DisplayName, Description []LocalizedLabel
 }
 

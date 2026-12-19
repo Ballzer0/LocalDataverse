@@ -66,14 +66,15 @@ func tableProperties(t catalog.Table, language int) map[string]any {
 }
 
 const (
-	crmTypeNamespace    = "Microsoft.Dynamics.CRM."
-	stringAttributeCast = crmTypeNamespace + "StringAttributeMetadata"
-	guidAttributeCast   = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
-	lookupAttributeCast = crmTypeNamespace + "LookupAttributeMetadata"
+	crmTypeNamespace      = "Microsoft.Dynamics.CRM."
+	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
+	guidAttributeCast     = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
+	lookupAttributeCast   = crmTypeNamespace + "LookupAttributeMetadata"
+	picklistAttributeCast = crmTypeNamespace + "PicklistAttributeMetadata"
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast
+	return cast == stringAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
 }
 
 func matchesAttributeCast(cast, attributeType string) bool {
@@ -84,6 +85,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return attributeType == "String"
 	case guidAttributeCast:
 		return attributeType == "Uniqueidentifier"
+	case picklistAttributeCast:
+		return attributeType == "Picklist"
 	case lookupAttributeCast:
 		return attributeType == "Lookup" || attributeType == "Customer" || attributeType == "Owner"
 	default:
@@ -218,9 +221,32 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 		if query.attributeType != "" && a.Type != query.attributeType {
 			continue
 		}
-		out = append(out, metadataProjection(attributeProperties(a, query.language, query.cast), query.selected))
+		row := metadataProjection(attributeProperties(a, query.language, query.cast), query.selected)
+		if query.expandLocalChoice {
+			choice := localChoiceProperties(a.LocalChoice, query.language)
+			if choice != nil && query.choiceOptionsOnly {
+				choice = metadataProjection(choice, map[string]bool{"MetadataId": true, "Options": true})
+			}
+			row["OptionSet"] = choice
+		}
+		out = append(out, row)
 	}
 	return out, nil
+}
+
+func localChoiceProperties(c *catalog.LocalChoice, language int) map[string]any {
+	if c == nil {
+		return nil
+	}
+	type option struct {
+		Value int32
+		Label metadataLabel
+	}
+	options := make([]option, 0, len(c.Options))
+	for _, o := range c.Options {
+		options = append(options, option{Value: o.Value, Label: labelProperty(o.Label, language)})
+	}
+	return map[string]any{"MetadataId": c.ID, "Name": c.Name, "IsGlobal": false, "OptionSetType": "Picklist", "Options": options}
 }
 
 func replyMetadata(w http.ResponseWriter, contextURL string, keyed bool, rows []map[string]any) {

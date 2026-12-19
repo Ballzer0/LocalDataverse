@@ -64,6 +64,8 @@ func TestMetadataServiceModel(t *testing.T) {
 		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, 0, ""),
 		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),
 		"UniqueIdentifierAttributeMetadata": attributeProperties(catalog.Attribute{}, 0, guidAttributeCast),
+		"PicklistAttributeMetadata":         attributeProperties(catalog.Attribute{}, 0, picklistAttributeCast),
+		"OptionSetMetadata":                 localChoiceProperties(&catalog.LocalChoice{}, 0),
 		"LookupAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, lookupAttributeCast),
 	}
 	// Resolve inherited fields explicitly; derived casts must match the served model.
@@ -79,7 +81,13 @@ func TestMetadataServiceModel(t *testing.T) {
 		typeProperties[typ.Name] = props
 	}
 	modelsChecked, navChecked := 0, false
+	choiceNavChecked := false
 	for _, typ := range doc.Schema.Types {
+		if typ.Name == "EnumAttributeMetadata" && typ.Base == crmTypeNamespace+"AttributeMetadata" {
+			for _, n := range typ.Navigation {
+				choiceNavChecked = choiceNavChecked || (n.Name == "OptionSet" && n.Type == crmTypeNamespace+"OptionSetMetadata")
+			}
+		}
 		sample, ok := samples[typ.Name]
 		if !ok {
 			continue
@@ -92,6 +100,9 @@ func TestMetadataServiceModel(t *testing.T) {
 			for name := range typeProperties["AttributeMetadata"] {
 				names[name] = true
 			}
+		}
+		if typ.Name == "PicklistAttributeMetadata" {
+			expectedBase = crmTypeNamespace + "EnumAttributeMetadata"
 		}
 		if typ.Base != expectedBase {
 			t.Errorf("%s base type = %q, want %q", typ.Name, typ.Base, expectedBase)
@@ -115,7 +126,7 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 		}
 	}
-	if modelsChecked != len(samples) || !navChecked {
+	if modelsChecked != len(samples) || !navChecked || !choiceNavChecked {
 		t.Fatal("CSDL does not declare the implemented navigation and all metadata types")
 	}
 }

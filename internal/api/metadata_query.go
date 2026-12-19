@@ -11,7 +11,7 @@ import (
 
 var (
 	logicalNameFilter   = regexp.MustCompile("^LogicalName +eq +'([a-z][a-z0-9_]*)'$")
-	attributeTypeFilter = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier|Lookup|Customer|Owner)'$")
+	attributeTypeFilter = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier|Lookup|Customer|Owner|Picklist)'$")
 )
 
 type metadataScope uint8
@@ -25,12 +25,14 @@ const (
 )
 
 type metadataQuery struct {
-	selected      map[string]bool
-	cast          string
-	language      int
-	logicalName   string
-	attributeType string
-	attributes    *metadataQuery
+	selected          map[string]bool
+	cast              string
+	language          int
+	logicalName       string
+	attributeType     string
+	attributes        *metadataQuery
+	expandLocalChoice bool
+	choiceOptionsOnly bool
 }
 
 // Decode only the outer query string. The inner Attribute options have already
@@ -99,6 +101,11 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				return metadataQuery{}, false
 			}
 		case "$expand":
+			if isAttribute && cast == picklistAttributeCast && (value == "OptionSet" || value == "OptionSet($select=Options)") {
+				out.expandLocalChoice = true
+				out.choiceOptionsOnly = value != "OptionSet"
+				continue
+			}
 			if scope != keyedTable {
 				return metadataQuery{}, false
 			}

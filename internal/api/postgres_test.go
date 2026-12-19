@@ -367,6 +367,62 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal("catalog allowed a lookup target to reference an unknown table")
 	}
 
+	const choiceID = "28596acc-1c8f-441f-b1e6-c90233888662"
+	if _, err := fixtures.Exec(ctx, `WITH attrs AS (
+		INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)
+		SELECT gen_random_uuid(),$1::uuid,n,n,'Picklist' FROM (VALUES ('colour'),('unconfigured')) v(n)
+		RETURNING id,logical_name
+	), choice AS (
+		INSERT INTO catalog_local_choices(id,attribute_id,name)
+		SELECT $2::uuid,id,'test_colours' FROM attrs WHERE logical_name='colour'
+		RETURNING id
+	)
+	INSERT INTO catalog_local_choice_options(choice_id,value,position,label)
+	SELECT id,value,position,label FROM choice CROSS JOIN (VALUES
+		(10,1,'[{"Label":"Blue","LanguageCode":1033}]'::jsonb),
+		(40,0,'[{"Label":"Red","LanguageCode":1033},{"Label":"Rød","LanguageCode":1044}]'::jsonb)
+	) AS options(value,position,label)`, customID, choiceID); err != nil {
+		t.Fatal(err)
+	}
+	picklist := customAttrs + "(LogicalName='colour')/" + picklistAttributeCast
+	_, raw = request("GET", picklist+"?$select=LogicalName&$expand=OptionSet&LabelLanguages=1044", "reader", "", 200)
+	var pick struct {
+		ID        string `json:"MetadataId"`
+		OptionSet struct {
+			ID                  string `json:"MetadataId"`
+			Name, OptionSetType string
+			IsGlobal            *bool
+			Options             []struct {
+				Value int
+				Label metadataLabel
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &pick); err != nil {
+		t.Fatal(err)
+	}
+	choice := pick.OptionSet
+	if pick.ID == "" || choice.ID != choiceID || choice.Name != "test_colours" || choice.OptionSetType != "Picklist" ||
+		choice.IsGlobal == nil || *choice.IsGlobal || len(choice.Options) != 2 || choice.Options[0].Value != 40 || choice.Options[1].Value != 10 ||
+		len(choice.Options[0].Label.LocalizedLabels) != 1 || choice.Options[0].Label.LocalizedLabels[0].Label != "Rød" ||
+		choice.Options[0].Label.UserLocalizedLabel == nil || choice.Options[0].Label.UserLocalizedLabel.Label != "Red" ||
+		choice.Options[1].Label.LocalizedLabels == nil || len(choice.Options[1].Label.LocalizedLabels) != 0 {
+		t.Fatalf("unexpected expanded choice: %s", raw)
+	}
+	_, raw = request("GET", customAttrs+"("+pick.ID+")/"+picklistAttributeCast+"?$expand=OptionSet($select=Options)", "reader", "", 200)
+	if !strings.Contains(raw, choiceID) || !strings.Contains(raw, `"Options":[`) || strings.Contains(raw, `"IsGlobal"`) {
+		t.Fatalf("nested choice projection: %s", raw)
+	}
+	_, raw = request("GET", customAttrs+"/"+picklistAttributeCast+"?$select=LogicalName&$expand=OptionSet", "reader", "", 200)
+	if !strings.Contains(raw, `"LogicalName":"unconfigured","MetadataId":`) || !strings.Contains(raw, `"OptionSet":null`) {
+		t.Fatalf("missing option set must be represented as null: %s", raw)
+	}
+	request("GET", customAttrs+"?$expand=OptionSet", "reader", "", 400)
+	request("GET", picklist+"?$expand=OptionSet($select=Unknown)", "reader", "", 400)
+	request("GET", picklist+"?$expand=OptionSet", "unknown", "", 403)
+	request("PATCH", picklist, "admin", `{"OptionSet":null}`, 405)
+	request("GET", customAttrs+"(LogicalName='label')/"+picklistAttributeCast, "reader", "", 404)
+
 	_, raw = request("GET", meta+"?$select=LogicalName", "reader", "", 200)
 	var list struct{ Value []map[string]any }
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {
