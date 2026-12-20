@@ -380,6 +380,63 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal("catalog allowed a lookup target to reference an unknown table")
 	}
 
+	const relationshipID = "28596acc-1c8f-441f-b1e6-c90233888739"
+	_, err := fixtures.Exec(ctx, `INSERT INTO catalog_one_to_many_relationships
+		SELECT $1,'Account_TestCatalogParent',id,$2,'Account_TestCatalogChildren','parentAccount'
+		FROM catalog_attributes WHERE table_id=$3 AND logical_name='parent'`, relationshipID, tableID, customID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_one_to_many_relationships WHERE id=$1`, relationshipID); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_one_to_many_relationships
+		SELECT gen_random_uuid(),'Invalid_Target',id,$1,'WrongTarget','parentWrong'
+		FROM catalog_attributes WHERE table_id=$1 AND logical_name='parent'`, customID); err == nil {
+		t.Fatal("relationship accepted a target not declared for the lookup")
+	}
+	parentRelationships := meta + "(LogicalName='account')/OneToManyRelationships"
+	childRelationships := meta + "(" + customID + ")/ManyToOneRelationships"
+	for _, relationshipURL := range []string{parentRelationships, childRelationships} {
+		_, raw = request("GET", relationshipURL, "reader", "", 200)
+		var result struct{ Value []map[string]string }
+		if err := json.Unmarshal([]byte(raw), &result); err != nil || len(result.Value) != 1 {
+			t.Fatalf("unexpected relationship listing: %v, %s", err, raw)
+		}
+		got := result.Value[0]
+		if got["MetadataId"] != relationshipID || got["SchemaName"] != "Account_TestCatalogParent" ||
+			got["ReferencedEntity"] != "account" || got["ReferencedAttribute"] != "accountid" ||
+			got["ReferencingEntity"] != "testcatalog1" || got["ReferencingAttribute"] != "parent" ||
+			got["ReferencedEntityNavigationPropertyName"] != "Account_TestCatalogChildren" ||
+			got["ReferencingEntityNavigationPropertyName"] != "parentAccount" {
+			t.Fatalf("metadata sides disagree: %s", raw)
+		}
+		_, raw = request("GET", relationshipURL+"("+relationshipID+")?$select=SchemaName", "reader", "", 200)
+		if !strings.Contains(raw, relationshipID) || !strings.Contains(raw, "Account_TestCatalogParent") || strings.Contains(raw, "ReferencedEntity") {
+			t.Fatalf("keyed relationship projection: %s", raw)
+		}
+		request("GET", relationshipURL+"?$filter="+url.QueryEscape("SchemaName eq 'Account_TestCatalogParent'"), "reader", "", 200)
+		_, raw = request("GET", relationshipURL+"?$filter="+url.QueryEscape("SchemaName eq 'NotPresent'"), "reader", "", 200)
+		if !strings.Contains(raw, `"value":[]`) {
+			t.Fatalf("schema-name filter ignored: %s", raw)
+		}
+		request("GET", relationshipURL+"?$select=Unsupported", "reader", "", 400)
+		request("GET", relationshipURL+"?$filter="+url.QueryEscape("LogicalName eq 'parent'"), "reader", "", 400)
+		request("GET", relationshipURL+"(bad)", "reader", "", 400)
+		request("POST", relationshipURL, "admin", `{}`, 405)
+	}
+	request("GET", meta+"(LogicalName='testcatalog2')/ManyToOneRelationships("+relationshipID+")", "reader", "", 404)
+	request("GET", meta+"(LogicalName='missing')/OneToManyRelationships", "reader", "", 404)
+	request("GET", parentRelationships, "unknown", "", 403)
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	for _, want := range []string{`Name="OneToManyRelationships"`, `Name="ManyToOneRelationships"`, `Name="OneToManyRelationshipMetadata"`} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("CSDL missing %s", want)
+		}
+	}
+
 	const choiceID = "28596acc-1c8f-441f-b1e6-c90233888662"
 	if _, err := fixtures.Exec(ctx, `WITH attrs AS (
 		INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)
@@ -1125,6 +1182,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", customCollection+"?$top=2", "reader", "", 403)
 	request("GET", next, "reader", "", 403)
 	request("GET", keyed+"/Attributes", "reader", "", 200)
+	request("GET", parentRelationships, "reader", "", 200)
 	request("GET", path, "unknown", "", 403)
 	request("DELETE", path, "admin", "", 204)
 }

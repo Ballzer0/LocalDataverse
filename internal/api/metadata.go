@@ -122,6 +122,12 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		problem(w, 400, "Invalid entity metadata key.")
 		return
 	}
+	if len(parts) == 2 && key != "" {
+		if name, direction := relationshipSegment(parts[1]); name != "" {
+			s.serveRelationshipMetadata(w, r, key, parts[1], name, direction)
+			return
+		}
+	}
 	var attrKey, cast string
 	scope := tableCollection
 	switch {

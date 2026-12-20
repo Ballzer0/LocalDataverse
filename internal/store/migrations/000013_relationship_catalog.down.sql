@@ -1,0 +1,1 @@
+DROP TABLE catalog_one_to_many_relationships;

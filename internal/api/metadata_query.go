@@ -23,6 +23,8 @@ const (
 	keyedAttribute
 	expandedAttributes
 	globalChoices
+	relationshipCollection
+	keyedRelationship
 )
 
 type metadataQuery struct {
@@ -30,6 +32,7 @@ type metadataQuery struct {
 	cast          string
 	language      int
 	logicalName   string
+	schemaName    string
 	attributeType string
 	attributes    *metadataQuery
 	choiceExpands map[string]bool // true requests only Options and the key
@@ -46,9 +49,12 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 	if raw == "" {
 		return out, true
 	}
+	isRelationship := scope == relationshipCollection || scope == keyedRelationship
 	isAttribute := scope == attributeCollection || scope == keyedAttribute || scope == expandedAttributes
 	sample := tableProperties(catalog.Table{}, 0)
-	if isAttribute {
+	if isRelationship {
+		sample = relationshipProperties(catalog.Relationship{})
+	} else if isAttribute {
 		sample = attributeProperties(catalog.Attribute{}, 0, cast)
 	} else if scope == globalChoices {
 		sample = choiceProperties(&catalog.ChoiceSet{}, 0, cast != "")
@@ -87,11 +93,19 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 			out.selected["MetadataId"] = true
 		case "LabelLanguages":
 			n, err := strconv.Atoi(value)
-			if !decode || err != nil || n < 1000 || n > 99999 || strconv.Itoa(n) != value {
+			if isRelationship || !decode || err != nil || n < 1000 || n > 99999 || strconv.Itoa(n) != value {
 				return metadataQuery{}, false
 			}
 			out.language = n
 		case "$filter":
+			if isRelationship {
+				m := schemaNameFilter.FindStringSubmatch(value)
+				if scope != relationshipCollection || m == nil {
+					return metadataQuery{}, false
+				}
+				out.schemaName = m[1]
+				continue
+			}
 			if scope == keyedTable || scope == keyedAttribute || scope == globalChoices {
 				return metadataQuery{}, false
 			}

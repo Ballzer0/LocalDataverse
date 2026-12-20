@@ -19,6 +19,19 @@
   <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
   <Property Name="Description" Type="Microsoft.Dynamics.CRM.Label"/>
   <NavigationProperty Name="Attributes" Type="Collection(Microsoft.Dynamics.CRM.AttributeMetadata)" ContainsTarget="true"/>
+  <NavigationProperty Name="OneToManyRelationships" Type="Collection(Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata)" ContainsTarget="true"/>
+  <NavigationProperty Name="ManyToOneRelationships" Type="Collection(Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata)" ContainsTarget="true"/>
+</EntityType>
+<EntityType Name="RelationshipMetadataBase" BaseType="Microsoft.Dynamics.CRM.MetadataBase" Abstract="true">
+  <Property Name="SchemaName" Type="Edm.String"/>
+</EntityType>
+<EntityType Name="OneToManyRelationshipMetadata" BaseType="Microsoft.Dynamics.CRM.RelationshipMetadataBase">
+  <Property Name="ReferencedEntity" Type="Edm.String"/>
+  <Property Name="ReferencedAttribute" Type="Edm.String"/>
+  <Property Name="ReferencingEntity" Type="Edm.String"/>
+  <Property Name="ReferencingAttribute" Type="Edm.String"/>
+  <Property Name="ReferencedEntityNavigationPropertyName" Type="Edm.String"/>
+  <Property Name="ReferencingEntityNavigationPropertyName" Type="Edm.String"/>
 </EntityType>
 <EntityType Name="AttributeMetadata" BaseType="Microsoft.Dynamics.CRM.MetadataBase">
   <Property Name="LogicalName" Type="Edm.String"/>
