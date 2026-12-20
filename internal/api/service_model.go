@@ -58,12 +58,14 @@ type csdlRecordSet struct {
 	Restrictions string   `xml:",innerxml"`
 }
 
-// Custom records do not yet support insert.
 const readRestrictions = `<Annotation Term="Capabilities.ReadRestrictions"><Record>
 <PropertyValue Property="Readable" Bool="true"/>
 <PropertyValue Property="ReadByKeyRestrictions"><Record><PropertyValue Property="Readable" Bool="true"/></Record></PropertyValue>
-</Record></Annotation>
-<Annotation Term="Capabilities.InsertRestrictions"><Record><PropertyValue Property="Insertable" Bool="false"/></Record></Annotation>`
+</Record></Annotation>`
+
+func insertRestriction(insertable bool) string {
+	return fmt.Sprintf(`<Annotation Term="Capabilities.InsertRestrictions"><Record><PropertyValue Property="Insertable" Bool="%t"/></Record></Annotation>`, insertable)
+}
 
 func updateRestriction(updatable bool) string {
 	return fmt.Sprintf(`<Annotation Term="Capabilities.UpdateRestrictions"><Record><PropertyValue Property="Updatable" Bool="%t"/></Record></Annotation>`, updatable)
@@ -100,7 +102,7 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 		if err := typeEncoder.Encode(typ); err != nil {
 			return "", err
 		}
-		if err := setEncoder.Encode(csdlRecordSet{Name: set.EntitySet, Type: crmTypeNamespace + set.LogicalName, Restrictions: readRestrictions + updateRestriction(set.Updatable) + deleteRestriction(set.Deletable)}); err != nil {
+		if err := setEncoder.Encode(csdlRecordSet{Name: set.EntitySet, Type: crmTypeNamespace + set.LogicalName, Restrictions: readRestrictions + insertRestriction(set.Insertable) + updateRestriction(set.Updatable) + deleteRestriction(set.Deletable)}); err != nil {
 			return "", err
 		}
 	}

@@ -33,6 +33,11 @@ type CustomUpdater interface {
 	UpdateCustomRecord(context.Context, security.Principal, string, string, map[string]*string) error
 }
 
+// CustomCreator inserts one record and returns its generated GUID.
+type CustomCreator interface {
+	CreateCustomRecord(context.Context, security.Principal, string, map[string]*string) (string, error)
+}
+
 // PageRequest is either an explicit Top (Top >= 0) or UUID keyset paging.
 type PageRequest struct {
 	Top, PageSize int
@@ -67,7 +72,7 @@ type ReadModel interface {
 type ReadSet struct {
 	EntitySet, LogicalName, PrimaryKey string
 	Properties                         []ReadProperty
-	Deletable, Updatable               bool
+	Deletable, Updatable, Insertable   bool
 }
 
 type ReadProperty struct {

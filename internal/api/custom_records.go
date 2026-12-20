@@ -26,7 +26,7 @@ var customProperty = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 var customTop = regexp.MustCompile(`^[0-9]+$`)
 
 func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, path string) {
-	if r.Method != http.MethodGet && r.Method != http.MethodDelete && r.Method != http.MethodPatch {
+	if r.Method != http.MethodGet && r.Method != http.MethodDelete && r.Method != http.MethodPatch && r.Method != http.MethodPost {
 		problem(w, 404, "Resource not found.")
 		return
 	}
@@ -43,6 +43,10 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	}
 	if r.Method == http.MethodPatch {
 		s.updateCustomRecord(w, r, p, entitySet, id)
+		return
+	}
+	if r.Method == http.MethodPost {
+		s.createCustomRecord(w, r, p, entitySet, id)
 		return
 	}
 	reader, ok := s.records.(records.CustomReader)
@@ -297,7 +301,7 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 400, "Update takes no query options.")
 		return
 	}
-	changes, ok := parseCustomUpdate(w, r)
+	changes, ok := parseCustomWrite(w, r, false)
 	if !ok {
 		problem(w, 400, "Expected a non-empty JSON object of string or null properties.")
 		return
@@ -309,7 +313,7 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func parseCustomUpdate(w http.ResponseWriter, r *http.Request) (map[string]*string, bool) {
+func parseCustomWrite(w http.ResponseWriter, r *http.Request, allowEmpty bool) (map[string]*string, bool) {
 	if len(r.Header.Values("Content-Type")) != 1 {
 		return nil, false
 	}
@@ -345,5 +349,33 @@ func parseCustomUpdate(w http.ResponseWriter, r *http.Request) (map[string]*stri
 		return nil, false
 	}
 	_, err = d.Token()
-	return out, len(out) > 0 && errors.Is(err, io.EOF)
+	return out, (allowEmpty || len(out) > 0) && errors.Is(err, io.EOF)
+}
+
+func (s *server) createCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string) {
+	creator, ok := s.records.(records.CustomCreator)
+	if id != "" || !ok {
+		problem(w, 404, "Resource not found.")
+		return
+	}
+	if len(r.Header.Values("Prefer")) > 0 {
+		problem(w, 501, "Custom create response preferences are not implemented.")
+		return
+	}
+	if r.URL.RawQuery != "" {
+		problem(w, 400, "Create takes no query options.")
+		return
+	}
+	values, ok := parseCustomWrite(w, r, true)
+	if !ok {
+		problem(w, 400, "Expected a JSON object of string or null properties.")
+		return
+	}
+	newID, err := creator.CreateCustomRecord(r.Context(), p, entitySet, values)
+	if err != nil {
+		operationProblem(w, err)
+		return
+	}
+	w.Header().Set("OData-EntityId", base+entitySet+"("+newID+")")
+	w.WriteHeader(http.StatusNoContent)
 }

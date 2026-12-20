@@ -160,17 +160,17 @@ type customRoute struct {
 func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string) (customRoute, error) {
 	var route customRoute
 	var ownership string
-	var allowDelete, allowUpdate bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update
+	var allowDelete, allowUpdate, allowCreate bool
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate)
+		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
 	if err != nil {
 		return customRoute{}, err
 	}
-	enabled := op == "read" || (op == "delete" && allowDelete) || (op == "write" && allowUpdate)
+	enabled := op == "read" || (op == "delete" && allowDelete) || (op == "write" && allowUpdate) || (op == "create" && allowCreate)
 	if ownership != "OrganizationOwned" || !enabled {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -285,7 +285,7 @@ func (c customColumn) validPrimary() bool {
 }
 
 func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
-	rows, err := s.pool.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,r.allow_update,
+	rows, err := s.pool.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,r.allow_update,r.allow_create,
 		COALESCE(a.logical_name,''),COALESCE(a.attribute_type,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false)
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
@@ -305,14 +305,14 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 	}
 	for rows.Next() {
 		var set, logical, key string
-		var deletable, updatable bool
+		var deletable, updatable, insertable bool
 		var column customColumn
-		if err := rows.Scan(&set, &logical, &key, &deletable, &updatable, &column.name, &column.kind, &column.secured, &column.primary); err != nil {
+		if err := rows.Scan(&set, &logical, &key, &deletable, &updatable, &insertable, &column.name, &column.kind, &column.secured, &column.primary); err != nil {
 			return nil, err
 		}
 		if current.EntitySet != set {
 			flush()
-			current = records.ReadSet{EntitySet: set, LogicalName: logical, PrimaryKey: key, Deletable: deletable, Updatable: updatable}
+			current = records.ReadSet{EntitySet: set, LogicalName: logical, PrimaryKey: key, Deletable: deletable, Updatable: updatable, Insertable: insertable}
 			validKey = false
 		}
 		if supportedCustomColumn(column) {

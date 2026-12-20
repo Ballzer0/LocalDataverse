@@ -892,10 +892,77 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	patch(deleteURL, "admin", `{"title":"must not be inserted"}`, 404)
 	request("GET", deleteURL, "admin", "", 404)
 
+	var beforeCreates int
+	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_records`).Scan(&beforeCreates); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", customCollection, "admin", `{"title":"disabled create"}`, 404)
+	for _, q := range []string{
+		`UPDATE catalog_record_routes SET allow_create=true WHERE table_id='` + routeTableID + `'`,
+		`UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id='` + routeTableID + `' AND logical_name IN ('title','private')`,
+		`ALTER TABLE record_data.fixture_records ALTER COLUMN title SET DEFAULT 'From migration default'`,
+	} {
+		if _, err := fixtures.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	if !strings.Contains(raw, `Property="Insertable" Bool="true"`) {
+		t.Fatal("CSDL did not advertise custom creation")
+	}
+	request("POST", customCollection, "reader", `{"title":"write is not create"}`, 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','create','basic')`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", customCollection, "reader", `{"title":"basic create is insufficient"}`, 403)
+	if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity='fixture_records' AND operation='create'`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", customCollection, "reader", `{"title":"field failure","private":"write is not create"}`, 403)
+	for _, body := range []string{
+		`{"title":null}`, `{"title":400}`, `{"title":"first","title":"second"}`, `{"title":"valid","id":"` + secondCustomID + `"}`,
+		`{"title":"valid","external_id":"` + secondCustomID + `"}`, `{"title":"valid","internal_note":"hidden"}`,
+	} {
+		request("POST", customCollection, "admin", body, 400)
+	}
+	request("POST", customCollection+"?$select=title", "reader", `{"title":"bad query"}`, 400)
+	request("POST", customCollection, "reader", `{"title":"unsupported representation"}`, 501, "return=representation")
+	request("POST", customRecordPath, "admin", `{"title":"not a collection"}`, 404)
+	var afterRejectedCreates int
+	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_records`).Scan(&afterRejectedCreates); err != nil || beforeCreates != afterRejectedCreates {
+		t.Fatalf("rejected creates changed row count: %d -> %d, %v", beforeCreates, afterRejectedCreates, err)
+	}
+
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','private','create')`, role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	h, raw = request("POST", customCollection, "reader", `{"title":"Created through API","private":"Create-only secret"}`, 204)
+	createdURL := h.Get("OData-EntityId")
+	if raw != "" || !strings.HasPrefix(createdURL, customCollection+"(") || !guid.MatchString(strings.TrimSuffix(strings.TrimPrefix(createdURL, customCollection+"("), ")")) {
+		t.Fatalf("invalid create response: %s %q", createdURL, raw)
+	}
+	request("GET", createdURL, "reader", "", 403)
+	_, raw = request("GET", createdURL, "admin", "", 200)
+	if !strings.Contains(raw, "Created through API") || !strings.Contains(raw, "Create-only secret") {
+		t.Fatalf("created values missing: %s", raw)
+	}
+	h, _ = request("POST", customCollection, "admin", `{}`, 204)
+	_, raw = request("GET", h.Get("OData-EntityId"), "admin", "", 200)
+	if !strings.Contains(raw, "From migration default") {
+		t.Fatalf("database defaults not applied: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','read','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)
 	}
 	patch(customRecordPath, "reader", `{"title":"revoked"}`, 403)
+	request("POST", customCollection, "reader", `{"title":"revoked"}`, 403)
 	request("GET", recordURL, "reader", "", 403)
 	request("GET", customRecordPath, "reader", "", 403)
 	request("GET", customCollection+"?$top=2", "reader", "", 403)
