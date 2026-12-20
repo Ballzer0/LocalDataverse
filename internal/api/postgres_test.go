@@ -958,9 +958,73 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	countURL := customCollection + "/$count"
+	counted := func(body string, want int) {
+		t.Helper()
+		var envelope struct {
+			Count *int `json:"@odata.count"`
+		}
+		if err := json.Unmarshal([]byte(body), &envelope); err != nil || envelope.Count == nil || *envelope.Count != want {
+			t.Fatalf("want count %d, got: %s", want, body)
+		}
+	}
+	_, raw = request("GET", customCollection+"?$count=true&$select=title", "reader", "", 200, "odata.maxpagesize=1")
+	counted(raw, beforeCreates+2)
+	pageRows, countNext := readPage(raw)
+	if len(pageRows) != 1 || countNext == "" {
+		t.Fatalf("counted first page: %s", raw)
+	}
+	_, raw = request("GET", countNext, "reader", "", 200)
+	counted(raw, beforeCreates+2)
+	request("GET", strings.Replace(countNext, "%24count=true", "%24count=false", 1), "reader", "", 400)
+	_, raw = request("GET", customCollection+"?$count=false&$top=0", "reader", "", 200)
+	if strings.Contains(raw, `"@odata.count"`) {
+		t.Fatalf("unrequested count: %s", raw)
+	}
+	filteredCount := "?$filter=" + url.QueryEscape("title eq 'Reader updated title'")
+	_, raw = request("GET", customCollection+filteredCount+"&$count=true&$top=0", "reader", "", 200)
+	counted(raw, 1)
+	if rows, _ := readPage(raw); len(rows) != 0 {
+		t.Fatalf("top zero returned records: %s", raw)
+	}
+	h, raw = request("GET", countURL+filteredCount, "reader", "", 200)
+	if raw != "1" || !strings.HasPrefix(h.Get("Content-Type"), "text/plain") {
+		t.Fatalf("count segment response: %q, %v", raw, h)
+	}
+	_, raw = request("GET", countURL+"?$filter="+url.QueryEscape("title eq 'does not exist'"), "reader", "", 200)
+	if raw != "0" {
+		t.Fatalf("empty count: %q", raw)
+	}
+	protectedCount := "?$filter=" + url.QueryEscape("private eq 'Create-only secret'")
+	request("GET", countURL+protectedCount, "reader", "", 403)
+	request("GET", customCollection+protectedCount+"&$count=true", "reader", "", 403)
+	_, raw = request("GET", countURL+protectedCount, "admin", "", 200)
+	if raw != "1" {
+		t.Fatalf("authorized protected filter count: %q", raw)
+	}
+	for _, q := range []string{"?$count=false", "?$top=1", "?$select=id", "?$skiptoken=x", "?$filter=bad"} {
+		request("GET", countURL+q, "reader", "", 400)
+	}
+	request("GET", customRecordPath+"?$count=true", "reader", "", 400)
+	request("GET", customCollection+"?$count=1", "reader", "", 400)
+	request("POST", countURL, "admin", `{}`, 405)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.fixture_records(id,title)
+		SELECT ('10000000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid,'cap fixture' FROM generate_series(1,5001) i`); err != nil {
+		t.Fatal(err)
+	}
+	capFilter := "?$filter=" + url.QueryEscape("title eq 'cap fixture'")
+	_, raw = request("GET", customCollection+capFilter+"&$count=true&$top=1", "reader", "", 200)
+	counted(raw, 5000)
+	_, raw = request("GET", countURL+capFilter, "reader", "", 200)
+	if raw != "5000" {
+		t.Fatalf("uncapped count segment: %q", raw)
+	}
+
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)
 	}
+	request("GET", countURL, "reader", "", 403)
+	request("GET", countNext, "reader", "", 403)
 	patch(customRecordPath, "reader", `{"title":"revoked"}`, 403)
 	request("POST", customCollection, "reader", `{"title":"revoked"}`, 403)
 	request("GET", recordURL, "reader", "", 403)

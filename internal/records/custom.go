@@ -43,6 +43,7 @@ type PageRequest struct {
 	Top, PageSize int
 	After         string
 	Filter        *EqualityFilter
+	Count         bool
 }
 
 type LiteralKind uint8
@@ -61,6 +62,7 @@ type EqualityFilter struct {
 type RecordPage struct {
 	Rows      []map[string]*string
 	NextAfter string
+	Count     *int // count before the page boundary, when requested
 }
 
 // ReadModel is the discoverable subset of migration-defined record routes.

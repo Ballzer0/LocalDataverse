@@ -74,34 +74,52 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	// The relation and every column come exclusively from the migration-owned
 	// catalog, are checked and quoted, and are independent of request input.
 	keyColumn := pgx.Identifier{primary}.Sanitize()
-	q := "SELECT " + strings.Join(projection, ",") + " FROM " + pgx.Identifier{"record_data", relation}.Sanitize()
+	from := " FROM " + pgx.Identifier{"record_data", relation}.Sanitize()
+	q := "SELECT " + strings.Join(projection, ",")
+	var count *int
 	if id != "" {
-		rows, err = tx.Query(ctx, q+" WHERE "+keyColumn+"=$1::uuid LIMIT 2", id)
+		rows, err = tx.Query(ctx, q+from+" WHERE "+keyColumn+"=$1::uuid LIMIT 2", id)
 	} else {
 		limit := request.Top
 		if request.Top < 0 {
 			limit = request.PageSize + 1
 		}
-		args := []any{limit}
-		var predicates []string
+		var args []any
+		var where string
 		if filter := request.Filter; filter != nil {
 			condition, param, err := customFilterCondition(p, entitySet, columns, *filter)
 			if err != nil {
 				return records.RecordPage{}, err
 			}
-			predicates = append(predicates, condition)
+			where = " WHERE " + condition
 			if filter.Kind != records.NullLiteral {
 				args = append(args, param)
 			}
 		}
+		if request.Count {
+			// Count the same authorized/filter-matching set in this page's
+			// snapshot, not just the remaining rows after a continuation.
+			const countCap = 5000
+			var n int
+			countQuery := "SELECT count(*) FROM (SELECT 1" + from + where + fmt.Sprintf(" LIMIT %d) AS matched", countCap)
+			if err := tx.QueryRow(ctx, countQuery, args...).Scan(&n); err != nil {
+				return records.RecordPage{}, err
+			}
+			count = &n
+		}
+		if limit == 0 {
+			return records.RecordPage{Rows: []map[string]*string{}, Count: count}, tx.Commit(ctx)
+		}
 		if request.After != "" {
+			separator := " AND "
+			if where == "" {
+				separator = " WHERE "
+			}
 			args = append(args, request.After)
-			predicates = append(predicates, keyColumn+fmt.Sprintf(">$%d::uuid", len(args)))
+			where += separator + keyColumn + fmt.Sprintf(">$%d::uuid", len(args))
 		}
-		if len(predicates) > 0 {
-			q += " WHERE " + strings.Join(predicates, " AND ")
-		}
-		rows, err = tx.Query(ctx, q+" ORDER BY "+keyColumn+" LIMIT $1", args...)
+		args = append(args, limit)
+		rows, err = tx.Query(ctx, q+from+where+" ORDER BY "+keyColumn+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
 	}
 	if err != nil {
 		return records.RecordPage{}, err
@@ -141,7 +159,7 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	if result == nil {
 		result = []map[string]*string{}
 	}
-	page := records.RecordPage{Rows: result}
+	page := records.RecordPage{Rows: result, Count: count}
 	if id == "" && request.Top < 0 && len(result) > request.PageSize {
 		page.Rows = result[:request.PageSize]
 		last := page.Rows[request.PageSize-1][primary]
@@ -237,9 +255,9 @@ func customFilterCondition(p security.Principal, entitySet string, columns []cus
 		case filter.Kind == records.NullLiteral:
 			return column + " IS NULL", "", nil
 		case filter.Kind == records.StringLiteral && c.kind == "String":
-			return "lower(" + column + ")=lower($2::text)", filter.Value, nil
+			return "lower(" + column + ")=lower($1::text)", filter.Value, nil
 		case filter.Kind == records.GUIDLiteral && c.kind == "Uniqueidentifier":
-			return column + "=$2::uuid", filter.Value, nil
+			return column + "=$1::uuid", filter.Value, nil
 		}
 		break
 	}

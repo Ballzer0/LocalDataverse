@@ -30,6 +30,14 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		problem(w, 404, "Resource not found.")
 		return
 	}
+	if collection, ok := strings.CutSuffix(path, "/$count"); ok && customProperty.MatchString(collection) {
+		if r.Method != http.MethodGet {
+			unsupported(w, "GET")
+			return
+		}
+		s.countCustomRecords(w, r, p, collection)
+		return
+	}
 	entitySet, id := path, ""
 	if key := customKeyedPath.FindStringSubmatch(path); key != nil && guid.MatchString(key[2]) {
 		entitySet, id = key[1], strings.ToLower(key[2])
@@ -79,9 +87,12 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			pageSize = size
 		}
 		var page records.RecordPage
-		page, err = reader.CustomRecords(r.Context(), p, entitySet, query.selected, records.PageRequest{Top: query.top, PageSize: pageSize, After: after, Filter: query.filter})
+		page, err = reader.CustomRecords(r.Context(), p, entitySet, query.selected, records.PageRequest{Top: query.top, PageSize: pageSize, After: after, Filter: query.filter, Count: query.count})
 		list := map[string]any{"@odata.context": contextURL, "value": page.Rows}
 		if err == nil {
+			if page.Count != nil {
+				list["@odata.count"] = *page.Count
+			}
 			if preferred {
 				w.Header().Set("Preference-Applied", "odata.maxpagesize="+strconv.Itoa(pageSize))
 			}
@@ -118,6 +129,7 @@ type customReadQuery struct {
 	top                int
 	cursor, filterText string
 	filter             *records.EqualityFilter
+	count              bool
 }
 
 func (q customReadQuery) linkOptions() url.Values {
@@ -127,6 +139,9 @@ func (q customReadQuery) linkOptions() url.Values {
 	}
 	if q.filter != nil {
 		options.Set("$filter", q.filterText)
+	}
+	if q.count {
+		options.Set("$count", "true")
 	}
 	return options
 }
@@ -163,6 +178,11 @@ func parseCustomReadOptions(raw string, keyed bool) (customReadQuery, bool) {
 				}
 				q.selected[name] = true
 			}
+		case "$count":
+			if keyed || (value != "true" && value != "false") {
+				return q, false
+			}
+			q.count = value == "true"
 		case "$top":
 			n, err := strconv.Atoi(value)
 			if keyed || err != nil || !customTop.MatchString(value) || n > records.MaxCustomTop {
@@ -378,4 +398,40 @@ func (s *server) createCustomRecord(w http.ResponseWriter, r *http.Request, p se
 	}
 	w.Header().Set("OData-EntityId", base+entitySet+"("+newID+")")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) countCustomRecords(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet string) {
+	reader, ok := s.records.(records.CustomReader)
+	if !ok {
+		problem(w, 404, "Resource not found.")
+		return
+	}
+	// Only $filter applies to this segment. Check the actual option keys
+	// so that options such as $count=false are not accepted implicitly.
+	if len(r.URL.RawQuery) > 8192 {
+		problem(w, 400, "Invalid count query.")
+		return
+	}
+	options, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || (len(options) > 0 && (len(options) != 1 || !options.Has("$filter"))) || len(r.Header.Values("Prefer")) != 0 {
+		problem(w, 400, "Only $filter is supported on the count segment.")
+		return
+	}
+	query, ok := parseCustomReadOptions(r.URL.RawQuery, false)
+	if !ok {
+		problem(w, 400, "Invalid count query.")
+		return
+	}
+	page, err := reader.CustomRecords(r.Context(), p, entitySet, nil, records.PageRequest{Top: 0, Count: true, Filter: query.filter})
+	switch {
+	case errors.Is(err, records.ErrInvalidFilter):
+		problem(w, 400, "Invalid record filter.")
+	case err != nil:
+		operationProblem(w, err)
+	case page.Count == nil:
+		problem(w, 500, "Request could not be completed.")
+	default:
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, strconv.Itoa(*page.Count))
+	}
 }
