@@ -44,6 +44,8 @@ func problem(w http.ResponseWriter, status int, msg string) {
 }
 func operationProblem(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, records.ErrInvalidUpdate):
+		problem(w, 400, "Invalid, unsupported, or read-only record property.")
 	case errors.Is(err, records.ErrForbidden):
 		problem(w, 403, "Access denied.")
 	case errors.Is(err, records.ErrNotFound):
@@ -85,13 +87,16 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		problem(w, 403, "Access denied.")
 		return
 	}
+	path := strings.TrimPrefix(r.URL.Path, base)
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
 		if len(r.Header.Values(k)) > 0 {
+			if k == "If-Match" && isCustomUpdate(r, path) {
+				continue
+			}
 			problem(w, 501, "Conditional requests are not implemented.")
 			return
 		}
 	}
-	path := strings.TrimPrefix(r.URL.Path, base)
 	if path == entityDefinitionsSet || strings.HasPrefix(path, entityDefinitionsSet+"(") {
 		s.serveMetadata(w, r, path)
 		return

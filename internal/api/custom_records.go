@@ -3,14 +3,18 @@ package api
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"io"
 	"maps"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
@@ -22,7 +26,7 @@ var customProperty = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 var customTop = regexp.MustCompile(`^[0-9]+$`)
 
 func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, path string) {
-	if r.Method != http.MethodGet && r.Method != http.MethodDelete {
+	if r.Method != http.MethodGet && r.Method != http.MethodDelete && r.Method != http.MethodPatch {
 		problem(w, 404, "Resource not found.")
 		return
 	}
@@ -35,6 +39,10 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	}
 	if r.Method == http.MethodDelete {
 		s.deleteCustomRecord(w, r, p, entitySet, id)
+		return
+	}
+	if r.Method == http.MethodPatch {
+		s.updateCustomRecord(w, r, p, entitySet, id)
 		return
 	}
 	reader, ok := s.records.(records.CustomReader)
@@ -260,4 +268,82 @@ func (s *server) deleteCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func isCustomUpdate(r *http.Request, path string) bool {
+	if r.Method != http.MethodPatch {
+		return false
+	}
+	key := customKeyedPath.FindStringSubmatch(path)
+	return key != nil && key[1] != entity && guid.MatchString(key[2]) && updateOnly(r)
+}
+
+func updateOnly(r *http.Request) bool {
+	v := r.Header.Values("If-Match")
+	return len(v) == 1 && strings.TrimSpace(v[0]) == "*"
+}
+
+func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string) {
+	updater, ok := s.records.(records.CustomUpdater)
+	if id == "" || !ok {
+		problem(w, 404, "Resource not found.")
+		return
+	}
+	if !updateOnly(r) || len(r.Header.Values("Prefer")) > 0 {
+		problem(w, 501, "Only update-only PATCH with If-Match: * and no response preferences is supported.")
+		return
+	}
+	if r.URL.RawQuery != "" {
+		problem(w, 400, "Update takes no query options.")
+		return
+	}
+	changes, ok := parseCustomUpdate(w, r)
+	if !ok {
+		problem(w, 400, "Expected a non-empty JSON object of string or null properties.")
+		return
+	}
+	if err := updater.UpdateCustomRecord(r.Context(), p, entitySet, id, changes); err != nil {
+		operationProblem(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func parseCustomUpdate(w http.ResponseWriter, r *http.Request) (map[string]*string, bool) {
+	if len(r.Header.Values("Content-Type")) != 1 {
+		return nil, false
+	}
+	typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || typ != "application/json" {
+		return nil, false
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil || !utf8.Valid(raw) {
+		return nil, false
+	}
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return nil, false
+	}
+	out := map[string]*string{}
+	for d.More() {
+		token, err := d.Token()
+		field, ok := token.(string)
+		if err != nil || !ok || !customProperty.MatchString(field) {
+			return nil, false
+		}
+		if _, exists := out[field]; exists {
+			return nil, false
+		}
+		var value *string
+		if err := d.Decode(&value); err != nil || (value != nil && strings.ContainsRune(*value, 0)) {
+			return nil, false
+		}
+		out[field] = value
+	}
+	if token, err := d.Token(); err != nil || token != json.Delim('}') {
+		return nil, false
+	}
+	_, err = d.Token()
+	return out, len(out) > 0 && errors.Is(err, io.EOF)
 }

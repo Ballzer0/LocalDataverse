@@ -10,6 +10,7 @@ import (
 var (
 	ErrInvalidProjection = errors.New("invalid record projection")
 	ErrInvalidFilter     = errors.New("invalid record filter")
+	ErrInvalidUpdate     = errors.New("invalid record update")
 )
 
 const MaxCustomTop = 1000
@@ -25,6 +26,11 @@ type CustomReader interface {
 // CustomDeleter deletes one GUID-keyed record on a migration-enabled route.
 type CustomDeleter interface {
 	DeleteCustomRecord(context.Context, security.Principal, string, string) error
+}
+
+// CustomUpdater updates one existing record, never creating a replacement.
+type CustomUpdater interface {
+	UpdateCustomRecord(context.Context, security.Principal, string, string, map[string]*string) error
 }
 
 // PageRequest is either an explicit Top (Top >= 0) or UUID keyset paging.
@@ -61,7 +67,7 @@ type ReadModel interface {
 type ReadSet struct {
 	EntitySet, LogicalName, PrimaryKey string
 	Properties                         []ReadProperty
-	Deletable                          bool
+	Deletable, Updatable               bool
 }
 
 type ReadProperty struct {

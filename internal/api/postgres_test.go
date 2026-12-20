@@ -77,7 +77,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	srv := httptest.NewServer(New(testVerifier{}, db, db))
 	defer srv.Close()
-	request := func(method, path, token, body string, want int, prefer ...string) (http.Header, string) {
+	requestWithHeaders := func(method, path, token, body string, want int, headers http.Header, prefer ...string) (http.Header, string) {
 		t.Helper()
 		req, e := http.NewRequestWithContext(ctx, method, srv.URL+path, strings.NewReader(body))
 		if e != nil {
@@ -85,6 +85,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
+		for k, values := range headers {
+			for _, v := range values {
+				req.Header.Add(k, v)
+			}
+		}
 		for _, value := range prefer {
 			req.Header.Add("Prefer", value)
 		}
@@ -101,6 +106,10 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			t.Fatalf("%s %s: %d, want %d: %s", method, path, res.StatusCode, want, out)
 		}
 		return res.Header, out.String()
+	}
+	request := func(method, path, token, body string, want int, prefer ...string) (http.Header, string) {
+		t.Helper()
+		return requestWithHeaders(method, path, token, body, want, nil, prefer...)
 	}
 	headers, _ := request("POST", apiPath+"accounts", "admin", `{"name":"integration-http","secret":"integration-confidential"}`, 204)
 	path := headers.Get("OData-EntityId")
@@ -779,7 +788,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", filterURL("private eq 'Protected content'"), "reader", "", 403)
 	request("GET", filterURL("private eq null"), "reader", "", 403)
 	request("GET", filteredNext, "reader", "", 403, "odata.maxpagesize=2")
-	request("PATCH", customRecordPath, "admin", `{"title":"changed"}`, 404)
+	request("PATCH", customRecordPath, "admin", `{"title":"changed"}`, 501)
 	_, raw = request("GET", customRecordPath, "admin", "", 200)
 	if !strings.Contains(raw, "Route fixture") {
 		t.Fatalf("unsupported mutation changed the record: %s", raw)
@@ -820,9 +829,73 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("DELETE", deleteURL, "admin", "", 404)
 	request("GET", customRecordPath, "admin", "", 200)
 
+	updateOnlyHeaders := http.Header{"If-Match": {"*"}}
+	patch := func(path, token, body string, want int) string {
+		t.Helper()
+		_, raw := requestWithHeaders("PATCH", path, token, body, want, updateOnlyHeaders)
+		return raw
+	}
+	patch(customRecordPath, "admin", `{"title":"not enabled"}`, 404)
+	for _, q := range []string{
+		`UPDATE catalog_record_routes SET allow_update=true WHERE table_id='` + routeTableID + `'`,
+		`UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id='` + routeTableID + `' AND logical_name IN ('private','title')`,
+		`ALTER TABLE record_data.fixture_records ADD COLUMN external_id uuid`,
+		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,allow_custom_update)
+			VALUES (gen_random_uuid(),'` + routeTableID + `','external_id','external_id','Uniqueidentifier',true)`,
+	} {
+		if _, err := fixtures.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	if !strings.Contains(raw, `Property="Updatable" Bool="true"`) {
+		t.Fatal("CSDL did not advertise the enabled operation")
+	}
+	requestWithHeaders("PATCH", customRecordPath, "admin", `{"title":"etag"}`, 501, http.Header{"If-Match": {`W/"1"`}})
+	requestWithHeaders("PATCH", customRecordPath, "admin", `{"title":"mixed"}`, 501, http.Header{"If-Match": {"*"}, "If-None-Match": {"*"}})
+	requestWithHeaders("PATCH", customRecordPath, "admin", `{"title":"representation"}`, 501, updateOnlyHeaders, "return=representation")
+	patch(customRecordPath, "reader", `{"title":"needs write grant"}`, 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','write','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+	patch(customRecordPath, "reader", `{"title":"non-atomic","private":"requires field grant"}`, 403)
+	for _, bad := range []string{
+		`{}`, `{"title":"one","title":"two"}`, `{"title":"extra"}{}`, `{"title":123}`, `{"title":null}`,
+		`{"id":"` + secondCustomID + `"}`, `{"internal_note":"hidden"}`, `{"external_id":"not-uuid"}`, `{"external_id":"28596accX1c8fX441fXb1e6Xc90233888712"}`, `{"title":"\u0000"}`,
+	} {
+		patch(customRecordPath, "admin", bad, 400)
+	}
+	_, raw = request("GET", customRecordPath, "admin", "", 200)
+	if !strings.Contains(raw, "Route fixture") || !strings.Contains(raw, "Protected content") {
+		t.Fatalf("rejected PATCH modified the row: %s", raw)
+	}
+	if got := patch(customRecordPath, "reader", `{"title":"Reader updated title","external_id":"`+secondCustomID+`"}`, 204); got != "" {
+		t.Fatalf("PATCH unexpectedly returned a body: %s", got)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','private','write')`, role); err != nil {
+		t.Fatal(err)
+	}
+	patch(customRecordPath, "reader", `{"private":"write-only field"}`, 204)
+	_, raw = request("GET", customRecordPath, "reader", "", 200)
+	if !strings.Contains(raw, "Reader updated title") || !strings.Contains(raw, secondCustomID) || strings.Contains(raw, "write-only field") {
+		t.Fatalf("unexpected reader state: %s", raw)
+	}
+	_, raw = request("GET", customRecordPath, "admin", "", 200)
+	if !strings.Contains(raw, "write-only field") {
+		t.Fatalf("authorized protected field update missing: %s", raw)
+	}
+	patch(customRecordPath, "admin", `{"private":null,"external_id":null}`, 204)
+	_, raw = request("GET", customRecordPath, "admin", "", 200)
+	if !strings.Contains(raw, `"private":null`) || !strings.Contains(raw, `"external_id":null`) {
+		t.Fatalf("explicit null updates missing: %s", raw)
+	}
+	patch(deleteURL, "admin", `{"title":"must not be inserted"}`, 404)
+	request("GET", deleteURL, "admin", "", 404)
+
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)
 	}
+	patch(customRecordPath, "reader", `{"title":"revoked"}`, 403)
 	request("GET", recordURL, "reader", "", 403)
 	request("GET", customRecordPath, "reader", "", 403)
 	request("GET", customCollection+"?$top=2", "reader", "", 403)
