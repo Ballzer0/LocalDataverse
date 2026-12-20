@@ -74,7 +74,7 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	// The relation and every column come exclusively from the migration-owned
 	// catalog, are checked and quoted, and are independent of request input.
 	keyColumn := pgx.Identifier{primary}.Sanitize()
-	from := " FROM " + pgx.Identifier{"record_data", relation}.Sanitize()
+	from := " FROM " + pgx.Identifier{"record_data", relation}.Sanitize() + " AS " + customRecordSource
 	q := "SELECT " + strings.Join(projection, ",")
 	var count *int
 	if id != "" {
@@ -93,6 +93,10 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 			}
 			where, args = " WHERE "+condition, params
 		}
+		order, orderErr := authorizeCustomOrder(p, entitySet, primary, columns, request.Order)
+		if orderErr != nil {
+			return records.RecordPage{}, orderErr
+		}
 		if request.Count {
 			// Count the same authorized/filter-matching set in this page's
 			// snapshot, not just the remaining rows after a continuation.
@@ -108,15 +112,13 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 			return records.RecordPage{Rows: []map[string]*string{}, Count: count}, tx.Commit(ctx)
 		}
 		if request.After != "" {
-			separator := " AND "
-			if where == "" {
-				separator = " WHERE "
+			where, args, err = order.after(ctx, tx, from, where, args, request.After)
+			if err != nil {
+				return records.RecordPage{}, err
 			}
-			args = append(args, request.After)
-			where += separator + keyColumn + fmt.Sprintf(">$%d::uuid", len(args))
 		}
 		args = append(args, limit)
-		rows, err = tx.Query(ctx, q+from+where+" ORDER BY "+keyColumn+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
+		rows, err = tx.Query(ctx, q+from+where+" ORDER BY "+order.sql()+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
 	}
 	if err != nil {
 		return records.RecordPage{}, err

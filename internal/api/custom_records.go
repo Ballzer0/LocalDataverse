@@ -87,7 +87,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			pageSize = size
 		}
 		var page records.RecordPage
-		page, err = reader.CustomRecords(r.Context(), p, entitySet, query.selected, records.PageRequest{Top: query.top, PageSize: pageSize, After: after, Filter: query.filter, Count: query.count})
+		page, err = reader.CustomRecords(r.Context(), p, entitySet, query.selected, records.PageRequest{Top: query.top, PageSize: pageSize, After: after, Filter: query.filter, Count: query.count, Order: query.order})
 		list := map[string]any{"@odata.context": contextURL, "value": page.Rows}
 		if err == nil {
 			if page.Count != nil {
@@ -115,6 +115,10 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	switch {
 	case errors.Is(err, records.ErrInvalidFilter):
 		problem(w, 400, "Invalid record filter.")
+	case errors.Is(err, records.ErrInvalidOrder):
+		problem(w, 400, "Invalid record sort order.")
+	case errors.Is(err, records.ErrInvalidContinuation):
+		problem(w, 400, "Continuation record is no longer available. Restart the query.")
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")
 	case err != nil:
@@ -130,6 +134,7 @@ type customReadQuery struct {
 	cursor, filterText string
 	filter             *records.FilterExpression
 	count              bool
+	order              *records.RecordOrder
 }
 
 func (q customReadQuery) linkOptions() url.Values {
@@ -142,6 +147,13 @@ func (q customReadQuery) linkOptions() url.Values {
 	}
 	if q.count {
 		options.Set("$count", "true")
+	}
+	if q.order != nil {
+		direction := "asc"
+		if q.order.Desc {
+			direction = "desc"
+		}
+		options.Set("$orderby", q.order.Field+" "+direction)
 	}
 	return options
 }
@@ -178,6 +190,13 @@ func parseCustomReadOptions(raw string, keyed bool) (customReadQuery, bool) {
 				}
 				q.selected[name] = true
 			}
+		case "$orderby":
+			fields := strings.Fields(value)
+			if keyed || len(fields) < 1 || len(fields) > 2 || !customProperty.MatchString(fields[0]) ||
+				(len(fields) == 2 && fields[1] != "asc" && fields[1] != "desc") {
+				return q, false
+			}
+			q.order = &records.RecordOrder{Field: fields[0], Desc: len(fields) == 2 && fields[1] == "desc"}
 		case "$count":
 			if keyed || (value != "true" && value != "false") {
 				return q, false

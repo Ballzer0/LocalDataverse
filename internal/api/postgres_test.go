@@ -666,7 +666,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !strings.Contains(raw, `"value":[]`) {
 		t.Fatalf("expected empty result: %s", raw)
 	}
-	for _, q := range []string{"?$top=1001", "?$top=-1", "?$top=1&$top=2", "?$orderby=private", "?$select=internal_note"} {
+	for _, q := range []string{"?$top=1001", "?$top=-1", "?$top=1&$top=2", "?$select=internal_note"} {
 		request("GET", customCollection+q, "reader", "", 400)
 	}
 	request("GET", customRecordPath+"?$top=1", "reader", "", 400)
@@ -1047,6 +1047,71 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if raw != "5000" {
 		t.Fatalf("uncapped count segment: %q", raw)
 	}
+
+	// Deliberately interleave nulls, duplicate field values, and UUID keys.
+	const sortKeyPrefix = "20000000-0000-4000-8000-00000000000"
+	if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.fixture_records(id,title,external_id)
+		SELECT ($1::text||i::text)::uuid,'Sort fixture',
+		CASE WHEN i IN (1,5) THEN NULL WHEN i IN (2,3) THEN ($1::text||'7')::uuid ELSE ($1::text||'8')::uuid END
+		FROM generate_series(1,5) i`, sortKeyPrefix); err != nil {
+		t.Fatal(err)
+	}
+	sortURL := filterURL("title eq 'Sort fixture'") + "&$count=true&$orderby="
+	sortPages := func(fieldOrder, want string) {
+		t.Helper()
+		path := sortURL + url.QueryEscape(fieldOrder)
+		for i := range want {
+			_, body := request("GET", path, "reader", "", 200, "odata.maxpagesize=1")
+			items, continuation := readPage(body)
+			counted(body, 5)
+			if len(items) != 1 || items[0]["id"] != sortKeyPrefix+string(want[i]) || items[0]["external_id"] != nil {
+				t.Fatalf("sort %q page %d: %s", fieldOrder, i+1, body)
+			}
+			if (continuation != "") != (i < len(want)-1) {
+				t.Fatalf("wrong continuation: %s", body)
+			}
+			path = continuation
+		}
+	}
+	sortPages("external_id asc", "15234")
+	sortPages("external_id desc", "42315")
+	sortPages("id desc", "54321")
+	stringSort := filterURL("title eq 'extra-2' or title eq 'extra-3'") + "&$orderby=" + url.QueryEscape("title desc")
+	_, raw = request("GET", stringSort, "reader", "", 200, "odata.maxpagesize=1")
+	items, stringNext := readPage(raw)
+	if len(items) != 1 || items[0]["title"] != "extra-3" || stringNext == "" {
+		t.Fatalf("string order: %s", raw)
+	}
+	_, raw = request("GET", stringNext, "reader", "", 200)
+	items, _ = readPage(raw)
+	if len(items) != 1 || items[0]["title"] != "extra-2" {
+		t.Fatalf("string continuation: %s", raw)
+	}
+	request("GET", strings.Replace(stringNext, "title+desc", "title+asc", 1), "reader", "", 400)
+	request("GET", customCollection+"?$orderby=private&$top=0", "reader", "", 403)
+	for _, invalid := range []string{"missing", "internal_note", "title nope", "id,title", "title desc id"} {
+		request("GET", customCollection+"?$orderby="+url.QueryEscape(invalid), "reader", "", 400)
+	}
+	request("GET", customRecordPath+"?$orderby=title", "reader", "", 400)
+	request("GET", countURL+"?$orderby=title", "reader", "", 400)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','private','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", sortURL+"private", "reader", "", 200, "odata.maxpagesize=1")
+	_, securedNext := readPage(raw)
+	if securedNext == "" {
+		t.Fatalf("missing authorized continuation: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", securedNext, "reader", "", 403)
+
+	staleURL := sortURL + url.QueryEscape("external_id asc")
+	_, raw = request("GET", staleURL, "reader", "", 200, "odata.maxpagesize=1")
+	_, staleNext := readPage(raw)
+	request("DELETE", customCollection+"("+sortKeyPrefix+"1)", "admin", "", 204)
+	request("GET", staleNext, "reader", "", 400)
 
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)

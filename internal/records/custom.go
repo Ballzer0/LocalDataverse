@@ -8,9 +8,11 @@ import (
 )
 
 var (
-	ErrInvalidProjection = errors.New("invalid record projection")
-	ErrInvalidFilter     = errors.New("invalid record filter")
-	ErrInvalidUpdate     = errors.New("invalid record update")
+	ErrInvalidProjection   = errors.New("invalid record projection")
+	ErrInvalidFilter       = errors.New("invalid record filter")
+	ErrInvalidOrder        = errors.New("invalid record sort order")
+	ErrInvalidContinuation = errors.New("invalid record continuation")
+	ErrInvalidUpdate       = errors.New("invalid record update")
 )
 
 const MaxCustomTop = 1000
@@ -38,12 +40,19 @@ type CustomCreator interface {
 	CreateCustomRecord(context.Context, security.Principal, string, map[string]*string) (string, error)
 }
 
-// PageRequest is either an explicit Top (Top >= 0) or UUID keyset paging.
+// PageRequest is either an explicit Top (Top >= 0) or keyset paging.
 type PageRequest struct {
 	Top, PageSize int
 	After         string
 	Filter        *FilterExpression
 	Count         bool
+	Order         *RecordOrder
+}
+
+// RecordOrder sorts by one property, with a primary-key tie-breaker.
+type RecordOrder struct {
+	Field string
+	Desc  bool
 }
 
 type LiteralKind uint8
