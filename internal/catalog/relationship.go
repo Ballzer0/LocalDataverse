@@ -18,6 +18,14 @@ type Relationship struct {
 	ReferencedNavigation, ReferencingNavigation string
 }
 
+// RelationshipQuery scopes discovery to an entity and a direction if TableID
+// is nonempty; the root collection does not impose a table scope.
+type RelationshipQuery struct {
+	TableID, ID, SchemaName             string
+	Direction                           RelationshipDirection
+	ReferencedEntity, ReferencingEntity string
+}
+
 type RelationshipReader interface {
-	Relationships(ctx context.Context, tableID string, direction RelationshipDirection, id, schemaName string) ([]Relationship, error)
+	Relationships(ctx context.Context, q RelationshipQuery) ([]Relationship, error)
 }

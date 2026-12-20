@@ -23,6 +23,7 @@ func serviceEntries() []map[string]string {
 	return []map[string]string{
 		{"name": entity, "kind": "EntitySet", "url": entity},
 		{"name": entityDefinitionsSet, "kind": "EntitySet", "url": entityDefinitionsSet},
+		{"name": relationshipDefinitionsSet, "kind": "EntitySet", "url": relationshipDefinitionsSet},
 		{"name": globalChoicesSet, "kind": "EntitySet", "url": globalChoicesSet},
 	}
 }

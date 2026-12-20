@@ -431,11 +431,50 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", meta+"(LogicalName='missing')/OneToManyRelationships", "reader", "", 404)
 	request("GET", parentRelationships, "unknown", "", 403)
 	_, raw = request("GET", base+"$metadata", "reader", "", 200)
-	for _, want := range []string{`Name="OneToManyRelationships"`, `Name="ManyToOneRelationships"`, `Name="OneToManyRelationshipMetadata"`} {
+	for _, want := range []string{`Name="OneToManyRelationships"`, `Name="ManyToOneRelationships"`, `Name="OneToManyRelationshipMetadata"`, `Name="RelationshipDefinitions" EntityType="Microsoft.Dynamics.CRM.RelationshipMetadataBase"`} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("CSDL missing %s", want)
 		}
 	}
+
+	relationshipRoot := base + relationshipDefinitionsSet
+	castRoot := relationshipRoot + "/" + oneToManyRelationshipCast
+	_, raw = request("GET", base, "reader", "", 200)
+	if !strings.Contains(raw, `"name":"RelationshipDefinitions"`) {
+		t.Fatalf("service root missing relationships: %s", raw)
+	}
+	_, raw = request("GET", relationshipRoot+"?$select=SchemaName", "reader", "", 200)
+	if !strings.Contains(raw, relationshipID) || strings.Contains(raw, "ReferencedEntity") {
+		t.Fatalf("base relationship model leaked derived properties or omitted ID: %s", raw)
+	}
+	_, raw = request("GET", relationshipRoot+"("+relationshipID+")", "reader", "", 200)
+	if !strings.Contains(raw, relationshipID) || strings.Contains(raw, "ReferencedEntity") {
+		t.Fatalf("base keyed result: %s", raw)
+	}
+	_, raw = request("GET", relationshipRoot+"("+relationshipID+")/"+oneToManyRelationshipCast, "reader", "", 200)
+	if !strings.Contains(raw, `"ReferencingAttribute":"parent"`) || !strings.Contains(raw, relationshipID) {
+		t.Fatalf("cast keyed result disagrees with type: %s", raw)
+	}
+	for _, filter := range []string{"ReferencedEntity eq 'account'", "ReferencingEntity eq 'testcatalog1'", "SchemaName eq 'Account_TestCatalogParent'"} {
+		_, raw = request("GET", castRoot+"?$select=SchemaName&$filter="+url.QueryEscape(filter), "reader", "", 200)
+		var result struct{ Value []map[string]string }
+		if err := json.Unmarshal([]byte(raw), &result); err != nil || len(result.Value) != 1 ||
+			result.Value[0]["MetadataId"] != relationshipID || result.Value[0]["SchemaName"] != "Account_TestCatalogParent" {
+			t.Fatalf("root cast disagrees with contained relationship: %s", raw)
+		}
+	}
+	_, raw = request("GET", castRoot+"?$filter="+url.QueryEscape("ReferencedEntity eq 'testcatalog1'"), "reader", "", 200)
+	if !strings.Contains(raw, `"value":[]`) {
+		t.Fatalf("side-specific filter ignored: %s", raw)
+	}
+	request("GET", relationshipRoot+"?$filter="+url.QueryEscape("ReferencedEntity eq 'account'"), "reader", "", 400)
+	request("GET", relationshipRoot+"?$select=ReferencedEntity", "reader", "", 400)
+	request("GET", relationshipRoot+"(LogicalName='account')", "reader", "", 400)
+	request("GET", relationshipRoot+"(28596acc-1c8f-441f-b1e6-c90233888738)", "reader", "", 404)
+	request("GET", relationshipRoot+"/"+crmTypeNamespace+"ManyToManyRelationshipMetadata", "reader", "", 404)
+	request("GET", relationshipRoot, "unknown", "", 403)
+	request("DELETE", relationshipRoot+"("+relationshipID+")", "admin", "", 405)
+	request("GET", relationshipRoot+"("+relationshipID+")", "reader", "", 200)
 
 	const choiceID = "28596acc-1c8f-441f-b1e6-c90233888662"
 	if _, err := fixtures.Exec(ctx, `WITH attrs AS (

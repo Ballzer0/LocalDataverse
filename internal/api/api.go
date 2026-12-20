@@ -101,6 +101,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveMetadata(w, r, path)
 		return
 	}
+	if path == relationshipDefinitionsSet || strings.HasPrefix(path, relationshipDefinitionsSet+"(") || strings.HasPrefix(path, relationshipDefinitionsSet+"/") {
+		s.serveRelationshipDefinitions(w, r, path)
+		return
+	}
 	if path == globalChoicesSet || strings.HasPrefix(path, globalChoicesSet+"(") || strings.HasPrefix(path, globalChoicesSet+"/") {
 		s.serveGlobalChoices(w, r, path)
 		return
