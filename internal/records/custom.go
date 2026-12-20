@@ -42,7 +42,7 @@ type CustomCreator interface {
 type PageRequest struct {
 	Top, PageSize int
 	After         string
-	Filter        *EqualityFilter
+	Filter        *FilterExpression
 	Count         bool
 }
 

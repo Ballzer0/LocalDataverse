@@ -128,7 +128,7 @@ type customReadQuery struct {
 	selected           map[string]bool
 	top                int
 	cursor, filterText string
-	filter             *records.EqualityFilter
+	filter             *records.FilterExpression
 	count              bool
 }
 
@@ -195,11 +195,11 @@ func parseCustomReadOptions(raw string, keyed bool) (customReadQuery, bool) {
 			}
 			q.cursor = value
 		case "$filter":
-			f, ok := parseCustomEquality(value)
+			f, ok := parseCustomFilter(value)
 			if keyed || !ok {
 				return q, false
 			}
-			q.filter, q.filterText = &f, value
+			q.filter, q.filterText = f, value
 		default:
 			return q, false
 		}
@@ -212,29 +212,6 @@ func parseCustomReadOptions(raw string, keyed bool) (customReadQuery, bool) {
 		return q, false
 	}
 	return q, true
-}
-
-var customEquality = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +eq +(.*)$`)
-var odataStringLiteral = regexp.MustCompile(`^'(?:[^']|'')*'$`)
-
-func parseCustomEquality(text string) (records.EqualityFilter, bool) {
-	parts := customEquality.FindStringSubmatch(text)
-	if parts == nil {
-		return records.EqualityFilter{}, false
-	}
-	f := records.EqualityFilter{Field: parts[1]}
-	v := parts[2]
-	switch {
-	case v == "null":
-		f.Kind = records.NullLiteral
-	case guid.MatchString(v):
-		f.Kind, f.Value = records.GUIDLiteral, strings.ToLower(v)
-	case odataStringLiteral.MatchString(v) && !strings.ContainsRune(v, 0):
-		f.Kind, f.Value = records.StringLiteral, strings.ReplaceAll(v[1:len(v)-1], "''", "'")
-	default:
-		return f, false
-	}
-	return f, true
 }
 
 // A continuation is an untrusted bookmark, never authorization. Each page

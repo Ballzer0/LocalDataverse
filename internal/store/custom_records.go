@@ -87,14 +87,11 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		var args []any
 		var where string
 		if filter := request.Filter; filter != nil {
-			condition, param, err := customFilterCondition(p, entitySet, columns, *filter)
+			condition, params, err := compileCustomFilter(p, entitySet, columns, filter)
 			if err != nil {
 				return records.RecordPage{}, err
 			}
-			where = " WHERE " + condition
-			if filter.Kind != records.NullLiteral {
-				args = append(args, param)
-			}
+			where, args = " WHERE "+condition, params
 		}
 		if request.Count {
 			// Count the same authorized/filter-matching set in this page's
@@ -238,30 +235,6 @@ func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, en
 	default:
 		return fmt.Errorf("custom record deletion did not affect exactly one row")
 	}
-}
-
-// Filtering on a field can disclose its contents through row membership,
-// even when projection omits it. Apply the same read privilege to predicates.
-func customFilterCondition(p security.Principal, entitySet string, columns []customColumn, filter records.EqualityFilter) (string, string, error) {
-	for _, c := range columns {
-		if c.name != filter.Field || !supportedCustomColumn(c) {
-			continue
-		}
-		if !security.CanField(p, entitySet, c.name, "read", c.secured) {
-			return "", "", records.ErrForbidden
-		}
-		column := pgx.Identifier{c.name}.Sanitize()
-		switch {
-		case filter.Kind == records.NullLiteral:
-			return column + " IS NULL", "", nil
-		case filter.Kind == records.StringLiteral && c.kind == "String":
-			return "lower(" + column + ")=lower($1::text)", filter.Value, nil
-		case filter.Kind == records.GUIDLiteral && c.kind == "Uniqueidentifier":
-			return column + "=$1::uuid", filter.Value, nil
-		}
-		break
-	}
-	return "", "", records.ErrInvalidFilter
 }
 
 func customProjection(p security.Principal, entitySet, primary string, columns []customColumn, selected map[string]bool) ([]string, []string, error) {

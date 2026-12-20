@@ -755,9 +755,33 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if len(matchingRows) != 1 || matchingRows[0]["title"] != "D'Angelo" {
 		t.Fatalf("escaped string equality: %s", raw)
 	}
-	for _, invalid := range []string{"id eq 'not-a-guid'", "title eq " + routeRowID, "internal_note eq 'Uncataloged content'", "title ne 'foo'", "title eq 'a' or title eq 'b'"} {
+	for _, invalid := range []string{"id eq 'not-a-guid'", "title eq " + routeRowID, "internal_note eq 'Uncataloged content'", "title ne 'foo'", "title eq 'a' or"} {
 		request("GET", filterURL(invalid), "reader", "", 400)
 	}
+	// AND binds more tightly than OR; explicit grouping changes membership.
+	_, raw = request("GET", filterURL("title eq 'extra-2' or title eq 'extra-3' and id eq "+routeRowID), "reader", "", 200)
+	matchingRows, _ = readPage(raw)
+	if len(matchingRows) != 1 || matchingRows[0]["title"] != "extra-2" {
+		t.Fatalf("incorrect filter precedence: %s", raw)
+	}
+	_, raw = request("GET", filterURL("(title eq 'extra-2' or title eq 'extra-3') and id eq "+routeRowID), "reader", "", 200)
+	matchingRows, _ = readPage(raw)
+	if len(matchingRows) != 0 {
+		t.Fatalf("filter grouping ignored: %s", raw)
+	}
+
+	compound := "(title eq 'extra-2' or title eq 'D''Angelo') and private eq null"
+	_, raw = request("GET", filterURL(compound)+"&$count=true", "reader", "", 200, "odata.maxpagesize=1")
+	matchingRows, compoundNext := readPage(raw)
+	if len(matchingRows) != 1 || matchingRows[0]["title"] != "extra-2" || compoundNext == "" || !strings.Contains(raw, `"@odata.count":2`) {
+		t.Fatalf("wrong compound result or count: %s", raw)
+	}
+	_, raw = request("GET", compoundNext, "reader", "", 200)
+	matchingRows, againCompound := readPage(raw)
+	if len(matchingRows) != 1 || matchingRows[0]["title"] != "D'Angelo" || againCompound != "" || !strings.Contains(raw, `"@odata.count":2`) {
+		t.Fatalf("wrong compound continuation: %s", raw)
+	}
+
 	request("GET", customRecordPath+"?$filter="+url.QueryEscape("title eq 'Route fixture'"), "reader", "", 400)
 	_, raw = request("GET", filterURL("private eq 'Protected content'"), "reader", "", 200)
 	matchingRows, _ = readPage(raw)
@@ -788,6 +812,10 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", filterURL("private eq 'Protected content'"), "reader", "", 403)
 	request("GET", filterURL("private eq null"), "reader", "", 403)
 	request("GET", filteredNext, "reader", "", 403, "odata.maxpagesize=2")
+	request("GET", filterURL("title eq 'extra-2' or private eq null"), "reader", "", 403)
+	request("GET", filterURL("title eq 'nonexistent' and private eq null")+"&$top=0", "reader", "", 403)
+	request("GET", compoundNext, "reader", "", 403)
+	request("GET", customCollection+"/$count?$filter="+url.QueryEscape(compound), "reader", "", 403)
 	request("PATCH", customRecordPath, "admin", `{"title":"changed"}`, 501)
 	_, raw = request("GET", customRecordPath, "admin", "", 200)
 	if !strings.Contains(raw, "Route fixture") {
