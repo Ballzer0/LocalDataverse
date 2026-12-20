@@ -286,7 +286,12 @@ func (c customColumn) validPrimary() bool {
 }
 
 func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
-	rows, err := s.pool.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,r.allow_update,r.allow_create,
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,r.allow_update,r.allow_create,
 		COALESCE(a.logical_name,''),COALESCE(a.attribute_type,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false)
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
@@ -327,5 +332,14 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		return nil, err
 	}
 	flush()
+	rows.Close()
+	if len(out) != 0 {
+		if err := addLookupBindings(ctx, tx, out); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
 	return out, nil
 }

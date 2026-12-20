@@ -18,16 +18,24 @@ type lookupRoute struct {
 	secured           bool
 }
 
+// The route and its CSDL declaration share these eligibility rules. The
+// catalog can have two eligible lookups with the same navigation name;
+// neither may claim the ambiguous path.
+const lookupMappings = `WITH candidates AS (
+	SELECT a.table_id,a.logical_name,a.is_secured,r.referencing_navigation,t.entity_set_name AS target_set,
+		count(*) OVER (PARTITION BY a.table_id,r.referencing_navigation) AS matches
+	FROM catalog_one_to_many_relationships r JOIN catalog_attributes a ON a.id=r.referencing_attribute_id
+	JOIN catalog_tables t ON t.id=r.referenced_table_id
+	WHERE r.allow_record_navigation AND a.attribute_type='Lookup' AND NOT a.is_primary_id
+	  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
+	  AND NOT EXISTS (SELECT 1 FROM catalog_attributes p WHERE p.table_id=a.table_id
+		AND p.logical_name=r.referencing_navigation AND p.attribute_type IN ('String','Uniqueidentifier'))
+)
+`
+
 func loadLookupRoute(ctx context.Context, tx pgx.Tx, tableID, navigation string) (lookupRoute, error) {
-	// Polymorphic lookups need a discriminator. This route deliberately
-	// accepts only an ordinary Lookup with exactly one catalog target.
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.is_secured,t.entity_set_name
-		FROM catalog_one_to_many_relationships r JOIN catalog_attributes a ON a.id=r.referencing_attribute_id
-		JOIN catalog_tables t ON t.id=r.referenced_table_id
-		WHERE a.table_id=$1::uuid AND r.referencing_navigation=$2 AND r.allow_record_navigation
-		  AND a.attribute_type='Lookup' AND NOT a.is_primary_id
-		  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
-		LIMIT 2`, tableID, navigation)
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set
+		FROM candidates WHERE table_id=$1::uuid AND referencing_navigation=$2 AND matches=1`, tableID, navigation)
 	if err != nil {
 		return lookupRoute{}, err
 	}
@@ -45,6 +53,34 @@ func loadLookupRoute(ctx context.Context, tx pgx.Tx, tableID, navigation string)
 		return lookupRoute{}, fmt.Errorf("invalid record navigation mapping")
 	}
 	return result, nil
+}
+
+func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) error {
+	bySet := make(map[string]*records.ReadSet, len(sets))
+	for i := range sets {
+		bySet[sets[i].EntitySet] = &sets[i]
+	}
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT s.entity_set_name,c.referencing_navigation,c.target_set,c.logical_name
+		FROM candidates c JOIN catalog_tables s ON s.id=c.table_id
+		WHERE c.matches=1 ORDER BY c.referencing_navigation COLLATE "C"`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var source, name, target, column string
+		if err := rows.Scan(&source, &name, &target, &column); err != nil {
+			return err
+		}
+		src, dst := bySet[source], bySet[target]
+		if src == nil || dst == nil || !recordIdentifier.MatchString(column) || column == src.PrimaryKey {
+			continue
+		}
+		src.Navigation = append(src.Navigation, records.ReadNavigation{
+			Name: name, TargetSet: target, TargetLogicalName: dst.LogicalName,
+		})
+	}
+	return rows.Err()
 }
 
 func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, entitySet, id, navigation string, selected map[string]bool) (records.RelatedRecord, error) {

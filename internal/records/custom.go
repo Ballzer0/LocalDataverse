@@ -83,10 +83,15 @@ type ReadModel interface {
 type ReadSet struct {
 	EntitySet, LogicalName, PrimaryKey string
 	Properties                         []ReadProperty
+	Navigation                         []ReadNavigation
 	Deletable, Updatable, Insertable   bool
 }
 
 type ReadProperty struct {
 	Name string
 	Kind string
+}
+
+type ReadNavigation struct {
+	Name, TargetSet, TargetLogicalName string
 }

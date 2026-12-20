@@ -1293,11 +1293,67 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	checkBinding := func(want bool) {
+		t.Helper()
+		_, body := request("GET", base+"$metadata", "reader", "", 200)
+		var doc struct {
+			Sets  []csdlRecordSet  `xml:"DataServices>Schema>EntityContainer>EntitySet"`
+			Types []csdlRecordType `xml:"DataServices>Schema>EntityType"`
+		}
+		if err := xml.Unmarshal([]byte(body), &doc); err != nil {
+			t.Fatal(err)
+		}
+		var props, bindings int
+		for _, typ := range doc.Types {
+			if typ.Name != "testcatalogroute" {
+				continue
+			}
+			for _, n := range typ.Navigation {
+				if n.Name != "parentAccount" || n.Type != crmTypeNamespace+"navigation_parent" {
+					t.Fatalf("unexpected lookup property: %+v", n)
+				}
+				props++
+			}
+		}
+		for _, set := range doc.Sets {
+			if set.Name != "fixture_records" {
+				continue
+			}
+			for _, n := range set.Bindings {
+				if n.Path != "parentAccount" || n.Target != "navigation_parents" {
+					t.Fatalf("unexpected lookup binding: %+v", n)
+				}
+				bindings++
+			}
+		}
+		if (want && (props != 1 || bindings != 1)) || (!want && (props != 0 || bindings != 0)) {
+			t.Fatalf("expected navigation binding=%t; got %d properties, %d bindings", want, props, bindings)
+		}
+	}
 	navigationPath := customRecordPath + "/parentAccount"
 	request("GET", navigationPath, "admin", "", 404)
+	checkBinding(false)
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_record_navigation=true WHERE id=$1`, navRelationshipID); err != nil {
 		t.Fatal(err)
 	}
+	checkBinding(true) // shape is discoverable even without record permissions
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_lookup_targets VALUES ($1,'Lookup',$2)`, navLookupID, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	checkBinding(false)
+	request("GET", navigationPath, "admin", "", 404)
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_lookup_targets WHERE attribute_id=$1 AND target_table_id=$2`, navLookupID, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET referencing_navigation='title' WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	checkBinding(false)
+	request("GET", customRecordPath+"/title", "admin", "", 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET referencing_navigation='parentAccount' WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	checkBinding(true)
 	request("GET", navigationPath, "reader", "", 403) // secured lookup
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
 		t.Fatal(err)

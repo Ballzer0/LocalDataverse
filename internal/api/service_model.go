@@ -41,6 +41,16 @@ type csdlRecordProperty struct {
 	Nullable string `xml:"Nullable,attr,omitempty"`
 }
 
+type csdlNavigationProperty struct {
+	Name string `xml:"Name,attr"`
+	Type string `xml:"Type,attr"`
+}
+
+type csdlNavigationBinding struct {
+	Path   string `xml:"Path,attr"`
+	Target string `xml:"Target,attr"`
+}
+
 type csdlRecordType struct {
 	XMLName xml.Name `xml:"EntityType"`
 	Name    string   `xml:"Name,attr"`
@@ -49,14 +59,16 @@ type csdlRecordType struct {
 			Name string `xml:"Name,attr"`
 		}
 	}
-	Properties []csdlRecordProperty `xml:"Property"`
+	Properties []csdlRecordProperty     `xml:"Property"`
+	Navigation []csdlNavigationProperty `xml:"NavigationProperty"`
 }
 
 type csdlRecordSet struct {
-	XMLName      xml.Name `xml:"EntitySet"`
-	Name         string   `xml:"Name,attr"`
-	Type         string   `xml:"EntityType,attr"`
-	Restrictions string   `xml:",innerxml"`
+	XMLName      xml.Name                `xml:"EntitySet"`
+	Name         string                  `xml:"Name,attr"`
+	Type         string                  `xml:"EntityType,attr"`
+	Bindings     []csdlNavigationBinding `xml:"NavigationPropertyBinding"`
+	Restrictions string                  `xml:",innerxml"`
 }
 
 const readRestrictions = `<Annotation Term="Capabilities.ReadRestrictions"><Record>
@@ -100,10 +112,16 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			}
 			typ.Properties = append(typ.Properties, d)
 		}
+		bindingSet := csdlRecordSet{Name: set.EntitySet, Type: crmTypeNamespace + set.LogicalName,
+			Restrictions: readRestrictions + insertRestriction(set.Insertable) + updateRestriction(set.Updatable) + deleteRestriction(set.Deletable)}
+		for _, nav := range set.Navigation {
+			typ.Navigation = append(typ.Navigation, csdlNavigationProperty{Name: nav.Name, Type: crmTypeNamespace + nav.TargetLogicalName})
+			bindingSet.Bindings = append(bindingSet.Bindings, csdlNavigationBinding{Path: nav.Name, Target: nav.TargetSet})
+		}
 		if err := typeEncoder.Encode(typ); err != nil {
 			return "", err
 		}
-		if err := setEncoder.Encode(csdlRecordSet{Name: set.EntitySet, Type: crmTypeNamespace + set.LogicalName, Restrictions: readRestrictions + insertRestriction(set.Insertable) + updateRestriction(set.Updatable) + deleteRestriction(set.Deletable)}); err != nil {
+		if err := setEncoder.Encode(bindingSet); err != nil {
 			return "", err
 		}
 	}
