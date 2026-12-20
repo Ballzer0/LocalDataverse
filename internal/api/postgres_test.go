@@ -476,6 +476,49 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("DELETE", relationshipRoot+"("+relationshipID+")", "admin", "", 405)
 	request("GET", relationshipRoot+"("+relationshipID+")", "reader", "", 200)
 
+	requestExpand := func(path, spec, token string, status int) string {
+		t.Helper()
+		_, body := request("GET", path+"?$select=LogicalName&$expand="+url.QueryEscape(spec), token, "", status)
+		return body
+	}
+	childMeta := meta + "(" + customID + ")"
+	mixed := "Attributes($select=LogicalName,SchemaName;$filter=LogicalName eq 'parent')," +
+		"ManyToOneRelationships($select=SchemaName,ReferencedEntity;$filter=ReferencedEntity eq 'account'),OneToManyRelationships"
+	raw = requestExpand(childMeta, mixed, "reader", 200)
+	var expansion struct {
+		MetadataId, LogicalName                                    string
+		Attributes, OneToManyRelationships, ManyToOneRelationships []map[string]any
+	}
+	if err := json.Unmarshal([]byte(raw), &expansion); err != nil || expansion.MetadataId != customID ||
+		expansion.LogicalName != "testcatalog1" || len(expansion.Attributes) != 1 ||
+		expansion.Attributes[0]["LogicalName"] != "parent" || expansion.Attributes[0]["SchemaName"] != "parent" ||
+		len(expansion.ManyToOneRelationships) != 1 || expansion.ManyToOneRelationships[0]["MetadataId"] != relationshipID ||
+		expansion.ManyToOneRelationships[0]["ReferencedEntity"] != "account" ||
+		expansion.ManyToOneRelationships[0]["SchemaName"] != "Account_TestCatalogParent" ||
+		expansion.ManyToOneRelationships[0]["ReferencingEntity"] != nil ||
+		expansion.OneToManyRelationships == nil || len(expansion.OneToManyRelationships) != 0 {
+		t.Fatalf("mixed expansions or projection disagree with direct discovery: %v, %s", err, raw)
+	}
+	raw = requestExpand(keyed, "OneToManyRelationships($filter=SchemaName eq 'Account_TestCatalogParent'),ManyToOneRelationships", "reader", 200)
+	if !strings.Contains(raw, relationshipID) || !strings.Contains(raw, `"ManyToOneRelationships":[]`) {
+		t.Fatalf("parent expansion has wrong direction: %s", raw)
+	}
+	raw = requestExpand(childMeta, "ManyToOneRelationships($filter=SchemaName eq 'NotPresent')", "reader", 200)
+	if !strings.Contains(raw, `"ManyToOneRelationships":[]`) {
+		t.Fatalf("nested filter ignored: %s", raw)
+	}
+	for _, invalid := range []string{
+		"OneToManyRelationships,OneToManyRelationships", "Attributes,,ManyToOneRelationships",
+		"ManyToManyRelationships", "ManyToOneRelationships()", "ManyToOneRelationships($select=SchemaName",
+		"ManyToOneRelationships($select=SchemaName))", "ManyToOneRelationships($select=NotSupported)",
+		"ManyToOneRelationships($expand=Attributes)", "ManyToOneRelationships($filter=LogicalName eq 'parent')",
+		"Attributes($select=LogicalName,$select=SchemaName),ManyToOneRelationships",
+	} {
+		requestExpand(childMeta, invalid, "reader", 400)
+	}
+	requestExpand(meta, "OneToManyRelationships", "reader", 400)
+	requestExpand(childMeta, mixed, "unknown", 403)
+
 	const choiceID = "28596acc-1c8f-441f-b1e6-c90233888662"
 	if _, err := fixtures.Exec(ctx, `WITH attrs AS (
 		INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)

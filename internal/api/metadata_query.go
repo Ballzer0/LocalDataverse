@@ -35,7 +35,7 @@ type metadataQuery struct {
 	schemaName                          string
 	referencedEntity, referencingEntity string
 	attributeType                       string
-	attributes                          *metadataQuery
+	tableExpands                        []tableExpand
 	choiceExpands                       map[string]bool // true requests only Options and the key
 }
 
@@ -137,18 +137,10 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 			if scope != keyedTable {
 				return metadataQuery{}, false
 			}
-			var nested metadataQuery
-			if value != "Attributes" {
-				inner, ok := strings.CutPrefix(value, "Attributes(")
-				if !ok || !strings.HasSuffix(inner, ")") || len(inner) <= 1 {
-					return metadataQuery{}, false
-				}
-				nested, ok = parseMetadataOptions(strings.TrimSuffix(inner, ")"), ";", expandedAttributes, false, "")
-				if !ok {
-					return metadataQuery{}, false
-				}
+			out.tableExpands, ok = parseTableExpands(value)
+			if !ok {
+				return metadataQuery{}, false
 			}
-			out.attributes = &nested
 		default:
 			return metadataQuery{}, false
 		}

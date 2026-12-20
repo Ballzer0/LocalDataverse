@@ -179,15 +179,8 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		out := make([]map[string]any, 0, len(tables))
 		for _, t := range tables {
 			row := metadataProjection(tableProperties(t, query.language), query.selected)
-			if query.attributes != nil {
-				nested := *query.attributes
-				nested.language = query.language
-				attrs, err := s.metadataAttributes(r, t.ID, "", nested)
-				if err != nil {
-					operationProblem(w, err)
-					return
-				}
-				row["Attributes"] = attrs
+			if !s.addTableExpansions(w, r, row, t.ID, query) {
+				return
 			}
 			out = append(out, row)
 		}

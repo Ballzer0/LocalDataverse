@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"regexp"
 	"strings"
@@ -127,15 +128,23 @@ func (s *server) serveRelationshipDefinitions(w http.ResponseWriter, r *http.Req
 
 func (s *server) replyRelationships(w http.ResponseWriter, r *http.Request, reader catalog.RelationshipReader,
 	q catalog.RelationshipQuery, query metadataQuery, contextURL string, typed bool) {
-	q.SchemaName, q.ReferencedEntity, q.ReferencingEntity = query.schemaName, query.referencedEntity, query.referencingEntity
-	defs, err := reader.Relationships(r.Context(), q)
+	out, err := relationshipRows(r.Context(), reader, q, query, typed)
 	if err != nil {
 		operationProblem(w, err)
 		return
+	}
+	replyMetadata(w, contextURL, q.ID != "", out)
+}
+
+func relationshipRows(ctx context.Context, reader catalog.RelationshipReader, q catalog.RelationshipQuery, query metadataQuery, typed bool) ([]map[string]any, error) {
+	q.SchemaName, q.ReferencedEntity, q.ReferencingEntity = query.schemaName, query.referencedEntity, query.referencingEntity
+	defs, err := reader.Relationships(ctx, q)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]map[string]any, 0, len(defs))
 	for _, def := range defs {
 		out = append(out, metadataProjection(relationshipProperties(def, typed), query.selected))
 	}
-	replyMetadata(w, contextURL, q.ID != "", out)
+	return out, nil
 }
