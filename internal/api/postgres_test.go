@@ -1252,9 +1252,84 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("DELETE", customCollection+"("+sortKeyPrefix+"1)", "admin", "", 204)
 	request("GET", staleNext, "reader", "", 400)
 
+	const navTableID = "28596acc-1c8f-441f-b1e6-c90233888901"
+	const navRecordID = "28596acc-1c8f-441f-b1e6-c90233888902"
+	const navLookupID = "28596acc-1c8f-441f-b1e6-c90233888903"
+	const navRelationshipID = "28596acc-1c8f-441f-b1e6-c90233888904"
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`DELETE FROM role_field_grants WHERE entity='fixture_records' AND field='parent_lookup'`,
+			`DELETE FROM catalog_one_to_many_relationships WHERE id='` + navRelationshipID + `'`,
+			`DELETE FROM catalog_lookup_targets WHERE attribute_id='` + navLookupID + `'`,
+			`DELETE FROM catalog_attributes WHERE id='` + navLookupID + `' OR table_id='` + navTableID + `'`,
+			`ALTER TABLE IF EXISTS record_data.fixture_records DROP COLUMN IF EXISTS parent_lookup`,
+			`DROP TABLE IF EXISTS record_data.navigation_parents`,
+			`DELETE FROM catalog_record_routes WHERE table_id='` + navTableID + `'`,
+			`DELETE FROM catalog_tables WHERE id='` + navTableID + `'`,
+		} {
+			if _, err := fixtures.Exec(ctx, q); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for _, q := range []string{
+		`CREATE TABLE record_data.navigation_parents(id uuid PRIMARY KEY,title text NOT NULL,private text)`,
+		`INSERT INTO record_data.navigation_parents VALUES ('` + navRecordID + `','Navigation target','Protected target data')`,
+		`ALTER TABLE record_data.fixture_records ADD COLUMN parent_lookup uuid REFERENCES record_data.navigation_parents(id)`,
+		`UPDATE record_data.fixture_records SET parent_lookup='` + navRecordID + `' WHERE id='` + routeRowID + `'`,
+		`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
+		 VALUES ('` + navTableID + `','navigation_parent','NavigationParent','navigation_parents','id','title','OrganizationOwned','navigation_parents')`,
+		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id,is_secured)
+		 SELECT gen_random_uuid(),'` + navTableID + `',col,col,kind,col='id',col='private'
+		 FROM (VALUES ('id','Uniqueidentifier'),('title','String'),('private','String')) v(col,kind)`,
+		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_secured)
+		 VALUES ('` + navLookupID + `','` + routeTableID + `','parent_lookup','ParentLookup','Lookup',true)`,
+		`INSERT INTO catalog_lookup_targets VALUES ('` + navLookupID + `','Lookup','` + navTableID + `')`,
+		`INSERT INTO catalog_record_routes(table_id,relation_name) VALUES ('` + navTableID + `','navigation_parents')`,
+		`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation)
+		 VALUES ('` + navRelationshipID + `','NavigationParent_FixtureRecords','` + navLookupID + `','` + navTableID + `','fixtureChildren','parentAccount')`,
+	} {
+		if _, err := fixtures.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	navigationPath := customRecordPath + "/parentAccount"
+	request("GET", navigationPath, "admin", "", 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_record_navigation=true WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", navigationPath, "reader", "", 403) // secured lookup
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", navigationPath, "reader", "", 403)                                        // target table
+	request("GET", customCollection+"("+sortKeyPrefix+"2)/parentAccount", "reader", "", 403) // even if null
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'navigation_parents','read','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", navigationPath+"?$select=title,private", "reader", "", 200)
+	if !strings.Contains(raw, `"id":"`+navRecordID+`"`) || !strings.Contains(raw, "Navigation target") ||
+		!strings.Contains(raw, "$metadata#navigation_parents/$entity") || strings.Contains(raw, "Protected target data") {
+		t.Fatalf("wrong lookup result or destination projection: %s", raw)
+	}
+	_, raw = request("GET", navigationPath+"?$select=private", "admin", "", 200)
+	if !strings.Contains(raw, "Protected target data") || strings.Contains(raw, "Navigation target") {
+		t.Fatalf("admin projection ignored: %s", raw)
+	}
+	_, raw = request("GET", customCollection+"("+sortKeyPrefix+"2)/parentAccount", "reader", "", 204)
+	if raw != "" {
+		t.Fatalf("null navigation body: %s", raw)
+	}
+	request("GET", customCollection+"("+secondCustomID+")/parentAccount", "reader", "", 404)
+	request("GET", customRecordPath+"/noSuchRelationship", "admin", "", 404)
+	request("GET", navigationPath+"?$select=parent_lookup", "reader", "", 400)
+	request("GET", navigationPath+"?$top=1", "reader", "", 400)
+	request("PATCH", navigationPath, "admin", `{"title":"not writable via navigation"}`, 405)
+
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)
 	}
+	request("GET", navigationPath, "reader", "", 403)
 	request("GET", countURL, "reader", "", 403)
 	request("GET", countNext, "reader", "", 403)
 	patch(customRecordPath, "reader", `{"title":"revoked"}`, 403)

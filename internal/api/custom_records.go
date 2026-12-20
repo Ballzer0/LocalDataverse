@@ -38,6 +38,12 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		s.countCustomRecords(w, r, p, collection)
 		return
 	}
+	if prefix, nav, ok := strings.Cut(path, "/"); ok && customNavigationName.MatchString(nav) {
+		if key := customKeyedPath.FindStringSubmatch(prefix); key != nil && guid.MatchString(key[2]) {
+			s.serveCustomNavigation(w, r, p, key[1], strings.ToLower(key[2]), nav)
+			return
+		}
+	}
 	entitySet, id := path, ""
 	if key := customKeyedPath.FindStringSubmatch(path); key != nil && guid.MatchString(key[2]) {
 		entitySet, id = key[1], strings.ToLower(key[2])

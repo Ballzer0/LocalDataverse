@@ -54,6 +54,17 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	if err != nil {
 		return records.RecordPage{}, err
 	}
+	page, err := readCustomRoute(ctx, tx, p, route, entitySet, id, selected, request)
+	if err != nil {
+		return records.RecordPage{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return records.RecordPage{}, err
+	}
+	return page, nil
+}
+
+func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, selected map[string]bool, request records.PageRequest) (records.RecordPage, error) {
 	tableID, relation, primary := route.tableID, route.relation, route.primary
 	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
 		WHERE table_id=$1::uuid ORDER BY logical_name`, tableID)
@@ -109,7 +120,7 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 			count = &n
 		}
 		if limit == 0 {
-			return records.RecordPage{Rows: []map[string]*string{}, Count: count}, tx.Commit(ctx)
+			return records.RecordPage{Rows: []map[string]*string{}, Count: count}, nil
 		}
 		if request.After != "" {
 			where, args, err = order.after(ctx, tx, from, where, args, request.After)
@@ -150,9 +161,6 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		result, err = pgx.CollectRows(rows, decode)
 	}
 	if err != nil {
-		return records.RecordPage{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return records.RecordPage{}, err
 	}
 	if result == nil {
