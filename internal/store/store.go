@@ -3,17 +3,12 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
 
-	"github.com/golang-migrate/migrate/v4"
-	"github.com/golang-migrate/migrate/v4/database/postgres"
-	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
@@ -45,33 +40,6 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 }
 
 func (s *Store) Close() { s.pool.Close() }
-
-func (s *Store) Migrate() error {
-	source, e := iofs.New(migrations, "migrations")
-	if e != nil {
-		return e
-	}
-	defer source.Close()
-	db, e := sql.Open("pgx", s.dsn)
-	if e != nil {
-		return e
-	}
-	defer db.Close()
-	driver, e := postgres.WithInstance(db, &postgres.Config{})
-	if e != nil {
-		return e
-	}
-	m, e := migrate.NewWithInstance("iofs", source, "postgres", driver)
-	if e != nil {
-		return e
-	}
-	defer m.Close()
-	e = m.Up()
-	if errors.Is(e, migrate.ErrNoChange) {
-		return nil
-	}
-	return e
-}
 
 // Each group role retains its assigned business unit and basic inheritance setting.
 // Tokens attest group membership only; local assignments alone convey privileges.

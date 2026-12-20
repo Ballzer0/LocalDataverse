@@ -46,14 +46,15 @@ func run() error {
 	defer stop()
 	start, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if args[0] == "migrate" {
+		return runMigration(start, os.Getenv("DATABASE_URL"))
+	}
 	db, e := store.Open(start, os.Getenv("DATABASE_URL"))
 	if e != nil {
 		return errors.New("cannot open PostgreSQL; verify DATABASE_URL and connectivity")
 	}
 	defer db.Close()
 	switch args[0] {
-	case "migrate":
-		return db.Migrate()
 	case "bootstrap-admin":
 		return db.BootstrapAdmin(start, args[1])
 	}
@@ -81,6 +82,33 @@ func run() error {
 		return h.Shutdown(shutdown)
 	}
 }
+
+// Driver errors can include SQL, connection parameters, or data values.
+// The CLI deliberately emits only fixed failure reasons and version numbers.
+func runMigration(ctx context.Context, dsn string) error {
+	start := time.Now()
+	elapsed := func() time.Duration { return time.Since(start).Round(time.Millisecond) }
+	log.Print("migrate phase=connect")
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("migrate phase=failed step=connect elapsed=%s: verify DATABASE_URL and PostgreSQL connectivity", elapsed())
+	}
+	defer db.Close()
+	log.Printf("migrate phase=inspect elapsed=%s", elapsed())
+	step, reason := "inspect", "could not inspect migration state"
+	err = db.MigrateWithProgress(func(p store.MigrationProgress) {
+		log.Printf("migrate phase=%s current=%s target=%d dirty=%t elapsed=%s", p.Phase, p.Current, p.Target, p.Dirty, elapsed())
+		step, reason = p.Phase, "verify the migration and database state before retrying"
+		if p.Dirty {
+			reason = "database is dirty; inspect and recover manually before retrying"
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("migrate phase=failed step=%s elapsed=%s: %s", step, elapsed(), reason)
+	}
+	return nil
+}
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)

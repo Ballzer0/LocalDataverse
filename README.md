@@ -32,6 +32,8 @@ The test container runs `go vet` and the full race-enabled Go suite, including P
 
 Compose waits for PostgreSQL and applies migrations before starting the API. The API is published on `127.0.0.1:8080` by default; PostgreSQL isn't published to the host. Use a delegated access token for requests. The built-in database password is for local development only. Do not deploy this Compose configuration as a public or production service.
 
+Check `docker compose logs migrate` for the connection and inspection phases, current and target migration versions, elapsed time, and the final `complete` or `no-change` status. Failed migration runs exit nonzero, so Compose will not start a new API container through that failed dependency. The logs omit connection strings and raw SQL/driver errors. If a database is dirty, stop and inspect a backup and the failed migration before deciding how to recover; the command does not force a version, undo changes, or restart the migration automatically.
+
 Run `docker compose down` to stop the stack and keep your data. After pulling an update, rerun `docker compose up --build -d` to rebuild and apply migrations. To discard your local database, use `docker compose down -v` (this deletes the data).
 
 ## Run without Docker

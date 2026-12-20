@@ -24,8 +24,15 @@ func TestPostgresRoleResolutionAndProtectedFields(t *testing.T) {
 	if err = s.Migrate(); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Migrate(); err != nil {
+	var progress []MigrationProgress
+	if err = s.MigrateWithProgress(func(p MigrationProgress) { progress = append(progress, p) }); err != nil {
 		t.Fatalf("migrations must be repeatable: %v", err)
+	}
+	if len(progress) != 2 || progress[0].Phase != "applying" || progress[1].Phase != "no-change" ||
+		progress[0].Dirty || progress[1].Dirty || progress[0].Target == 0 ||
+		progress[0].Target != progress[1].Target || progress[0].Current != progress[1].Current ||
+		progress[1].Current == "unversioned" {
+		t.Fatalf("unexpected no-change diagnostics: %+v", progress)
 	}
 	const root = "10000000-0011-4000-8000-000000000001"
 	const admin = "10000000-0011-4000-8000-000000000002"

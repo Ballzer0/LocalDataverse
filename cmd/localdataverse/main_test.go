@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+)
 
 func TestListenAddr(t *testing.T) {
 	for _, tt := range []struct {
@@ -22,5 +26,14 @@ func TestListenAddr(t *testing.T) {
 		if got != tt.want || (err != nil) != (tt.want == "") {
 			t.Errorf("listenAddr(%q, %t) = %q, %v; want %q", tt.addr, tt.container, got, err, tt.want)
 		}
+	}
+}
+
+func TestMigrationConnectionErrorDoesNotExposeDSN(t *testing.T) {
+	const secret = "synthetic-secret-sentinel"
+	err := runMigration(context.Background(), secret)
+	if err == nil || !strings.Contains(err.Error(), "phase=failed step=connect elapsed=") ||
+		strings.Contains(err.Error(), secret) {
+		t.Fatalf("unexpected connection diagnostic: %v", err)
 	}
 }
