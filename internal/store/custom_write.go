@@ -126,12 +126,8 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		cast := "::text"
 		if c.kind == "Uniqueidentifier" {
 			cast = "::uuid"
-			if value != nil {
-				var uuid pgtype.UUID
-				v := *value
-				if len(v) != 36 || v[8] != '-' || v[13] != '-' || v[18] != '-' || v[23] != '-' || uuid.Scan(v) != nil {
-					return nil, records.ErrInvalidUpdate
-				}
+			if value != nil && !validCustomGUID(*value) {
+				return nil, records.ErrInvalidUpdate
 			}
 		} else if value != nil && (!utf8.ValidString(*value) || strings.ContainsRune(*value, 0) ||
 			(c.maxLength != nil && utf8.RuneCountInString(*value) > *c.maxLength)) {
@@ -140,6 +136,11 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		out = append(out, customWriteField{pgx.Identifier{c.name}.Sanitize(), cast, value})
 	}
 	return out, nil
+}
+
+func validCustomGUID(v string) bool {
+	var uuid pgtype.UUID
+	return len(v) == 36 && v[8] == '-' && v[13] == '-' && v[18] == '-' && v[23] == '-' && uuid.Scan(v) == nil
 }
 
 func customWriteError(err error) error {
@@ -172,13 +173,27 @@ func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, en
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
 	}
+	// The validated, unsecured primary key is an identity input on POST,
+	// never an ordinary writable field. Leave the caller's map untouched.
+	suppliedID, explicitID := values[route.primary]
+	if explicitID {
+		if suppliedID == nil || !validCustomGUID(*suppliedID) {
+			return "", records.ErrInvalidUpdate
+		}
+		values = maps.Clone(values)
+		delete(values, route.primary)
+	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
 	if err != nil {
 		return "", err
 	}
 	key := pgx.Identifier{route.primary}.Sanitize()
 	columns, params := []string{key}, []string{"gen_random_uuid()"}
-	args := make([]any, 0, len(fields))
+	args := make([]any, 0, len(fields)+1)
+	if explicitID {
+		args = append(args, *suppliedID)
+		params[0] = "$1::uuid"
+	}
 	for _, f := range fields {
 		columns = append(columns, f.column)
 		args = append(args, f.value)
@@ -188,10 +203,19 @@ func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, en
 	query := "INSERT INTO " + relation + " (" + strings.Join(columns, ",") + ") VALUES (" + strings.Join(params, ",") + ") RETURNING " + key + "::text"
 	var id string
 	if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
-		return "", customWriteError(err)
+		return "", customCreateError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return "", customWriteError(err)
+		return "", customCreateError(err)
 	}
 	return id, nil
+}
+
+func customCreateError(err error) error {
+	// Return a generic conflict, never a constraint name or existing value.
+	var dbErr *pgconn.PgError
+	if errors.As(err, &dbErr) && dbErr.Code == "23505" {
+		return records.ErrCreateConflict
+	}
+	return customWriteError(err)
 }

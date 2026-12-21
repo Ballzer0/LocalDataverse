@@ -13,6 +13,7 @@ var (
 	ErrInvalidOrder        = errors.New("invalid record sort order")
 	ErrInvalidContinuation = errors.New("invalid record continuation")
 	ErrInvalidUpdate       = errors.New("invalid record update")
+	ErrCreateConflict      = errors.New("record creation conflicts with existing data")
 )
 
 const MaxCustomTop = 1000
@@ -35,7 +36,7 @@ type CustomUpdater interface {
 	UpdateCustomRecord(context.Context, security.Principal, string, string, map[string]*string) error
 }
 
-// CustomCreator inserts one record and returns its generated GUID.
+// CustomCreator inserts one record and returns its persisted GUID.
 type CustomCreator interface {
 	CreateCustomRecord(context.Context, security.Principal, string, map[string]*string) (string, error)
 }

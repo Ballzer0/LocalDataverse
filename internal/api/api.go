@@ -44,6 +44,8 @@ func problem(w http.ResponseWriter, status int, msg string) {
 }
 func operationProblem(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, records.ErrCreateConflict):
+		problem(w, http.StatusConflict, "Record already exists or conflicts with existing data.")
 	case errors.Is(err, records.ErrInvalidUpdate):
 		problem(w, 400, "Invalid, unsupported, or read-only record property.")
 	case errors.Is(err, records.ErrForbidden):

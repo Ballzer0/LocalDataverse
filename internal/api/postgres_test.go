@@ -1064,6 +1064,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("POST", customCollection, "admin", `{"title":"disabled create"}`, 404)
+	const explicitID = "d28a6695-ac78-4d3f-82ad-882f94f8d637"
+	explicitBody := `{"id":"` + strings.ToUpper(explicitID) + `","title":"Created with client ID"}`
 	for _, q := range []string{
 		`UPDATE catalog_record_routes SET allow_create=true WHERE table_id='` + routeTableID + `'`,
 		`UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id='` + routeTableID + `' AND logical_name IN ('title','private')`,
@@ -1077,7 +1079,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !strings.Contains(raw, `Property="Insertable" Bool="true"`) {
 		t.Fatal("CSDL did not advertise custom creation")
 	}
-	request("POST", customCollection, "reader", `{"title":"write is not create"}`, 403)
+	request("POST", customCollection, "reader", explicitBody, 403)
+	request("POST", customCollection, "reader", `{"id":"`+secondCustomID+`","title":"must not reveal duplicate"}`, 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','create','basic')`, role); err != nil {
 		t.Fatal(err)
 	}
@@ -1087,7 +1090,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("POST", customCollection, "reader", `{"title":"field failure","private":"write is not create"}`, 403)
 	for _, body := range []string{
-		`{"title":null}`, `{"title":400}`, `{"title":"first","title":"second"}`, `{"title":"valid","id":"` + secondCustomID + `"}`,
+		`{"title":null}`, `{"title":400}`, `{"title":"first","title":"second"}`, `{"id":null}`, `{"id":"not-a-guid"}`, `{"id":"d28a6695Xac78X4d3fX82adX882f94f8d637"}`,
 		`{"title":"valid","external_id":"` + secondCustomID + `"}`, `{"title":"valid","internal_note":"hidden"}`,
 	} {
 		request("POST", customCollection, "admin", body, 400)
@@ -1095,6 +1098,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("POST", customCollection+"?$select=title", "reader", `{"title":"bad query"}`, 400)
 	request("POST", customCollection, "reader", `{"title":"unsupported representation"}`, 501, "return=representation")
 	request("POST", customRecordPath, "admin", `{"title":"not a collection"}`, 404)
+	request("POST", customCollection, "reader", `{"id":"`+explicitID+`","title":"valid","private":"not authorized"}`, 403)
 	var afterRejectedCreates int
 	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_records`).Scan(&afterRejectedCreates); err != nil || beforeCreates != afterRejectedCreates {
 		t.Fatalf("rejected creates changed row count: %d -> %d, %v", beforeCreates, afterRejectedCreates, err)
@@ -1116,6 +1120,21 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !strings.Contains(raw, "Created through API") || !strings.Contains(raw, "Create-only secret") {
 		t.Fatalf("created values missing: %s", raw)
 	}
+	h, raw = request("POST", customCollection, "reader", explicitBody, 204)
+	explicitURL := customCollection + "(" + explicitID + ")"
+	if h.Get("OData-EntityId") != explicitURL || raw != "" {
+		t.Fatalf("invalid caller-supplied create response: %v %q", h, raw)
+	}
+	h, _ = request("POST", customCollection, "reader", `{"id":"`+explicitID+`","title":"Must not replace"}`, 409)
+	if h.Get("OData-EntityId") != "" {
+		t.Fatal("conflict advertised a created record")
+	}
+	request("GET", explicitURL, "reader", "", 403)
+	_, raw = request("GET", explicitURL, "admin", "", 200)
+	if !strings.Contains(raw, "Created with client ID") || strings.Contains(raw, "Must not replace") {
+		t.Fatalf("caller-supplied create lost or replaced: %s", raw)
+	}
+	patch(explicitURL, "admin", `{"id":"`+explicitID+`"}`, 400)
 	h, _ = request("POST", customCollection, "admin", `{}`, 204)
 	_, raw = request("GET", h.Get("OData-EntityId"), "admin", "", 200)
 	if !strings.Contains(raw, "From migration default") {
@@ -1136,13 +1155,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 	}
 	_, raw = request("GET", customCollection+"?$count=true&$select=title", "reader", "", 200, "odata.maxpagesize=1")
-	counted(raw, beforeCreates+2)
+	counted(raw, beforeCreates+3)
 	pageRows, countNext := readPage(raw)
 	if len(pageRows) != 1 || countNext == "" {
 		t.Fatalf("counted first page: %s", raw)
 	}
 	_, raw = request("GET", countNext, "reader", "", 200)
-	counted(raw, beforeCreates+2)
+	counted(raw, beforeCreates+3)
 	request("GET", strings.Replace(countNext, "%24count=true", "%24count=false", 1), "reader", "", 400)
 	_, raw = request("GET", customCollection+"?$count=false&$top=0", "reader", "", 200)
 	if strings.Contains(raw, `"@odata.count"`) {
