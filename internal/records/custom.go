@@ -18,6 +18,7 @@ var (
 )
 
 const MaxCustomTop = 1000
+const MaxCustomOrderTerms = 8
 
 // CustomReader is the read-only port for explicitly registered custom tables.
 // A nil projection requests all supported readable properties. The primary key
@@ -54,10 +55,10 @@ type PageRequest struct {
 	After         string
 	Filter        *FilterExpression
 	Count         bool
-	Order         *RecordOrder
+	Order         []RecordOrder
 }
 
-// RecordOrder sorts by one property, with a primary-key tie-breaker.
+// RecordOrder specifies one term of a lexicographic sort.
 type RecordOrder struct {
 	Field string
 	Desc  bool

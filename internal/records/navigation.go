@@ -27,7 +27,7 @@ type RecordExpansion struct {
 	Selected map[string]bool
 	Top      int // -1 requests normal paging; nonnegative values limit the whole expansion.
 	Filter   *FilterExpression
-	Order    *RecordOrder
+	Order    []RecordOrder
 }
 
 type ExpandedRecord struct {

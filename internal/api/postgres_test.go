@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1309,6 +1310,25 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	sortPages("external_id asc", "15234")
 	sortPages("external_id desc", "42315")
 	sortPages("id desc", "54321")
+	sortPages("external_id desc,id desc", "43251")
+	sortPages("title,external_id desc", "42315")
+	sortPages("external_id asc,id desc,title", "51324")
+	for i, title := range []string{"Sort beta", "Sort alpha", "Sort beta", "Sort alpha", "Sort alpha"} {
+		if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title=$1 WHERE id=$2`, title, sortKeyPrefix+strconv.Itoa(i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	singleTitleSortURL := sortURL
+	sortURL = filterURL("title eq 'Sort alpha' or title eq 'Sort beta'") + "&$count=true&$orderby="
+	sortPages("external_id asc,title desc", "15324")
+	sortPages("title desc,external_id desc", "31425")
+	_, raw = request("GET", sortURL+url.QueryEscape("title desc,external_id desc"), "reader", "", 200, "odata.maxpagesize=1")
+	_, multiNext := readPage(raw)
+	request("GET", strings.Replace(multiNext, "%2Cexternal_id+desc", "%2Cexternal_id+asc", 1), "reader", "", 400)
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title='Sort fixture' WHERE title IN ('Sort alpha','Sort beta')`); err != nil {
+		t.Fatal(err)
+	}
+	sortURL = singleTitleSortURL
 	stringSort := filterURL("title eq 'extra-2' or title eq 'extra-3'") + "&$orderby=" + url.QueryEscape("title desc")
 	_, raw = request("GET", stringSort, "reader", "", 200, "odata.maxpagesize=1")
 	items, stringNext := readPage(raw)
@@ -1322,7 +1342,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("GET", strings.Replace(stringNext, "title+desc", "title+asc", 1), "reader", "", 400)
 	request("GET", customCollection+"?$orderby=private&$top=0", "reader", "", 403)
-	for _, invalid := range []string{"missing", "internal_note", "title nope", "id,title", "title desc id"} {
+	request("GET", customCollection+"?$orderby=id,private&$top=0", "reader", "", 403)
+	for _, invalid := range []string{"missing", "internal_note", "title nope", "id,id desc", "title,", "title,,id", "title desc id", "a,b,c,d,e,f,g,h,i"} {
 		request("GET", customCollection+"?$orderby="+url.QueryEscape(invalid), "reader", "", 400)
 	}
 	request("GET", customRecordPath+"?$orderby=title", "reader", "", 400)
@@ -1330,7 +1351,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','private','read')`, role); err != nil {
 		t.Fatal(err)
 	}
-	_, raw = request("GET", sortURL+"private", "reader", "", 200, "odata.maxpagesize=1")
+	_, raw = request("GET", sortURL+"title,private", "reader", "", 200, "odata.maxpagesize=1")
 	_, securedNext := readPage(raw)
 	if securedNext == "" {
 		t.Fatalf("missing authorized continuation: %s", raw)
@@ -1622,14 +1643,14 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	filter := "(title eq 'Nora''s (A,B); note' or id eq " + sortKeyPrefix + "3)"
 	sortedExpand := strings.TrimSuffix(reversePath, "/fixtureChildren") + "?$expand=" +
-		url.QueryEscape("fixtureChildren($select=title;$filter="+filter+";$orderby=id asc)")
+		url.QueryEscape("fixtureChildren($select=title;$filter="+filter+";$orderby=title desc,id asc)")
 	_, raw = request("GET", sortedExpand, "reader", "", 200, "odata.maxpagesize=1")
 	if err := json.Unmarshal([]byte(raw), &expandedChildren); err != nil ||
 		len(expandedChildren.Children) != 1 || expandedChildren.Children[0]["id"] != sortKeyPrefix+"3" || expandedChildren.Next == "" {
 		t.Fatalf("wrong sorted expansion: %s", raw)
 	}
 	u, err := url.Parse(expandedChildren.Next)
-	if err != nil || u.Query().Get("$filter") != filter || u.Query().Get("$orderby") != "id asc" {
+	if err != nil || u.Query().Get("$filter") != filter || u.Query().Get("$orderby") != "title desc,id asc" {
 		t.Fatalf("continuation lost filter or order: %s", expandedChildren.Next)
 	}
 	_, raw = request("GET", expandedChildren.Next, "reader", "", 200)

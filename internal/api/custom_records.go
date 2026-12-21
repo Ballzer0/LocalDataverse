@@ -208,7 +208,7 @@ type customReadQuery struct {
 	cursor, filterText string
 	filter             *records.FilterExpression
 	count              bool
-	order              *records.RecordOrder
+	order              []records.RecordOrder
 	expand             []customExpansion
 }
 
@@ -223,12 +223,16 @@ func (q customReadQuery) linkOptions() url.Values {
 	if q.count {
 		options.Set("$count", "true")
 	}
-	if q.order != nil {
-		direction := "asc"
-		if q.order.Desc {
-			direction = "desc"
+	if len(q.order) > 0 {
+		terms := make([]string, 0, len(q.order))
+		for _, order := range q.order {
+			direction := "asc"
+			if order.Desc {
+				direction = "desc"
+			}
+			terms = append(terms, order.Field+" "+direction)
 		}
-		options.Set("$orderby", q.order.Field+" "+direction)
+		options.Set("$orderby", strings.Join(terms, ","))
 	}
 	return options
 }
@@ -283,12 +287,20 @@ func parseCustomReadOptionsMode(raw string, keyed, allowExpand bool) (customRead
 				return q, false
 			}
 		case "$orderby":
-			fields := strings.Fields(value)
-			if keyed || len(fields) < 1 || len(fields) > 2 || !customProperty.MatchString(fields[0]) ||
-				(len(fields) == 2 && fields[1] != "asc" && fields[1] != "desc") {
+			terms := strings.Split(value, ",")
+			if keyed || len(terms) > records.MaxCustomOrderTerms {
 				return q, false
 			}
-			q.order = &records.RecordOrder{Field: fields[0], Desc: len(fields) == 2 && fields[1] == "desc"}
+			seen := map[string]bool{}
+			for _, term := range terms {
+				fields := strings.Fields(term)
+				if len(fields) < 1 || len(fields) > 2 || !customProperty.MatchString(fields[0]) || seen[fields[0]] ||
+					(len(fields) == 2 && fields[1] != "asc" && fields[1] != "desc") {
+					return q, false
+				}
+				seen[fields[0]] = true
+				q.order = append(q.order, records.RecordOrder{Field: fields[0], Desc: len(fields) == 2 && fields[1] == "desc"})
+			}
 		case "$count":
 			if keyed || (value != "true" && value != "false") {
 				return q, false
