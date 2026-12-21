@@ -19,11 +19,11 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 		}
 		remaining--
 		switch node.Op {
-		case records.FilterEqual, records.FilterNotEqual:
+		case records.FilterEqual, records.FilterNotEqual, records.FilterContains, records.FilterStartsWith, records.FilterEndsWith:
 			if node.Left != nil || node.Right != nil {
 				return "", records.ErrInvalidFilter
 			}
-			return customComparisonSQL(p, entitySet, columns, node.Comparison, node.Op == records.FilterNotEqual, &args)
+			return customComparisonSQL(p, entitySet, columns, node.Comparison, node.Op, &args)
 		case records.FilterAnd, records.FilterOr:
 			// Check both operands before executing any SQL. A caller must
 			// not learn about a secured field through membership or counts.
@@ -48,7 +48,7 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 	return sql, args, err
 }
 
-func customComparisonSQL(p security.Principal, entitySet string, columns []customColumn, match records.ComparisonFilter, neq bool, args *[]any) (string, error) {
+func customComparisonSQL(p security.Principal, entitySet string, columns []customColumn, match records.ComparisonFilter, kind records.FilterOperator, args *[]any) (string, error) {
 	for _, c := range columns {
 		if c.name != match.Field || !supportedCustomColumn(c) {
 			continue
@@ -58,6 +58,23 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 		}
 		column := pgx.Identifier{c.name}.Sanitize()
 		placeholder := fmt.Sprintf("$%d", len(*args)+1)
+		if kind == records.FilterContains || kind == records.FilterStartsWith || kind == records.FilterEndsWith {
+			if match.Kind != records.StringLiteral || c.kind != "String" {
+				return "", records.ErrInvalidFilter
+			}
+			*args = append(*args, match.Value)
+			text, needle := "lower("+column+")", "lower("+placeholder+"::text)"
+			// These are literal substring operations, not SQL LIKE patterns.
+			switch kind {
+			case records.FilterContains:
+				return "strpos(" + text + "," + needle + ")>0", nil
+			case records.FilterStartsWith:
+				return "starts_with(" + text + "," + needle + ")", nil
+			case records.FilterEndsWith:
+				return "right(" + text + ",char_length(" + needle + "))=" + needle, nil
+			}
+		}
+		neq := kind == records.FilterNotEqual
 		op := "="
 		if neq {
 			// OData considers null unequal to a non-null operand, unlike SQL <>.

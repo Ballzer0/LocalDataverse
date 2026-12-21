@@ -11,6 +11,8 @@ const maxCustomFilterGroupDepth = 8
 
 // The last capture excludes the delimiter; the parser consumes that
 // delimiter separately. Doubled quotes represent one quote in an OData string.
+var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
+
 var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne) +('(?:[^']|'')*'|null|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
@@ -72,8 +74,33 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 		p.rest = rest[1:]
 		return inner
 	}
+	if p.terms >= records.MaxCustomFilterTerms {
+		return nil
+	}
+	if m := customStringFunctionPrefix.FindStringSubmatchIndex(p.rest); m != nil {
+		value := p.rest[m[6]:m[7]]
+		if strings.ContainsRune(value, 0) {
+			return nil
+		}
+		var op records.FilterOperator
+		switch p.rest[m[2]:m[3]] {
+		case "contains":
+			op = records.FilterContains
+		case "startswith":
+			op = records.FilterStartsWith
+		case "endswith":
+			op = records.FilterEndsWith
+		}
+		f := records.ComparisonFilter{
+			Field: p.rest[m[4]:m[5]], Kind: records.StringLiteral,
+			Value: strings.ReplaceAll(value[1:len(value)-1], "''", "'"),
+		}
+		p.rest = p.rest[m[1]:]
+		p.terms++
+		return &records.FilterExpression{Op: op, Comparison: f}
+	}
 	m := customComparisonPrefix.FindStringSubmatchIndex(p.rest)
-	if m == nil || p.terms >= records.MaxCustomFilterTerms {
+	if m == nil {
 		return nil
 	}
 	f := records.ComparisonFilter{Field: p.rest[m[2]:m[3]]}

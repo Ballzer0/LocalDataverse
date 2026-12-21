@@ -7,6 +7,9 @@ type FilterOperator uint8
 const (
 	FilterEqual FilterOperator = iota + 1
 	FilterNotEqual
+	FilterContains
+	FilterStartsWith
+	FilterEndsWith
 	FilterAnd
 	FilterOr
 )
