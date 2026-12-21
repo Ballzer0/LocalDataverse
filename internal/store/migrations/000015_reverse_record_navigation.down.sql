@@ -1,0 +1,1 @@
+ALTER TABLE catalog_one_to_many_relationships DROP COLUMN allow_reverse_navigation;

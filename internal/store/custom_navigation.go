@@ -15,32 +15,40 @@ var _ records.CustomNavigator = (*Store)(nil)
 
 type lookupRoute struct {
 	column, targetSet string
-	secured           bool
+	secured, reverse  bool
 }
 
 // The route and its CSDL declaration share these eligibility rules. The
 // catalog can have two eligible lookups with the same navigation name;
 // neither may claim the ambiguous path.
-const lookupMappings = `WITH candidates AS (
-	SELECT a.table_id,a.logical_name,a.is_secured,r.referencing_navigation,t.entity_set_name AS target_set,
-		count(*) OVER (PARTITION BY a.table_id,r.referencing_navigation) AS matches
+const lookupMappings = `WITH ordinary AS (
+	SELECT a.table_id,a.logical_name,a.is_secured,r.referenced_table_id,
+		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation
 	FROM catalog_one_to_many_relationships r JOIN catalog_attributes a ON a.id=r.referencing_attribute_id
-	JOIN catalog_tables t ON t.id=r.referenced_table_id
-	WHERE r.allow_record_navigation AND a.attribute_type='Lookup' AND NOT a.is_primary_id
+	WHERE (r.allow_record_navigation OR r.allow_reverse_navigation) AND a.attribute_type='Lookup' AND NOT a.is_primary_id
 	  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
-	  AND NOT EXISTS (SELECT 1 FROM catalog_attributes p WHERE p.table_id=a.table_id
-		AND p.logical_name=r.referencing_navigation AND p.attribute_type IN ('String','Uniqueidentifier'))
+), directions AS (
+	SELECT table_id AS source_id,referenced_table_id AS target_id,logical_name,is_secured,
+		referencing_navigation AS navigation,false AS reverse FROM ordinary WHERE allow_record_navigation
+	UNION ALL
+	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true
+		FROM ordinary WHERE allow_reverse_navigation
+), candidates AS (
+	SELECT d.*,t.entity_set_name AS target_set,count(*) OVER (PARTITION BY d.source_id,d.navigation) AS matches
+	FROM directions d JOIN catalog_tables t ON t.id=d.target_id
+	WHERE NOT EXISTS (SELECT 1 FROM catalog_attributes p WHERE p.table_id=d.source_id
+		AND p.logical_name=d.navigation AND p.attribute_type IN ('String','Uniqueidentifier'))
 )
 `
 
 func loadLookupRoute(ctx context.Context, tx pgx.Tx, tableID, navigation string) (lookupRoute, error) {
-	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set
-		FROM candidates WHERE table_id=$1::uuid AND referencing_navigation=$2 AND matches=1`, tableID, navigation)
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse
+		FROM candidates WHERE source_id=$1::uuid AND navigation=$2 AND matches=1`, tableID, navigation)
 	if err != nil {
 		return lookupRoute{}, err
 	}
 	result, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (l lookupRoute, e error) {
-		e = row.Scan(&l.column, &l.secured, &l.targetSet)
+		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse)
 		return
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -60,30 +68,38 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 	for i := range sets {
 		bySet[sets[i].EntitySet] = &sets[i]
 	}
-	rows, err := tx.Query(ctx, lookupMappings+`SELECT s.entity_set_name,c.referencing_navigation,c.target_set,c.logical_name
-		FROM candidates c JOIN catalog_tables s ON s.id=c.table_id
-		WHERE c.matches=1 ORDER BY c.referencing_navigation COLLATE "C"`)
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT s.entity_set_name,c.navigation,c.target_set,c.logical_name,c.reverse
+		FROM candidates c JOIN catalog_tables s ON s.id=c.source_id
+		WHERE c.matches=1 ORDER BY c.navigation COLLATE "C"`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var source, name, target, column string
-		if err := rows.Scan(&source, &name, &target, &column); err != nil {
+		var reverse bool
+		if err := rows.Scan(&source, &name, &target, &column, &reverse); err != nil {
 			return err
 		}
 		src, dst := bySet[source], bySet[target]
-		if src == nil || dst == nil || !recordIdentifier.MatchString(column) || column == src.PrimaryKey {
+		if src == nil || dst == nil || !recordIdentifier.MatchString(column) {
+			continue
+		}
+		lookupOwner := src
+		if reverse {
+			lookupOwner = dst
+		}
+		if column == lookupOwner.PrimaryKey {
 			continue
 		}
 		src.Navigation = append(src.Navigation, records.ReadNavigation{
-			Name: name, TargetSet: target, TargetLogicalName: dst.LogicalName,
+			Name: name, TargetSet: target, TargetLogicalName: dst.LogicalName, Collection: reverse,
 		})
 	}
 	return rows.Err()
 }
 
-func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, entitySet, id, navigation string, selected map[string]bool) (records.RelatedRecord, error) {
+func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, entitySet, id, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
 	var out records.RelatedRecord
 	if id == "" {
 		return out, records.ErrNotFound
@@ -101,7 +117,13 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, e
 	if err != nil {
 		return out, err
 	}
-	if !security.CanField(p, entitySet, lookup.column, "read", lookup.secured) {
+	lookupSet := entitySet
+	if lookup.reverse {
+		lookupSet = lookup.targetSet
+	} else if collectionOnly {
+		return out, records.ErrInvalidNavigationQuery
+	}
+	if !security.CanField(p, lookupSet, lookup.column, "read", lookup.secured) {
 		return out, records.ErrForbidden
 	}
 	target, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "read")
@@ -114,10 +136,35 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, e
 	if err := validateCustomPrimary(ctx, tx, target); err != nil {
 		return out, err
 	}
-	if lookup.column == source.primary {
+	lookupOwner := source
+	if lookup.reverse {
+		lookupOwner = target
+	}
+	if lookup.column == lookupOwner.primary {
 		return out, fmt.Errorf("invalid record navigation lookup key")
 	}
 	rel := pgx.Identifier{"record_data", source.relation}.Sanitize()
+	if lookup.reverse {
+		if !validCustomPage(pageRequest) {
+			return out, records.ErrListLimit
+		}
+		key := pgx.Identifier{source.primary}.Sanitize()
+		var exists bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM "+rel+" WHERE "+key+"=$1::uuid)", id).Scan(&exists); err != nil {
+			return out, err
+		}
+		if !exists {
+			return out, records.ErrNotFound
+		}
+		page, err := readCustomRoute(ctx, tx, p, target, lookup.targetSet, "", selected, pageRequest, &relatedConstraint{lookup.column, id})
+		if err != nil {
+			return out, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return out, err
+		}
+		return records.RelatedRecord{EntitySet: lookup.targetSet, Collection: &page}, nil
+	}
 	column := pgx.Identifier{lookup.column}.Sanitize()
 	key := pgx.Identifier{source.primary}.Sanitize()
 	rows, err := tx.Query(ctx, "SELECT "+column+"::uuid::text FROM "+rel+" WHERE "+key+"=$1::uuid LIMIT 2", id)
@@ -136,7 +183,7 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, e
 	}
 	out.EntitySet = lookup.targetSet
 	if parent != nil {
-		page, err := readCustomRoute(ctx, tx, p, target, lookup.targetSet, *parent, selected, records.PageRequest{})
+		page, err := readCustomRoute(ctx, tx, p, target, lookup.targetSet, *parent, selected, records.PageRequest{}, nil)
 		if err != nil {
 			return records.RelatedRecord{}, err
 		}

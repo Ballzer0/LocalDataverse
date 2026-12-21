@@ -36,13 +36,21 @@ func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySe
 }
 
 func (s *Store) CustomRecords(ctx context.Context, p security.Principal, entitySet string, selected map[string]bool, request records.PageRequest) (records.RecordPage, error) {
-	if request.Top < -1 || request.Top > records.MaxCustomTop ||
-		(request.Top >= 0 && request.After != "") ||
-		(request.Top < 0 && (request.PageSize < 1 || request.PageSize > records.MaxCustomTop)) {
+	if !validCustomPage(request) {
 		return records.RecordPage{}, records.ErrListLimit
 	}
 	return s.readCustomRecords(ctx, p, entitySet, "", selected, request)
 }
+
+func validCustomPage(request records.PageRequest) bool {
+	return request.Top >= -1 && request.Top <= records.MaxCustomTop &&
+		(request.Top < 0 || request.After == "") &&
+		(request.Top >= 0 || (request.PageSize >= 1 && request.PageSize <= records.MaxCustomTop))
+}
+
+// relatedConstraint is constructed only after resolving and authorizing the
+// relationship, never from a request's filter or column names.
+type relatedConstraint struct{ column, parentID string }
 
 func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, request records.PageRequest) (records.RecordPage, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -54,7 +62,7 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	if err != nil {
 		return records.RecordPage{}, err
 	}
-	page, err := readCustomRoute(ctx, tx, p, route, entitySet, id, selected, request)
+	page, err := readCustomRoute(ctx, tx, p, route, entitySet, id, selected, request, nil)
 	if err != nil {
 		return records.RecordPage{}, err
 	}
@@ -64,7 +72,7 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	return page, nil
 }
 
-func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, selected map[string]bool, request records.PageRequest) (records.RecordPage, error) {
+func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, selected map[string]bool, request records.PageRequest, related *relatedConstraint) (records.RecordPage, error) {
 	tableID, relation, primary := route.tableID, route.relation, route.primary
 	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
 		WHERE table_id=$1::uuid ORDER BY logical_name`, tableID)
@@ -103,6 +111,15 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 				return records.RecordPage{}, err
 			}
 			where, args = " WHERE "+condition, params
+		}
+		if related != nil {
+			op := " WHERE "
+			if where != "" {
+				op = " AND "
+				where = " WHERE (" + strings.TrimPrefix(where, " WHERE ") + ")"
+			}
+			args = append(args, related.parentID)
+			where += op + customRecordSource + "." + pgx.Identifier{related.column}.Sanitize() + fmt.Sprintf("=$%d::uuid", len(args))
 		}
 		order, orderErr := authorizeCustomOrder(p, entitySet, primary, columns, request.Order)
 		if orderErr != nil {

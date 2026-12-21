@@ -115,7 +115,11 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 		bindingSet := csdlRecordSet{Name: set.EntitySet, Type: crmTypeNamespace + set.LogicalName,
 			Restrictions: readRestrictions + insertRestriction(set.Insertable) + updateRestriction(set.Updatable) + deleteRestriction(set.Deletable)}
 		for _, nav := range set.Navigation {
-			typ.Navigation = append(typ.Navigation, csdlNavigationProperty{Name: nav.Name, Type: crmTypeNamespace + nav.TargetLogicalName})
+			targetType := crmTypeNamespace + nav.TargetLogicalName
+			if nav.Collection {
+				targetType = "Collection(" + targetType + ")"
+			}
+			typ.Navigation = append(typ.Navigation, csdlNavigationProperty{Name: nav.Name, Type: targetType})
 			bindingSet.Bindings = append(bindingSet.Bindings, csdlNavigationBinding{Path: nav.Name, Target: nav.TargetSet})
 		}
 		if err := typeEncoder.Encode(typ); err != nil {

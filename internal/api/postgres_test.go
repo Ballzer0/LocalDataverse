@@ -1354,6 +1354,17 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkBinding(true)
+	reversePath := base + "navigation_parents(" + navRecordID + ")/fixtureChildren"
+	request("GET", reversePath, "admin", "", 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reverse_navigation=true WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", reversePath, "reader", "", 403) // parent table
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	if !strings.Contains(raw, `Name="fixtureChildren" Type="Collection(Microsoft.Dynamics.CRM.testcatalogroute)"`) ||
+		!strings.Contains(raw, `Path="fixtureChildren" Target="fixture_records"`) {
+		t.Fatal("reverse route missing from CSDL")
+	}
 	request("GET", navigationPath, "reader", "", 403) // secured lookup
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
 		t.Fatal(err)
@@ -1381,6 +1392,55 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", navigationPath+"?$select=parent_lookup", "reader", "", 400)
 	request("GET", navigationPath+"?$top=1", "reader", "", 400)
 	request("PATCH", navigationPath, "admin", `{"title":"not writable via navigation"}`, 405)
+
+	const emptyParentID = "28596acc-1c8f-441f-b1e6-c90233888905"
+	if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.navigation_parents(id,title) VALUES ($1,'Empty parent');`, emptyParentID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET parent_lookup=$1 WHERE id=$2`, navRecordID, sortKeyPrefix+"3"); err != nil {
+		t.Fatal(err)
+	}
+	// A broad OR filter also matches unrelated rows, but may not escape
+	// the mandatory relationship predicate.
+	parentFilter := "$filter=" + url.QueryEscape("title ne 'impossible'")
+	request("GET", reversePath+"?"+parentFilter, "reader", "", 400) // unsupported operator
+	grouped := "$filter=" + url.QueryEscape("id eq "+routeRowID+" or id eq "+sortKeyPrefix+"3"+" or id eq "+sortKeyPrefix+"2")
+	reverseURL := reversePath + "?$select=title,private&$count=true&" + grouped
+	_, raw = request("GET", reverseURL, "reader", "", 200, "odata.maxpagesize=1")
+	counted(raw, 2)
+	rows, continuation := readPage(raw)
+	if len(rows) != 1 || continuation == "" || !strings.HasPrefix(continuation, reversePath+"?") ||
+		!strings.Contains(raw, "$metadata#fixture_records") || strings.Contains(raw, `"private"`) {
+		t.Fatalf("wrong reverse page: %s", raw)
+	}
+	_, raw = request("GET", continuation, "reader", "", 200)
+	counted(raw, 2)
+	lastRows, lastNext := readPage(raw)
+	if len(lastRows) != 1 || lastNext != "" || lastRows[0]["id"] == rows[0]["id"] ||
+		(lastRows[0]["id"] != routeRowID && lastRows[0]["id"] != sortKeyPrefix+"3") {
+		t.Fatalf("wrong reverse continuation: %s", raw)
+	}
+	emptyPath := strings.Replace(reversePath, navRecordID, emptyParentID, 1)
+	request("GET", strings.Replace(continuation, navRecordID, emptyParentID, 1), "reader", "", 400)
+	_, raw = request("GET", emptyPath+"?$count=true", "reader", "", 200)
+	counted(raw, 0)
+	if !strings.Contains(raw, `"value":[]`) {
+		t.Fatalf("expected empty collection: %s", raw)
+	}
+	request("GET", strings.Replace(reversePath, navRecordID, secondCustomID, 1), "reader", "", 404)
+	request("GET", reversePath+"?"+strings.TrimPrefix(protectedCount, "?"), "reader", "", 403)
+	request("PATCH", reversePath, "admin", `{}`, 405)
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", continuation, "reader", "", 403) // field revoked
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", continuation, "reader", "", 403) // child table revoked
 
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)

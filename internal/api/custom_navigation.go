@@ -21,17 +21,34 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	query, ok := parseCustomReadOptions(r.URL.RawQuery, true)
+	query, ok := parseCustomReadOptions(r.URL.RawQuery, false)
 	if !ok {
 		problem(w, 400, "Invalid record navigation query.")
 		return
 	}
-	related, err := navigator.CustomRelatedRecord(r.Context(), p, set, id, name, query.selected)
+	scope := set + "(" + id + ")/" + name
+	page, preferred, ok := customListRequest(r, query, set, scope)
+	if !ok {
+		problem(w, 400, "Invalid navigation continuation token or page size.")
+		return
+	}
+	_, onlySelect := parseCustomReadOptions(r.URL.RawQuery, true)
+	related, err := navigator.CustomRelatedRecord(r.Context(), p, set, id, name, query.selected, page, !onlySelect || preferred)
 	switch {
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")
+	case errors.Is(err, records.ErrInvalidNavigationQuery):
+		problem(w, 400, "Invalid record navigation query.")
+	case errors.Is(err, records.ErrInvalidFilter):
+		problem(w, 400, "Invalid record filter.")
+	case errors.Is(err, records.ErrInvalidOrder):
+		problem(w, 400, "Invalid record sort order.")
+	case errors.Is(err, records.ErrInvalidContinuation):
+		problem(w, 400, "Continuation record is no longer available. Restart the query.")
 	case err != nil:
 		operationProblem(w, err)
+	case related.Collection != nil:
+		jsonReply(w, 200, customListPayload(w, *related.Collection, related.EntitySet, set, scope, query, page.PageSize, preferred))
 	case related.Values == nil:
 		w.WriteHeader(http.StatusNoContent)
 	default:

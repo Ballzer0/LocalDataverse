@@ -77,38 +77,16 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	var payload any
 	var err error
 	if id == "" {
-		pageSize, preferred, valid := customPagePreference(r.Header.Values("Prefer"))
-		if !valid || (query.top >= 0 && preferred) {
-			problem(w, 400, "Invalid custom page size or paging with $top.")
+		pageRequest, preferred, valid := customListRequest(r, query, entitySet, "")
+		if !valid {
+			problem(w, 400, "Invalid custom continuation token or page size.")
 			return
 		}
-		after := ""
-		if query.cursor != "" {
-			var size int
-			after, size, valid = parseCustomCursor(query.cursor, entitySet, query.fingerprint())
-			if !valid || (preferred && size != pageSize) {
-				problem(w, 400, "Invalid custom continuation token or page size.")
-				return
-			}
-			pageSize = size
-		}
 		var page records.RecordPage
-		page, err = reader.CustomRecords(r.Context(), p, entitySet, query.selected, records.PageRequest{Top: query.top, PageSize: pageSize, After: after, Filter: query.filter, Count: query.count, Order: query.order})
-		list := map[string]any{"@odata.context": contextURL, "value": page.Rows}
+		page, err = reader.CustomRecords(r.Context(), p, entitySet, query.selected, pageRequest)
 		if err == nil {
-			if page.Count != nil {
-				list["@odata.count"] = *page.Count
-			}
-			if preferred {
-				w.Header().Set("Preference-Applied", "odata.maxpagesize="+strconv.Itoa(pageSize))
-			}
-			if page.NextAfter != "" {
-				next := query.linkOptions()
-				next.Set("$skiptoken", encodeCustomCursor(entitySet, page.NextAfter, pageSize, query.fingerprint()))
-				list["@odata.nextLink"] = base + entitySet + "?" + next.Encode()
-			}
+			payload = customListPayload(w, page, entitySet, entitySet, "", query, pageRequest.PageSize, preferred)
 		}
-		payload = list
 	} else {
 		var row map[string]*string
 		row, err = reader.CustomRecord(r.Context(), p, entitySet, id, query.selected)
@@ -132,6 +110,42 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	default:
 		jsonReply(w, 200, payload)
 	}
+}
+
+func customListRequest(r *http.Request, query customReadQuery, set, scope string) (records.PageRequest, bool, bool) {
+	size, preferred, valid := customPagePreference(r.Header.Values("Prefer"))
+	out := records.PageRequest{Top: query.top, PageSize: size, Filter: query.filter, Count: query.count, Order: query.order}
+	if !valid || (query.top >= 0 && preferred) {
+		return out, preferred, false
+	}
+	if query.cursor != "" {
+		after, cursorSize, ok := parseCustomCursor(query.cursor, set, query.fingerprint(scope))
+		if !ok || (preferred && cursorSize != size) {
+			return out, preferred, false
+		}
+		out.After, out.PageSize = after, cursorSize
+	}
+	return out, preferred, true
+}
+
+func customListPayload(w http.ResponseWriter, page records.RecordPage, targetSet, sourceSet, scope string, query customReadQuery, size int, preferred bool) map[string]any {
+	list := map[string]any{"@odata.context": "$metadata#" + targetSet, "value": page.Rows}
+	if page.Count != nil {
+		list["@odata.count"] = *page.Count
+	}
+	if preferred {
+		w.Header().Set("Preference-Applied", "odata.maxpagesize="+strconv.Itoa(size))
+	}
+	if page.NextAfter != "" {
+		path := scope
+		if path == "" {
+			path = sourceSet
+		}
+		next := query.linkOptions()
+		next.Set("$skiptoken", encodeCustomCursor(sourceSet, page.NextAfter, size, query.fingerprint(scope)))
+		list["@odata.nextLink"] = base + path + "?" + next.Encode()
+	}
+	return list
 }
 
 type customReadQuery struct {
@@ -164,8 +178,12 @@ func (q customReadQuery) linkOptions() url.Values {
 	return options
 }
 
-func (q customReadQuery) fingerprint() string {
-	sum := sha256.Sum256([]byte(q.linkOptions().Encode()))
+func (q customReadQuery) fingerprint(scope string) string {
+	input := q.linkOptions().Encode()
+	if scope != "" {
+		input = scope + "\n" + input
+	}
+	sum := sha256.Sum256([]byte(input))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 

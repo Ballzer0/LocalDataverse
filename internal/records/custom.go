@@ -94,4 +94,5 @@ type ReadProperty struct {
 
 type ReadNavigation struct {
 	Name, TargetSet, TargetLogicalName string
+	Collection                         bool
 }
