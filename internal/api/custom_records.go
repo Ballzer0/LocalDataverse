@@ -94,16 +94,36 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			problem(w, 400, "Record expansion is not supported.")
 			return
 		}
+		size, preferred, valid := customPagePreference(r.Header.Values("Prefer"))
+		if !valid {
+			problem(w, 400, "Invalid expansion page size.")
+			return
+		}
 		var row records.ExpandedRecord
-		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, query.expand)
+		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, query.expand, size)
 		if err == nil {
 			result := make(map[string]any, len(row.Values)+1+len(row.Related))
 			for field, value := range row.Values {
 				result[field] = value
 			}
 			result["@odata.context"] = contextURL + "/$entity"
-			for name, related := range row.Related {
-				result[name] = related
+			hasCollection := false
+			for _, expand := range query.expand {
+				related := row.Related[expand.Name]
+				if related.Collection == nil {
+					result[expand.Name] = related.Values
+					continue
+				}
+				hasCollection = true
+				result[expand.Name] = related.Collection.Rows
+				if related.Collection.NextAfter != "" {
+					scope := entitySet + "(" + id + ")/" + expand.Name
+					nested := customReadQuery{selected: expand.Selected}
+					result[expand.Name+"@odata.nextLink"] = customNextLink(entitySet, scope, related.Collection.NextAfter, nested, size)
+				}
+			}
+			if hasCollection && preferred {
+				w.Header().Set("Preference-Applied", "odata.maxpagesize="+strconv.Itoa(size))
 			}
 			payload = result
 		}
@@ -124,7 +144,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	case errors.Is(err, records.ErrInvalidContinuation):
 		problem(w, 400, "Continuation record is no longer available. Restart the query.")
 	case errors.Is(err, records.ErrInvalidNavigationQuery):
-		problem(w, 400, "Only single-valued lookups can be expanded here.")
+		problem(w, 400, "Invalid record expansion.")
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")
 	case err != nil:
@@ -159,15 +179,19 @@ func customListPayload(w http.ResponseWriter, page records.RecordPage, targetSet
 		w.Header().Set("Preference-Applied", "odata.maxpagesize="+strconv.Itoa(size))
 	}
 	if page.NextAfter != "" {
-		path := scope
-		if path == "" {
-			path = sourceSet
-		}
-		next := query.linkOptions()
-		next.Set("$skiptoken", encodeCustomCursor(sourceSet, page.NextAfter, size, query.fingerprint(scope)))
-		list["@odata.nextLink"] = base + path + "?" + next.Encode()
+		list["@odata.nextLink"] = customNextLink(sourceSet, scope, page.NextAfter, query, size)
 	}
 	return list
+}
+
+func customNextLink(sourceSet, scope, after string, query customReadQuery, size int) string {
+	path := scope
+	if path == "" {
+		path = sourceSet
+	}
+	next := query.linkOptions()
+	next.Set("$skiptoken", encodeCustomCursor(sourceSet, after, size, query.fingerprint(scope)))
+	return base + path + "?" + next.Encode()
 }
 
 type customReadQuery struct {

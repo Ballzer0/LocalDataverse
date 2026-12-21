@@ -1420,7 +1420,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", customCollection+"("+sortKeyPrefix+"2)?$expand=parentAccount($select=not_a_field)", "reader", "", 400)
 	request("GET", customCollection+"?$expand=parentAccount", "reader", "", 400)
 	request("GET", navigationPath+"?$expand=parentAccount", "reader", "", 400)
-	request("GET", reversePath[:strings.LastIndex(reversePath, "/")]+"?$expand=fixtureChildren", "reader", "", 400)
+	reverseExpansion := "?$expand=" + url.QueryEscape("fixtureChildren($select=title,private)")
+	request("GET", strings.TrimSuffix(reversePath, "/fixtureChildren")+reverseExpansion, "reader", "", 200)
 	for _, option := range []string{"parentAccount,parentAccount", "parentAccount($expand=other)", "parentAccount($select=title;$top=1)", "parentAccount($select=)", "parentAccount()"} {
 		request("GET", customRecordPath+"?$expand="+url.QueryEscape(option), "reader", "", 400)
 	}
@@ -1493,6 +1494,31 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET parent_lookup=$1 WHERE id=$2`, navRecordID, sortKeyPrefix+"3"); err != nil {
 		t.Fatal(err)
 	}
+	parentExpandPath := strings.TrimSuffix(reversePath, "/fixtureChildren") + "?$select=title&" + strings.TrimPrefix(reverseExpansion, "?")
+	h, raw = request("GET", parentExpandPath, "reader", "", 200, "odata.maxpagesize=1")
+	var expandedChildren struct {
+		Title    string           `json:"title"`
+		Children []map[string]any `json:"fixtureChildren"`
+		Next     string           `json:"fixtureChildren@odata.nextLink"`
+	}
+	if err := json.Unmarshal([]byte(raw), &expandedChildren); err != nil || expandedChildren.Title != "Navigation target" ||
+		len(expandedChildren.Children) != 1 || !strings.HasPrefix(expandedChildren.Next, reversePath+"?") ||
+		h.Get("Preference-Applied") != "odata.maxpagesize=1" || strings.Contains(raw, `"private"`) {
+		t.Fatalf("bad expanded collection: %s %v", raw, h)
+	}
+	_, raw = request("GET", expandedChildren.Next, "reader", "", 200)
+	remainder, nestedNext := readPage(raw)
+	if len(remainder) != 1 || remainder[0]["id"] == expandedChildren.Children[0]["id"] ||
+		remainder[0]["title"] == nil || strings.Contains(raw, `"private"`) || nestedNext != "" {
+		t.Fatalf("bad expanded continuation: %s", raw)
+	}
+	emptyExpand := strings.Replace(parentExpandPath, navRecordID, emptyParentID, 1)
+	_, raw = request("GET", emptyExpand, "reader", "", 200)
+	if !strings.Contains(raw, `"fixtureChildren":[]`) || strings.Contains(raw, "odata.nextLink") {
+		t.Fatalf("bad empty expansion: %s", raw)
+	}
+	request("GET", strings.Replace(expandedChildren.Next, navRecordID, emptyParentID, 1), "reader", "", 400)
+	request("GET", parentExpandPath, "reader", "", 400, "odata.maxpagesize=0")
 	// A broad OR filter also matches unrelated rows, but may not escape
 	// the mandatory relationship predicate.
 	parentFilter := "$filter=" + url.QueryEscape("title ne 'impossible'")
@@ -1548,6 +1574,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("GET", continuation, "reader", "", 403) // field revoked
+	request("GET", parentExpandPath, "reader", "", 403)
+	request("GET", expandedChildren.Next, "reader", "", 403)
 	request("GET", countPath, "reader", "", 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
 		t.Fatal(err)
@@ -1556,6 +1584,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("GET", continuation, "reader", "", 403) // child table revoked
+	request("GET", parentExpandPath, "reader", "", 403)
 	request("GET", countPath, "reader", "", 403)
 
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {

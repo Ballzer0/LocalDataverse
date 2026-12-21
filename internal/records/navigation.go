@@ -21,7 +21,7 @@ type CustomNavigator interface {
 
 const MaxRecordExpansions = 8
 
-// RecordExpansion represents one single-valued navigation and its projection.
+// RecordExpansion represents one navigation and its projection.
 type RecordExpansion struct {
 	Name     string
 	Selected map[string]bool
@@ -29,9 +29,9 @@ type RecordExpansion struct {
 
 type ExpandedRecord struct {
 	Values  map[string]*string
-	Related map[string]map[string]*string // a nil value is an authorized null lookup
+	Related map[string]RelatedRecord
 }
 
 type CustomExpander interface {
-	CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expands []RecordExpansion) (ExpandedRecord, error)
+	CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expands []RecordExpansion, pageSize int) (ExpandedRecord, error)
 }
