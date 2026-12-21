@@ -12,6 +12,7 @@ import (
 )
 
 var _ records.CustomNavigator = (*Store)(nil)
+var _ records.CustomExpander = (*Store)(nil)
 
 type lookupRoute struct {
 	column, targetSet string
@@ -113,15 +114,59 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, e
 	if err != nil {
 		return out, err
 	}
+	out, err = readRelatedRecord(ctx, tx, p, source, entitySet, id, navigation, selected, pageRequest, collectionOnly, false)
+	if err != nil {
+		return records.RelatedRecord{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return records.RelatedRecord{}, err
+	}
+	return out, nil
+}
+
+func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expand records.RecordExpansion) (records.ExpandedRecord, error) {
+	var out records.ExpandedRecord
+	if id == "" {
+		return out, records.ErrNotFound
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback(ctx)
+	source, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
+	if err != nil {
+		return out, err
+	}
+	page, err := readCustomRoute(ctx, tx, p, source, entitySet, id, selected, records.PageRequest{}, nil)
+	if err != nil {
+		return out, err
+	}
+	related, err := readRelatedRecord(ctx, tx, p, source, entitySet, id, expand.Name, expand.Selected, records.PageRequest{}, false, true)
+	if err != nil {
+		return out, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return out, err
+	}
+	return records.ExpandedRecord{Values: page.Rows[0], Related: related.Values}, nil
+}
+
+// The direct navigation and expansion paths resolve the same relationship,
+// grants, and target projection. Expansion passes the parent's transaction so
+// neither member of the response can come from a different record snapshot.
+func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, entitySet, id, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly, singleOnly bool) (records.RelatedRecord, error) {
+	var out records.RelatedRecord
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
 		return out, err
 	}
 	lookupSet := entitySet
+	if (lookup.reverse && singleOnly) || (!lookup.reverse && collectionOnly) {
+		return out, records.ErrInvalidNavigationQuery
+	}
 	if lookup.reverse {
 		lookupSet = lookup.targetSet
-	} else if collectionOnly {
-		return out, records.ErrInvalidNavigationQuery
 	}
 	if !security.CanField(p, lookupSet, lookup.column, "read", lookup.secured) {
 		return out, records.ErrForbidden
@@ -160,9 +205,6 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, e
 		if err != nil {
 			return out, err
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return out, err
-		}
 		return records.RelatedRecord{EntitySet: lookup.targetSet, Collection: &page}, nil
 	}
 	column := pgx.Identifier{lookup.column}.Sanitize()
@@ -189,8 +231,14 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, e
 		}
 		out.Values = page.Rows[0]
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return records.RelatedRecord{}, err
+	if parent == nil && selected != nil {
+		columns, err := loadCustomColumns(ctx, tx, target.tableID)
+		if err != nil {
+			return out, err
+		}
+		if _, _, err := customProjection(p, lookup.targetSet, target.primary, columns, selected); err != nil {
+			return out, err
+		}
 	}
 	return out, nil
 }

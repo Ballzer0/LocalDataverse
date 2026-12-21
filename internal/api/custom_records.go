@@ -69,7 +69,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	query, ok := parseCustomReadOptions(r.URL.RawQuery, id != "")
+	query, ok := parseCustomReadOptionsMode(r.URL.RawQuery, id != "", id != "")
 	if !ok {
 		problem(w, 400, "Unsupported or invalid custom record query.")
 		return
@@ -88,6 +88,23 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		if err == nil {
 			payload = customListPayload(w, page, entitySet, entitySet, "", query, pageRequest.PageSize, preferred)
 		}
+	} else if query.expand != nil {
+		expander, ok := s.records.(records.CustomExpander)
+		if !ok {
+			problem(w, 400, "Record expansion is not supported.")
+			return
+		}
+		var row records.ExpandedRecord
+		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, *query.expand)
+		if err == nil {
+			result := make(map[string]any, len(row.Values)+2)
+			for field, value := range row.Values {
+				result[field] = value
+			}
+			result["@odata.context"] = contextURL + "/$entity"
+			result[query.expand.Name] = row.Related
+			payload = result
+		}
 	} else {
 		var row map[string]*string
 		row, err = reader.CustomRecord(r.Context(), p, entitySet, id, query.selected)
@@ -104,6 +121,8 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		problem(w, 400, "Invalid record sort order.")
 	case errors.Is(err, records.ErrInvalidContinuation):
 		problem(w, 400, "Continuation record is no longer available. Restart the query.")
+	case errors.Is(err, records.ErrInvalidNavigationQuery):
+		problem(w, 400, "Only a single-valued lookup can be expanded here.")
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")
 	case err != nil:
@@ -156,6 +175,7 @@ type customReadQuery struct {
 	filter             *records.FilterExpression
 	count              bool
 	order              *records.RecordOrder
+	expand             *records.RecordExpansion
 }
 
 func (q customReadQuery) linkOptions() url.Values {
@@ -189,6 +209,10 @@ func (q customReadQuery) fingerprint(scope string) string {
 }
 
 func parseCustomReadOptions(raw string, keyed bool) (customReadQuery, bool) {
+	return parseCustomReadOptionsMode(raw, keyed, false)
+}
+
+func parseCustomReadOptionsMode(raw string, keyed, allowExpand bool) (customReadQuery, bool) {
 	q := customReadQuery{top: -1}
 	if raw == "" {
 		return q, true
@@ -214,6 +238,15 @@ func parseCustomReadOptions(raw string, keyed bool) (customReadQuery, bool) {
 					return q, false
 				}
 				q.selected[name] = true
+			}
+		case "$expand":
+			if !keyed || !allowExpand {
+				return q, false
+			}
+			var ok bool
+			q.expand, ok = parseRecordExpansion(value)
+			if !ok {
+				return q, false
 			}
 		case "$orderby":
 			fields := strings.Fields(value)

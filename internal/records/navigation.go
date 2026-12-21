@@ -18,3 +18,18 @@ type RelatedRecord struct {
 type CustomNavigator interface {
 	CustomRelatedRecord(ctx context.Context, p security.Principal, entitySet, id, navigation string, selected map[string]bool, page PageRequest, collectionOnly bool) (RelatedRecord, error)
 }
+
+// RecordExpansion represents one single-valued navigation and its projection.
+type RecordExpansion struct {
+	Name     string
+	Selected map[string]bool
+}
+
+type ExpandedRecord struct {
+	Values  map[string]*string
+	Related map[string]*string // nil for an authorized null lookup
+}
+
+type CustomExpander interface {
+	CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expand RecordExpansion) (ExpandedRecord, error)
+}

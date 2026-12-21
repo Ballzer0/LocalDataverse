@@ -3,13 +3,41 @@ package api
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
 
 var customNavigationName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,127}$`)
+
+// Only one navigation is supported, with an optional nested $select. Reuse
+// the keyed projection grammar rather than accepting nested OData options.
+func parseRecordExpansion(value string) (*records.RecordExpansion, bool) {
+	name, nested, hasNested := strings.Cut(strings.TrimSpace(value), "(")
+	if !customNavigationName.MatchString(name) {
+		return nil, false
+	}
+	expand := &records.RecordExpansion{Name: name}
+	if hasNested {
+		nested, ok := strings.CutSuffix(nested, ")")
+		if !ok {
+			return nil, false
+		}
+		fields, ok := strings.CutPrefix(nested, "$select=")
+		if !ok {
+			return nil, false
+		}
+		query, ok := parseCustomReadOptions("$select="+url.QueryEscape(fields), true)
+		if !ok {
+			return nil, false
+		}
+		expand.Selected = query.selected
+	}
+	return expand, true
+}
 
 func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p security.Principal, set, id, name string, count bool) {
 	if r.Method != http.MethodGet {

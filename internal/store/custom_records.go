@@ -72,17 +72,21 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	return page, nil
 }
 
-func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, selected map[string]bool, request records.PageRequest, related *relatedConstraint) (records.RecordPage, error) {
-	tableID, relation, primary := route.tableID, route.relation, route.primary
+func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
 	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
 		WHERE table_id=$1::uuid ORDER BY logical_name`, tableID)
 	if err != nil {
-		return records.RecordPage{}, err
+		return nil, err
 	}
-	columns, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (c customColumn, e error) {
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (c customColumn, e error) {
 		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary)
 		return
 	})
+}
+
+func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, selected map[string]bool, request records.PageRequest, related *relatedConstraint) (records.RecordPage, error) {
+	relation, primary := route.relation, route.primary
+	columns, err := loadCustomColumns(ctx, tx, route.tableID)
 	if err != nil {
 		return records.RecordPage{}, err
 	}
@@ -96,6 +100,7 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 	from := " FROM " + pgx.Identifier{"record_data", relation}.Sanitize() + " AS " + customRecordSource
 	q := "SELECT " + strings.Join(projection, ",")
 	var count *int
+	var rows pgx.Rows
 	if id != "" {
 		rows, err = tx.Query(ctx, q+from+" WHERE "+keyColumn+"=$1::uuid LIMIT 2", id)
 	} else {

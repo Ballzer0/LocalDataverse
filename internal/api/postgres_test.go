@@ -1331,6 +1331,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 	}
 	navigationPath := customRecordPath + "/parentAccount"
+	expandQuery := "?$select=title&$expand=" + url.QueryEscape("parentAccount($select=title,private)")
+	expandPath := customRecordPath + expandQuery
+	request("GET", expandPath, "admin", "", 404) // disabled lookup
 	request("GET", navigationPath, "admin", "", 404)
 	checkBinding(false)
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_record_navigation=true WHERE id=$1`, navRelationshipID); err != nil {
@@ -1368,10 +1371,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal("reverse route missing from CSDL")
 	}
 	request("GET", navigationPath, "reader", "", 403) // secured lookup
+	request("GET", expandPath, "reader", "", 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
 		t.Fatal(err)
 	}
 	request("GET", navigationPath, "reader", "", 403)                                        // target table
+	request("GET", expandPath, "reader", "", 403)                                            // target table
+	request("GET", customCollection+"("+sortKeyPrefix+"2)"+expandQuery, "reader", "", 403)   // null is not a bypass
 	request("GET", customCollection+"("+sortKeyPrefix+"2)/parentAccount", "reader", "", 403) // even if null
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'navigation_parents','read','global')`, role); err != nil {
 		t.Fatal(err)
@@ -1390,6 +1396,35 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatalf("null navigation body: %s", raw)
 	}
 	request("GET", customCollection+"("+secondCustomID+")/parentAccount", "reader", "", 404)
+	_, raw = request("GET", expandPath, "reader", "", 200)
+	var expanded struct {
+		Context string         `json:"@odata.context"`
+		ID      string         `json:"id"`
+		Title   string         `json:"title"`
+		Related map[string]any `json:"parentAccount"`
+	}
+	if err := json.Unmarshal([]byte(raw), &expanded); err != nil || expanded.Context != "$metadata#fixture_records/$entity" ||
+		expanded.ID != routeRowID || expanded.Title == "" || len(expanded.Related) != 2 ||
+		expanded.Related["id"] != navRecordID || expanded.Related["title"] != "Navigation target" ||
+		strings.Contains(raw, "Protected target data") {
+		t.Fatalf("wrong expansion or projection: %s", raw)
+	}
+	_, raw = request("GET", expandPath, "admin", "", 200)
+	if !strings.Contains(raw, `"private":"Protected target data"`) {
+		t.Fatalf("authorized nested field missing: %s", raw)
+	}
+	_, raw = request("GET", customCollection+"("+sortKeyPrefix+"2)"+expandQuery, "reader", "", 200)
+	if !strings.Contains(raw, `"parentAccount":null`) {
+		t.Fatalf("null expansion: %s", raw)
+	}
+	request("GET", customCollection+"("+sortKeyPrefix+"2)?$expand=parentAccount($select=not_a_field)", "reader", "", 400)
+	request("GET", customCollection+"?$expand=parentAccount", "reader", "", 400)
+	request("GET", navigationPath+"?$expand=parentAccount", "reader", "", 400)
+	request("GET", reversePath[:strings.LastIndex(reversePath, "/")]+"?$expand=fixtureChildren", "reader", "", 400)
+	for _, option := range []string{"parentAccount,other", "parentAccount($expand=other)", "parentAccount($select=title;$top=1)", "parentAccount($select=)", "parentAccount()"} {
+		request("GET", customRecordPath+"?$expand="+url.QueryEscape(option), "reader", "", 400)
+	}
+
 	request("GET", customRecordPath+"/noSuchRelationship", "admin", "", 404)
 	request("GET", navigationPath+"?$select=parent_lookup", "reader", "", 400)
 	request("GET", navigationPath+"?$top=1", "reader", "", 400)
@@ -1471,6 +1506,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(e)
 	}
 	request("GET", navigationPath, "reader", "", 403)
+	request("GET", expandPath, "reader", "", 403)
 	request("GET", countURL, "reader", "", 403)
 	request("GET", countNext, "reader", "", 403)
 	patch(customRecordPath, "reader", `{"title":"revoked"}`, 403)
