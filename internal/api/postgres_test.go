@@ -1356,10 +1356,12 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	checkBinding(true)
 	reversePath := base + "navigation_parents(" + navRecordID + ")/fixtureChildren"
 	request("GET", reversePath, "admin", "", 404)
+	request("GET", reversePath+"/$count", "admin", "", 404)
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reverse_navigation=true WHERE id=$1`, navRelationshipID); err != nil {
 		t.Fatal(err)
 	}
 	request("GET", reversePath, "reader", "", 403) // parent table
+	request("GET", reversePath+"/$count", "reader", "", 403)
 	_, raw = request("GET", base+"$metadata", "reader", "", 200)
 	if !strings.Contains(raw, `Name="fixtureChildren" Type="Collection(Microsoft.Dynamics.CRM.testcatalogroute)"`) ||
 		!strings.Contains(raw, `Path="fixtureChildren" Target="fixture_records"`) {
@@ -1420,10 +1422,31 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		(lastRows[0]["id"] != routeRowID && lastRows[0]["id"] != sortKeyPrefix+"3") {
 		t.Fatalf("wrong reverse continuation: %s", raw)
 	}
+	countPath := reversePath + "/$count"
+	h, raw = request("GET", countPath+"?"+grouped, "reader", "", 200)
+	if raw != "2" || !strings.HasPrefix(h.Get("Content-Type"), "text/plain") {
+		t.Fatalf("wrong navigation count segment: %q, %v", raw, h)
+	}
+	_, raw = request("GET", countPath+"?$filter="+url.QueryEscape("id eq "+sortKeyPrefix+"2"), "reader", "", 200)
+	if raw != "0" {
+		t.Fatalf("count segment included unrelated row: %s", raw)
+	}
+	for _, option := range []string{"$top=0", "$count=false", "$select=title", "$orderby=title", "$filter=x&$filter=y"} {
+		request("GET", countPath+"?"+option, "reader", "", 400)
+	}
+	request("GET", countPath, "reader", "", 400, "odata.maxpagesize=1")
+	request("GET", countPath+protectedCount, "reader", "", 403)
+	request("GET", navigationPath+"/$count", "reader", "", 400)
+	request("PATCH", countPath, "admin", `{}`, 405)
 	emptyPath := strings.Replace(reversePath, navRecordID, emptyParentID, 1)
 	request("GET", strings.Replace(continuation, navRecordID, emptyParentID, 1), "reader", "", 400)
 	_, raw = request("GET", emptyPath+"?$count=true", "reader", "", 200)
 	counted(raw, 0)
+	_, emptyCount := request("GET", emptyPath+"/$count", "reader", "", 200)
+	if emptyCount != "0" {
+		t.Fatalf("expected zero for an empty relationship: %s", emptyCount)
+	}
+	request("GET", strings.Replace(countPath, navRecordID, secondCustomID, 1), "reader", "", 404)
 	if !strings.Contains(raw, `"value":[]`) {
 		t.Fatalf("expected empty collection: %s", raw)
 	}
@@ -1434,6 +1457,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("GET", continuation, "reader", "", 403) // field revoked
+	request("GET", countPath, "reader", "", 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
 		t.Fatal(err)
 	}
@@ -1441,6 +1465,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("GET", continuation, "reader", "", 403) // child table revoked
+	request("GET", countPath, "reader", "", 403)
 
 	if _, e = fixtures.Exec(ctx, "DELETE FROM group_roles WHERE group_id=$1", testGroup); e != nil {
 		t.Fatal(e)

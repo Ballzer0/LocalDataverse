@@ -11,7 +11,7 @@ import (
 
 var customNavigationName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,127}$`)
 
-func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p security.Principal, set, id, name string) {
+func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p security.Principal, set, id, name string, count bool) {
 	if r.Method != http.MethodGet {
 		unsupported(w, http.MethodGet)
 		return
@@ -21,19 +21,31 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	query, ok := parseCustomReadOptions(r.URL.RawQuery, false)
-	if !ok {
-		problem(w, 400, "Invalid record navigation query.")
-		return
-	}
+	var page records.PageRequest
+	var query customReadQuery
+	var preferred, collectionOnly bool
 	scope := set + "(" + id + ")/" + name
-	page, preferred, ok := customListRequest(r, query, set, scope)
-	if !ok {
-		problem(w, 400, "Invalid navigation continuation token or page size.")
-		return
+	if count {
+		page, ok = parseCountRequest(w, r)
+		if !ok {
+			return
+		}
+		collectionOnly = true
+	} else {
+		query, ok = parseCustomReadOptions(r.URL.RawQuery, false)
+		if !ok {
+			problem(w, 400, "Invalid record navigation query.")
+			return
+		}
+		page, preferred, ok = customListRequest(r, query, set, scope)
+		if !ok {
+			problem(w, 400, "Invalid navigation continuation token or page size.")
+			return
+		}
+		_, onlySelect := parseCustomReadOptions(r.URL.RawQuery, true)
+		collectionOnly = !onlySelect || preferred
 	}
-	_, onlySelect := parseCustomReadOptions(r.URL.RawQuery, true)
-	related, err := navigator.CustomRelatedRecord(r.Context(), p, set, id, name, query.selected, page, !onlySelect || preferred)
+	related, err := navigator.CustomRelatedRecord(r.Context(), p, set, id, name, query.selected, page, collectionOnly)
 	switch {
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")
@@ -47,6 +59,12 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 		problem(w, 400, "Continuation record is no longer available. Restart the query.")
 	case err != nil:
 		operationProblem(w, err)
+	case count:
+		if related.Collection == nil {
+			problem(w, 400, "The count segment requires collection-valued navigation.")
+			return
+		}
+		writeCustomCount(w, related.Collection.Count)
 	case related.Collection != nil:
 		jsonReply(w, 200, customListPayload(w, *related.Collection, related.EntitySet, set, scope, query, page.PageSize, preferred))
 	case related.Values == nil:

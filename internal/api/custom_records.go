@@ -38,9 +38,10 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		s.countCustomRecords(w, r, p, collection)
 		return
 	}
-	if prefix, nav, ok := strings.Cut(path, "/"); ok && customNavigationName.MatchString(nav) {
-		if key := customKeyedPath.FindStringSubmatch(prefix); key != nil && guid.MatchString(key[2]) {
-			s.serveCustomNavigation(w, r, p, key[1], strings.ToLower(key[2]), nav)
+	if prefix, tail, ok := strings.Cut(path, "/"); ok {
+		nav, count := strings.CutSuffix(tail, "/$count")
+		if key := customKeyedPath.FindStringSubmatch(prefix); key != nil && guid.MatchString(key[2]) && customNavigationName.MatchString(nav) {
+			s.serveCustomNavigation(w, r, p, key[1], strings.ToLower(key[2]), nav, count)
 			return
 		}
 	}
@@ -426,32 +427,45 @@ func (s *server) countCustomRecords(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	// Only $filter applies to this segment. Check the actual option keys
-	// so that options such as $count=false are not accepted implicitly.
+	request, ok := parseCountRequest(w, r)
+	if !ok {
+		return
+	}
+	page, err := reader.CustomRecords(r.Context(), p, entitySet, nil, request)
+	if errors.Is(err, records.ErrInvalidFilter) {
+		problem(w, 400, "Invalid record filter.")
+	} else if err != nil {
+		operationProblem(w, err)
+	} else {
+		writeCustomCount(w, page.Count)
+	}
+}
+
+func parseCountRequest(w http.ResponseWriter, r *http.Request) (records.PageRequest, bool) {
+	// Check actual option keys so that options such as $count=false are
+	// rejected rather than being interpreted as absent.
 	if len(r.URL.RawQuery) > 8192 {
 		problem(w, 400, "Invalid count query.")
-		return
+		return records.PageRequest{}, false
 	}
 	options, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || (len(options) > 0 && (len(options) != 1 || !options.Has("$filter"))) || len(r.Header.Values("Prefer")) != 0 {
 		problem(w, 400, "Only $filter is supported on the count segment.")
-		return
+		return records.PageRequest{}, false
 	}
 	query, ok := parseCustomReadOptions(r.URL.RawQuery, false)
 	if !ok {
 		problem(w, 400, "Invalid count query.")
+		return records.PageRequest{}, false
+	}
+	return records.PageRequest{Top: 0, Count: true, Filter: query.filter}, true
+}
+
+func writeCustomCount(w http.ResponseWriter, count *int) {
+	if count == nil {
+		problem(w, 500, "Request could not be completed.")
 		return
 	}
-	page, err := reader.CustomRecords(r.Context(), p, entitySet, nil, records.PageRequest{Top: 0, Count: true, Filter: query.filter})
-	switch {
-	case errors.Is(err, records.ErrInvalidFilter):
-		problem(w, 400, "Invalid record filter.")
-	case err != nil:
-		operationProblem(w, err)
-	case page.Count == nil:
-		problem(w, 500, "Request could not be completed.")
-	default:
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = io.WriteString(w, strconv.Itoa(*page.Count))
-	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = io.WriteString(w, strconv.Itoa(*count))
 }
