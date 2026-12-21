@@ -72,7 +72,7 @@ const (
 	NullLiteral
 )
 
-type EqualityFilter struct {
+type ComparisonFilter struct {
 	Field, Value string
 	Kind         LiteralKind
 }

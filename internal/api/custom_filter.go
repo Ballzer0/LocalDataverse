@@ -11,7 +11,7 @@ const maxCustomFilterGroupDepth = 8
 
 // The last capture excludes the delimiter; the parser consumes that
 // delimiter separately. Doubled quotes represent one quote in an OData string.
-var customEqualPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +eq +('(?:[^']|'')*'|null|[0-9a-fA-F-]+)(?:$|[ )])`)
+var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne) +('(?:[^']|'')*'|null|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
 	rest  string
@@ -72,12 +72,16 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 		p.rest = rest[1:]
 		return inner
 	}
-	m := customEqualPrefix.FindStringSubmatchIndex(p.rest)
+	m := customComparisonPrefix.FindStringSubmatchIndex(p.rest)
 	if m == nil || p.terms >= records.MaxCustomFilterTerms {
 		return nil
 	}
-	f := records.EqualityFilter{Field: p.rest[m[2]:m[3]]}
-	value := p.rest[m[4]:m[5]]
+	f := records.ComparisonFilter{Field: p.rest[m[2]:m[3]]}
+	op := records.FilterEqual
+	if p.rest[m[4]:m[5]] == "ne" {
+		op = records.FilterNotEqual
+	}
+	value := p.rest[m[6]:m[7]]
 	switch {
 	case value == "null":
 		f.Kind = records.NullLiteral
@@ -88,7 +92,7 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 	default:
 		return nil
 	}
-	p.rest = p.rest[m[5]:]
+	p.rest = p.rest[m[7]:]
 	p.terms++
-	return &records.FilterExpression{Op: records.FilterEqual, Equality: f}
+	return &records.FilterExpression{Op: op, Comparison: f}
 }

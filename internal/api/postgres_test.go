@@ -895,7 +895,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if len(matchingRows) != 1 || matchingRows[0]["title"] != "D'Angelo" {
 		t.Fatalf("escaped string equality: %s", raw)
 	}
-	for _, invalid := range []string{"id eq 'not-a-guid'", "title eq " + routeRowID, "internal_note eq 'Uncataloged content'", "title ne 'foo'", "title eq 'a' or"} {
+	for _, invalid := range []string{"id eq 'not-a-guid'", "title eq " + routeRowID, "internal_note eq 'Uncataloged content'", "title gt 'foo'", "title eq 'a' or"} {
 		request("GET", filterURL(invalid), "reader", "", 400)
 	}
 	// AND binds more tightly than OR; explicit grouping changes membership.
@@ -1290,6 +1290,22 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		FROM generate_series(1,5) i`, sortKeyPrefix); err != nil {
 		t.Fatal(err)
 	}
+	// Restrict to this fixture while checking OData's null comparison rules.
+	for _, tc := range []struct{ predicate, count string }{
+		{"external_id ne null", "3"},
+		{"external_id ne " + sortKeyPrefix + "7", "3"}, // Nulls and the distinct UUID.
+		{"title ne 'sOrT FiXtUrE'", "0"},               // Same folding as eq.
+		{"(external_id ne null and external_id ne " + sortKeyPrefix + "7) or id eq " + sortKeyPrefix + "1", "2"},
+	} {
+		q := "title eq 'Sort fixture' and (" + tc.predicate + ")"
+		_, result := request("GET", countURL+"?$filter="+url.QueryEscape(q), "reader", "", 200)
+		if result != tc.count {
+			t.Fatalf("count for %s = %q, want %s", q, result, tc.count)
+		}
+	}
+	request("GET", filterURL("title eq 'Sort fixture' or private ne null")+"&$top=0", "reader", "", 403)
+	request("GET", countURL+"?$filter="+url.QueryEscape("private ne null"), "reader", "", 403)
+	request("GET", filterURL("external_id ne 'wrong type'"), "reader", "", 400)
 	sortURL := filterURL("title eq 'Sort fixture'") + "&$count=true&$orderby="
 	sortPages := func(fieldOrder, want string) {
 		t.Helper()
@@ -1641,7 +1657,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		punctuatedTitle, routeRowID, sortKeyPrefix+"2"); err != nil {
 		t.Fatal(err)
 	}
-	filter := "(title eq 'Nora''s (A,B); note' or id eq " + sortKeyPrefix + "3)"
+	filter := "(title eq 'Nora''s (A,B); note' or id eq " + sortKeyPrefix + "3) and id ne " + sortKeyPrefix + "4"
 	sortedExpand := strings.TrimSuffix(reversePath, "/fixtureChildren") + "?$expand=" +
 		url.QueryEscape("fixtureChildren($select=title;$filter="+filter+";$orderby=title desc,id asc)")
 	_, raw = request("GET", sortedExpand, "reader", "", 200, "odata.maxpagesize=1")
@@ -1690,7 +1706,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	// A broad OR filter also matches unrelated rows, but may not escape
 	// the mandatory relationship predicate.
 	parentFilter := "$filter=" + url.QueryEscape("title ne 'impossible'")
-	request("GET", reversePath+"?"+parentFilter, "reader", "", 400) // unsupported operator
+	_, raw = request("GET", reversePath+"?$count=true&"+parentFilter, "reader", "", 200)
+	counted(raw, 2)
 	grouped := "$filter=" + url.QueryEscape("id eq "+routeRowID+" or id eq "+sortKeyPrefix+"3"+" or id eq "+sortKeyPrefix+"2")
 	reverseURL := reversePath + "?$select=title,private&$count=true&" + grouped
 	_, raw = request("GET", reverseURL, "reader", "", 200, "odata.maxpagesize=1")

@@ -19,11 +19,11 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 		}
 		remaining--
 		switch node.Op {
-		case records.FilterEqual:
+		case records.FilterEqual, records.FilterNotEqual:
 			if node.Left != nil || node.Right != nil {
 				return "", records.ErrInvalidFilter
 			}
-			return customEqualitySQL(p, entitySet, columns, node.Equality, &args)
+			return customComparisonSQL(p, entitySet, columns, node.Comparison, node.Op == records.FilterNotEqual, &args)
 		case records.FilterAnd, records.FilterOr:
 			// Check both operands before executing any SQL. A caller must
 			// not learn about a secured field through membership or counts.
@@ -48,7 +48,7 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 	return sql, args, err
 }
 
-func customEqualitySQL(p security.Principal, entitySet string, columns []customColumn, match records.EqualityFilter, args *[]any) (string, error) {
+func customComparisonSQL(p security.Principal, entitySet string, columns []customColumn, match records.ComparisonFilter, neq bool, args *[]any) (string, error) {
 	for _, c := range columns {
 		if c.name != match.Field || !supportedCustomColumn(c) {
 			continue
@@ -58,15 +58,23 @@ func customEqualitySQL(p security.Principal, entitySet string, columns []customC
 		}
 		column := pgx.Identifier{c.name}.Sanitize()
 		placeholder := fmt.Sprintf("$%d", len(*args)+1)
+		op := "="
+		if neq {
+			// OData considers null unequal to a non-null operand, unlike SQL <>.
+			op = " IS DISTINCT FROM "
+		}
 		switch {
 		case match.Kind == records.NullLiteral:
+			if neq {
+				return column + " IS NOT NULL", nil
+			}
 			return column + " IS NULL", nil
 		case match.Kind == records.StringLiteral && c.kind == "String":
 			*args = append(*args, match.Value)
-			return "lower(" + column + ")=lower(" + placeholder + "::text)", nil
+			return "lower(" + column + ")" + op + "lower(" + placeholder + "::text)", nil
 		case match.Kind == records.GUIDLiteral && c.kind == "Uniqueidentifier":
 			*args = append(*args, match.Value)
-			return column + "=" + placeholder + "::uuid", nil
+			return column + op + placeholder + "::uuid", nil
 		}
 		break
 	}
