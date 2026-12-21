@@ -99,8 +99,13 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			problem(w, 400, "Invalid expansion page size.")
 			return
 		}
+		expansions := make([]records.RecordExpansion, 0, len(query.expand))
+		for _, expand := range query.expand {
+			expansions = append(expansions, records.RecordExpansion{Name: expand.name,
+				Selected: expand.query.selected, Filter: expand.query.filter, Order: expand.query.order})
+		}
 		var row records.ExpandedRecord
-		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, query.expand, size)
+		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, expansions, size)
 		if err == nil {
 			result := make(map[string]any, len(row.Values)+1+len(row.Related))
 			for field, value := range row.Values {
@@ -109,17 +114,16 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			result["@odata.context"] = contextURL + "/$entity"
 			hasCollection := false
 			for _, expand := range query.expand {
-				related := row.Related[expand.Name]
+				related := row.Related[expand.name]
 				if related.Collection == nil {
-					result[expand.Name] = related.Values
+					result[expand.name] = related.Values
 					continue
 				}
 				hasCollection = true
-				result[expand.Name] = related.Collection.Rows
+				result[expand.name] = related.Collection.Rows
 				if related.Collection.NextAfter != "" {
-					scope := entitySet + "(" + id + ")/" + expand.Name
-					nested := customReadQuery{selected: expand.Selected}
-					result[expand.Name+"@odata.nextLink"] = customNextLink(entitySet, scope, related.Collection.NextAfter, nested, size)
+					scope := entitySet + "(" + id + ")/" + expand.name
+					result[expand.name+"@odata.nextLink"] = customNextLink(entitySet, scope, related.Collection.NextAfter, expand.query, size)
 				}
 			}
 			if hasCollection && preferred {
@@ -201,7 +205,7 @@ type customReadQuery struct {
 	filter             *records.FilterExpression
 	count              bool
 	order              *records.RecordOrder
-	expand             []records.RecordExpansion
+	expand             []customExpansion
 }
 
 func (q customReadQuery) linkOptions() url.Values {

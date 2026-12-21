@@ -13,74 +13,86 @@ import (
 
 var customNavigationName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,127}$`)
 
-// Split siblings without splitting commas inside their nested projections.
-// This grammar permits only one non-recursive option group per sibling.
-func parseRecordExpansions(value string) ([]records.RecordExpansion, bool) {
-	var out []records.RecordExpansion
-	seen := map[string]bool{}
-	add := func(part string) bool {
-		if len(out) >= records.MaxRecordExpansions {
-			return false
-		}
-		expand, ok := parseRecordExpansion(part)
-		if !ok || seen[expand.Name] {
-			return false
-		}
-		seen[expand.Name] = true
-		out = append(out, expand)
-		return true
-	}
-	inOptions, start := false, 0
-	for i, c := range value {
-		switch c {
-		case '(':
-			if inOptions {
-				return nil, false
-			}
-			inOptions = true
-		case ')':
-			if !inOptions {
-				return nil, false
-			}
-			inOptions = false
-		case ',':
-			if !inOptions {
-				if !add(value[start:i]) {
-					return nil, false
-				}
-				start = i + 1
-			}
-		}
-	}
-	if inOptions || !add(value[start:]) {
-		return nil, false
-	}
-	return out, true
+type customExpansion struct {
+	name  string
+	query customReadQuery
 }
 
-// A sibling may specify a nested $select, not other nested OData options.
-func parseRecordExpansion(value string) (records.RecordExpansion, bool) {
-	name, nested, hasNested := strings.Cut(strings.TrimSpace(value), "(")
-	if !customNavigationName.MatchString(name) {
-		return records.RecordExpansion{}, false
+// Split outside parentheses and OData string literals. Doubling a quote
+// toggles the quoted state twice, preserving the enclosing literal.
+func splitExpansionLevel(value string, separator byte, limit int) ([]string, bool) {
+	depth, start := 0, 0
+	var parts []string
+	quoted := false
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if ch == '\'' {
+			quoted = !quoted
+		}
+		if quoted {
+			continue
+		}
+		switch {
+		case ch == '(':
+			depth++
+		case ch == ')':
+			depth--
+			if depth < 0 {
+				return nil, false
+			}
+		case depth == 0 && ch == separator:
+			if len(parts) == limit-1 {
+				return nil, false
+			}
+			parts = append(parts, value[start:i])
+			start = i + 1
+		}
 	}
-	expand := records.RecordExpansion{Name: name}
-	if hasNested {
-		nested, ok := strings.CutSuffix(nested, ")")
-		if !ok {
-			return records.RecordExpansion{}, false
-		}
-		fields, ok := strings.CutPrefix(nested, "$select=")
-		if !ok {
-			return records.RecordExpansion{}, false
-		}
-		query, ok := parseCustomReadOptions("$select="+url.QueryEscape(fields), true)
-		if !ok {
-			return records.RecordExpansion{}, false
-		}
-		expand.Selected = query.selected
+	if quoted || depth != 0 {
+		return nil, false
 	}
-	return expand, true
+	return append(parts, value[start:]), true
+}
+
+func parseRecordExpansions(value string) ([]customExpansion, bool) {
+	parts, ok := splitExpansionLevel(value, ',', records.MaxRecordExpansions)
+	if !ok {
+		return nil, false
+	}
+	out := make([]customExpansion, 0, len(parts))
+	seen := map[string]bool{}
+	for _, part := range parts {
+		name, nested, hasNested := strings.Cut(strings.TrimSpace(part), "(")
+		if !customNavigationName.MatchString(name) || seen[name] {
+			return nil, false
+		}
+		seen[name] = true
+		var query customReadQuery
+		if hasNested {
+			nested, ok := strings.CutSuffix(nested, ")")
+			if !ok {
+				return nil, false
+			}
+			options, ok := splitExpansionLevel(nested, ';', 3)
+			if !ok {
+				return nil, false
+			}
+			values := url.Values{}
+			for _, option := range options {
+				key, val, found := strings.Cut(strings.TrimSpace(option), "=")
+				if !found || values.Has(key) || (key != "$select" && key != "$filter" && key != "$orderby") {
+					return nil, false
+				}
+				values.Set(key, val)
+			}
+			query, ok = parseCustomReadOptions(values.Encode(), false)
+			if !ok {
+				return nil, false
+			}
+		}
+		out = append(out, customExpansion{name: name, query: query})
+	}
+	return out, true
 }
 
 func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p security.Principal, set, id, name string, count bool) {

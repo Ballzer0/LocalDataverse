@@ -151,7 +151,9 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 		if _, duplicate := related[expand.Name]; duplicate {
 			return out, records.ErrInvalidNavigationQuery
 		}
-		value, err := readRelatedRecord(ctx, tx, p, source, entitySet, id, expand.Name, expand.Selected, pageRequest, false)
+		page := pageRequest
+		page.Filter, page.Order = expand.Filter, expand.Order
+		value, err := readRelatedRecord(ctx, tx, p, source, entitySet, id, expand.Name, expand.Selected, page, page.Filter != nil || page.Order != nil)
 		if err != nil {
 			return out, err
 		}

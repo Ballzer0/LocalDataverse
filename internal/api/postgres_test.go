@@ -1519,6 +1519,36 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("GET", strings.Replace(expandedChildren.Next, navRecordID, emptyParentID, 1), "reader", "", 400)
 	request("GET", parentExpandPath, "reader", "", 400, "odata.maxpagesize=0")
+	// The filter has an OData-escaped apostrophe and punctuation that must
+	// not be split as expansion delimiters. One matching row is unrelated.
+	const punctuatedTitle = "Nora's (A,B); note"
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title=$1 WHERE id=$2 OR id=$3`,
+		punctuatedTitle, routeRowID, sortKeyPrefix+"2"); err != nil {
+		t.Fatal(err)
+	}
+	filter := "(title eq 'Nora''s (A,B); note' or id eq " + sortKeyPrefix + "3)"
+	sortedExpand := strings.TrimSuffix(reversePath, "/fixtureChildren") + "?$expand=" +
+		url.QueryEscape("fixtureChildren($select=title;$filter="+filter+";$orderby=id asc)")
+	_, raw = request("GET", sortedExpand, "reader", "", 200, "odata.maxpagesize=1")
+	if err := json.Unmarshal([]byte(raw), &expandedChildren); err != nil ||
+		len(expandedChildren.Children) != 1 || expandedChildren.Children[0]["id"] != sortKeyPrefix+"3" || expandedChildren.Next == "" {
+		t.Fatalf("wrong sorted expansion: %s", raw)
+	}
+	u, err := url.Parse(expandedChildren.Next)
+	if err != nil || u.Query().Get("$filter") != filter || u.Query().Get("$orderby") != "id asc" {
+		t.Fatalf("continuation lost filter or order: %s", expandedChildren.Next)
+	}
+	_, raw = request("GET", expandedChildren.Next, "reader", "", 200)
+	remainder, nestedNext = readPage(raw)
+	if len(remainder) != 1 || remainder[0]["id"] != routeRowID || remainder[0]["title"] != punctuatedTitle || nestedNext != "" {
+		t.Fatalf("filter or relationship changed between pages: %s", raw)
+	}
+	for option, want := range map[string]int{"$filter=private eq 'hidden'": 403, "$orderby=private": 403,
+		"$filter=id eq 'unterminated": 400, "$orderby=id;$orderby=title": 400, "$orderby=id;$top=1": 400} {
+		request("GET", strings.TrimSuffix(reversePath, "/fixtureChildren")+"?$expand="+url.QueryEscape("fixtureChildren("+option+")"), "reader", "", want)
+	}
+	request("GET", customRecordPath+"?$expand="+url.QueryEscape("parentAccount($filter=title eq 'Navigation target')"), "reader", "", 400)
+	request("GET", customRecordPath+"?$expand="+url.QueryEscape("parentAccount($orderby=title)"), "reader", "", 400)
 	// A broad OR filter also matches unrelated rows, but may not escape
 	// the mandatory relationship predicate.
 	parentFilter := "$filter=" + url.QueryEscape("title ne 'impossible'")
