@@ -1064,6 +1064,14 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("POST", customCollection, "admin", `{"title":"disabled create"}`, 404)
+	createOnlyHeaders := http.Header{"If-None-Match": {"*"}}
+	const conditionalKey = "b9ac07b4-5b3c-4b41-84d1-e1f73f48b943"
+	conditionalURL := customCollection + "(" + conditionalKey + ")"
+	conditionalPatch := func(path, token, body string, want int, prefer ...string) (http.Header, string) {
+		t.Helper()
+		return requestWithHeaders("PATCH", path, token, body, want, createOnlyHeaders, prefer...)
+	}
+	conditionalPatch(conditionalURL, "admin", `{"title":"disabled create"}`, 404)
 	const explicitID = "d28a6695-ac78-4d3f-82ad-882f94f8d637"
 	explicitBody := `{"id":"` + strings.ToUpper(explicitID) + `","title":"Created with client ID"}`
 	for _, q := range []string{
@@ -1080,6 +1088,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal("CSDL did not advertise custom creation")
 	}
 	request("POST", customCollection, "reader", explicitBody, 403)
+	conditionalPatch(customRecordPath, "reader", `{"title":"existing key without create grant"}`, 403)
+	conditionalPatch(conditionalURL, "reader", `{"title":"missing key without create grant"}`, 403)
 	request("POST", customCollection, "reader", `{"id":"`+secondCustomID+`","title":"must not reveal duplicate"}`, 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','create','basic')`, role); err != nil {
 		t.Fatal(err)
@@ -1099,6 +1109,12 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("POST", customCollection, "reader", `{"title":"unsupported representation"}`, 501, "return=representation")
 	request("POST", customRecordPath, "admin", `{"title":"not a collection"}`, 404)
 	request("POST", customCollection, "reader", `{"id":"`+explicitID+`","title":"valid","private":"not authorized"}`, 403)
+	conditionalPatch(customRecordPath, "reader", `{"private":"forbidden even on conflict"}`, 403)
+	conditionalPatch(conditionalURL, "reader", `{"title":"valid","private":"forbidden on create"}`, 403)
+	conditionalPatch(conditionalURL, "reader", `{"id":"`+conditionalKey+`"}`, 400)
+	conditionalPatch(conditionalURL+"?$select=title", "reader", `{}`, 400)
+	conditionalPatch(conditionalURL, "reader", `{}`, 501, "return=representation")
+	requestWithHeaders("PATCH", conditionalURL, "admin", `{}`, 501, http.Header{"If-None-Match": {"*", "*"}})
 	var afterRejectedCreates int
 	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_records`).Scan(&afterRejectedCreates); err != nil || beforeCreates != afterRejectedCreates {
 		t.Fatalf("rejected creates changed row count: %d -> %d, %v", beforeCreates, afterRejectedCreates, err)
@@ -1135,6 +1151,65 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatalf("caller-supplied create lost or replaced: %s", raw)
 	}
 	patch(explicitURL, "admin", `{"id":"`+explicitID+`"}`, 400)
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='write'`, role); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same URL and no read/write grant: exactly one request creates the
+	// record, and the other cannot replace it even under contention.
+	type createAttempt struct {
+		status int
+		header string
+		err    error
+	}
+	start := make(chan struct{})
+	results := make(chan createAttempt, 2)
+	for range 2 {
+		go func() {
+			<-start
+			req, err := http.NewRequestWithContext(ctx, "PATCH", srv.URL+conditionalURL, strings.NewReader(`{"title":"Created conditionally"}`))
+			if err != nil {
+				results <- createAttempt{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer reader")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("If-None-Match", "*")
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				results <- createAttempt{err: err}
+				return
+			}
+			res.Body.Close()
+			results <- createAttempt{status: res.StatusCode, header: res.Header.Get("OData-EntityId")}
+		}()
+	}
+	close(start)
+	statuses := map[int]int{}
+	for range 2 {
+		got := <-results
+		if got.err != nil || (got.status == 204 && got.header != conditionalURL) || (got.status != 204 && got.header != "") {
+			t.Errorf("unexpected conditional create response: %+v", got)
+		}
+		statuses[got.status]++
+	}
+	if statuses[204] != 1 || statuses[412] != 1 {
+		t.Fatalf("expected one insert and one failed condition: %v", statuses)
+	}
+	conditionalPatch(conditionalURL, "reader", `{"title":"Would overwrite"}`, 412)
+	request("GET", conditionalURL, "reader", "", 403)
+	_, raw = request("GET", conditionalURL, "admin", "", 200)
+	if !strings.Contains(raw, "Created conditionally") || strings.Contains(raw, "Would overwrite") {
+		t.Fatalf("conditional operation replaced original: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `CREATE UNIQUE INDEX ON record_data.fixture_records(title) WHERE title='Created conditionally'`); err != nil {
+		t.Fatal(err)
+	}
+	conditionalPatch(deleteURL, "reader", `{"title":"Created conditionally"}`, 409)
+	request("GET", deleteURL, "admin", "", 404)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','write','global')`, role); err != nil {
+		t.Fatal(err)
+	}
 	h, _ = request("POST", customCollection, "admin", `{}`, 204)
 	_, raw = request("GET", h.Get("OData-EntityId"), "admin", "", 200)
 	if !strings.Contains(raw, "From migration default") {
@@ -1155,13 +1230,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 	}
 	_, raw = request("GET", customCollection+"?$count=true&$select=title", "reader", "", 200, "odata.maxpagesize=1")
-	counted(raw, beforeCreates+3)
+	counted(raw, beforeCreates+4)
 	pageRows, countNext := readPage(raw)
 	if len(pageRows) != 1 || countNext == "" {
 		t.Fatalf("counted first page: %s", raw)
 	}
 	_, raw = request("GET", countNext, "reader", "", 200)
-	counted(raw, beforeCreates+3)
+	counted(raw, beforeCreates+4)
 	request("GET", strings.Replace(countNext, "%24count=true", "%24count=false", 1), "reader", "", 400)
 	_, raw = request("GET", customCollection+"?$count=false&$top=0", "reader", "", 200)
 	if strings.Contains(raw, `"@odata.count"`) {

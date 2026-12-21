@@ -14,6 +14,7 @@ var (
 	ErrInvalidContinuation = errors.New("invalid record continuation")
 	ErrInvalidUpdate       = errors.New("invalid record update")
 	ErrCreateConflict      = errors.New("record creation conflicts with existing data")
+	ErrRecordExists        = errors.New("record already exists")
 )
 
 const MaxCustomTop = 1000
@@ -39,6 +40,12 @@ type CustomUpdater interface {
 // CustomCreator inserts one record and returns its persisted GUID.
 type CustomCreator interface {
 	CreateCustomRecord(context.Context, security.Principal, string, map[string]*string) (string, error)
+}
+
+// CustomConditionalCreator inserts at a caller-specified URL key only
+// when absent. An existing key returns ErrRecordExists without modifying it.
+type CustomConditionalCreator interface {
+	CreateCustomRecordIfAbsent(context.Context, security.Principal, string, string, map[string]*string) (string, error)
 }
 
 // PageRequest is either an explicit Top (Top >= 0) or keyset paging.

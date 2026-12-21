@@ -158,9 +158,31 @@ func customWriteError(err error) error {
 	return nil
 }
 
-var _ records.CustomCreator = (*Store)(nil)
+var (
+	_ records.CustomCreator            = (*Store)(nil)
+	_ records.CustomConditionalCreator = (*Store)(nil)
+)
 
 func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, entitySet string, values map[string]*string) (string, error) {
+	return s.insertCustomRecord(ctx, p, entitySet, "", values)
+}
+
+func (s *Store) CreateCustomRecordIfAbsent(ctx context.Context, p security.Principal, entitySet, key string, values map[string]*string) (string, error) {
+	if !validCustomGUID(key) {
+		return "", records.ErrInvalidUpdate
+	}
+	// A concurrent INSERT can invalidate a repeatable-read snapshot. Retry
+	// the whole transaction so the route and field checks run again too.
+	for attempt := 0; ; attempt++ {
+		id, err := s.insertCustomRecord(ctx, p, entitySet, key, values)
+		var dbErr *pgconn.PgError
+		if attempt == 2 || ctx.Err() != nil || !errors.As(err, &dbErr) || dbErr.Code != "40001" {
+			return id, err
+		}
+	}
+}
+
+func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, entitySet, urlKey string, values map[string]*string) (string, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return "", err
@@ -177,11 +199,14 @@ func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, en
 	// never an ordinary writable field. Leave the caller's map untouched.
 	suppliedID, explicitID := values[route.primary]
 	if explicitID {
-		if suppliedID == nil || !validCustomGUID(*suppliedID) {
+		if urlKey != "" || suppliedID == nil || !validCustomGUID(*suppliedID) {
 			return "", records.ErrInvalidUpdate
 		}
 		values = maps.Clone(values)
 		delete(values, route.primary)
+	}
+	if urlKey != "" {
+		suppliedID, explicitID = &urlKey, true
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
 	if err != nil {
@@ -200,9 +225,16 @@ func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, en
 		params = append(params, fmt.Sprintf("$%d", len(args))+f.cast)
 	}
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
-	query := "INSERT INTO " + relation + " (" + strings.Join(columns, ",") + ") VALUES (" + strings.Join(params, ",") + ") RETURNING " + key + "::text"
+	query := "INSERT INTO " + relation + " (" + strings.Join(columns, ",") + ") VALUES (" + strings.Join(params, ",") + ")"
+	if urlKey != "" {
+		query += " ON CONFLICT (" + key + ") DO NOTHING"
+	}
+	query += " RETURNING " + key + "::text"
 	var id string
 	if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
+		if urlKey != "" && errors.Is(err, pgx.ErrNoRows) {
+			return "", records.ErrRecordExists
+		}
 		return "", customCreateError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

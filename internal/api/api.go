@@ -44,6 +44,8 @@ func problem(w http.ResponseWriter, status int, msg string) {
 }
 func operationProblem(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, records.ErrRecordExists):
+		problem(w, http.StatusPreconditionFailed, "A record with the supplied key already exists.")
 	case errors.Is(err, records.ErrCreateConflict):
 		problem(w, http.StatusConflict, "Record already exists or conflicts with existing data.")
 	case errors.Is(err, records.ErrInvalidUpdate):
@@ -92,7 +94,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, base)
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
 		if len(r.Header.Values(k)) > 0 {
-			if k == "If-Match" && isCustomUpdate(r, path) {
+			if (k == "If-Match" && isCustomConditionalPatch(r, path, "If-Match")) ||
+				(k == "If-None-Match" && isCustomConditionalPatch(r, path, "If-None-Match")) {
 				continue
 			}
 			problem(w, 501, "Conditional requests are not implemented.")
