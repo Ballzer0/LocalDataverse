@@ -102,7 +102,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		expansions := make([]records.RecordExpansion, 0, len(query.expand))
 		for _, expand := range query.expand {
 			expansions = append(expansions, records.RecordExpansion{Name: expand.name,
-				Selected: expand.query.selected, Filter: expand.query.filter, Order: expand.query.order})
+				Selected: expand.query.selected, Top: expand.query.top, Filter: expand.query.filter, Order: expand.query.order})
 		}
 		var row records.ExpandedRecord
 		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, expansions, size)
@@ -112,21 +112,21 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 				result[field] = value
 			}
 			result["@odata.context"] = contextURL + "/$entity"
-			hasCollection := false
+			hasPagedCollection := false
 			for _, expand := range query.expand {
 				related := row.Related[expand.name]
 				if related.Collection == nil {
 					result[expand.name] = related.Values
 					continue
 				}
-				hasCollection = true
+				hasPagedCollection = hasPagedCollection || expand.query.top < 0
 				result[expand.name] = related.Collection.Rows
 				if related.Collection.NextAfter != "" {
 					scope := entitySet + "(" + id + ")/" + expand.name
 					result[expand.name+"@odata.nextLink"] = customNextLink(entitySet, scope, related.Collection.NextAfter, expand.query, size)
 				}
 			}
-			if hasCollection && preferred {
+			if hasPagedCollection && preferred {
 				w.Header().Set("Preference-Applied", "odata.maxpagesize="+strconv.Itoa(size))
 			}
 			payload = result

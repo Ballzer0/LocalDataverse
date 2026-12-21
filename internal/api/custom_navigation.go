@@ -67,20 +67,20 @@ func parseRecordExpansions(value string) ([]customExpansion, bool) {
 			return nil, false
 		}
 		seen[name] = true
-		var query customReadQuery
+		query := customReadQuery{top: -1}
 		if hasNested {
 			nested, ok := strings.CutSuffix(nested, ")")
 			if !ok {
 				return nil, false
 			}
-			options, ok := splitExpansionLevel(nested, ';', 3)
+			options, ok := splitExpansionLevel(nested, ';', 4)
 			if !ok {
 				return nil, false
 			}
 			values := url.Values{}
 			for _, option := range options {
 				key, val, found := strings.Cut(strings.TrimSpace(option), "=")
-				if !found || values.Has(key) || (key != "$select" && key != "$filter" && key != "$orderby") {
+				if !found || values.Has(key) || (key != "$select" && key != "$filter" && key != "$orderby" && key != "$top") {
 					return nil, false
 				}
 				values.Set(key, val)

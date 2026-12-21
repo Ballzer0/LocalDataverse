@@ -21,10 +21,11 @@ type CustomNavigator interface {
 
 const MaxRecordExpansions = 8
 
-// RecordExpansion represents one navigation and its query. Filter and Order apply only to collections.
+// RecordExpansion represents one navigation and its query. Top, Filter and Order apply only to collections.
 type RecordExpansion struct {
 	Name     string
 	Selected map[string]bool
+	Top      int // -1 requests normal paging; nonnegative values limit the whole expansion.
 	Filter   *FilterExpression
 	Order    *RecordOrder
 }

@@ -1544,11 +1544,34 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatalf("filter or relationship changed between pages: %s", raw)
 	}
 	for option, want := range map[string]int{"$filter=private eq 'hidden'": 403, "$orderby=private": 403,
-		"$filter=id eq 'unterminated": 400, "$orderby=id;$orderby=title": 400, "$orderby=id;$top=1": 400} {
+		"$filter=id eq 'unterminated": 400, "$orderby=id;$orderby=title": 400, "$top=1001": 400, "$top=-1": 400, "$top=1;$top=2": 400} {
 		request("GET", strings.TrimSuffix(reversePath, "/fixtureChildren")+"?$expand="+url.QueryEscape("fixtureChildren("+option+")"), "reader", "", want)
 	}
 	request("GET", customRecordPath+"?$expand="+url.QueryEscape("parentAccount($filter=title eq 'Navigation target')"), "reader", "", 400)
 	request("GET", customRecordPath+"?$expand="+url.QueryEscape("parentAccount($orderby=title)"), "reader", "", 400)
+	expandTop := func(options string) string {
+		return strings.TrimSuffix(reversePath, "/fixtureChildren") + "?$expand=" +
+			url.QueryEscape("fixtureChildren("+options+")")
+	}
+	h, raw = request("GET", expandTop("$select=title;$filter="+filter+";$orderby=id asc;$top=1"), "reader", "", 200, "odata.maxpagesize=2")
+	var limited struct {
+		Children []map[string]any `json:"fixtureChildren"`
+		Next     string           `json:"fixtureChildren@odata.nextLink"`
+	}
+	if err := json.Unmarshal([]byte(raw), &limited); err != nil || len(limited.Children) != 1 ||
+		limited.Children[0]["id"] != sortKeyPrefix+"3" || limited.Next != "" || h.Get("Preference-Applied") != "" {
+		t.Fatalf("wrong expanded top/filter/order: %s %v", raw, h)
+	}
+	_, raw = request("GET", expandTop("$top=2"), "reader", "", 200, "odata.maxpagesize=1")
+	if err := json.Unmarshal([]byte(raw), &limited); err != nil || len(limited.Children) != 2 || limited.Next != "" {
+		t.Fatalf("page preference overrode explicit top: %s", raw)
+	}
+	_, raw = request("GET", expandTop("$top=0"), "reader", "", 200)
+	if !strings.Contains(raw, `"fixtureChildren":[]`) || strings.Contains(raw, "odata.nextLink") {
+		t.Fatalf("expected a bounded empty array: %s", raw)
+	}
+	request("GET", expandTop("$top=0;$filter=private eq 'hidden'"), "reader", "", 403)
+	request("GET", expandTop("$top=0;$orderby=private"), "reader", "", 403)
 	// A broad OR filter also matches unrelated rows, but may not escape
 	// the mandatory relationship predicate.
 	parentFilter := "$filter=" + url.QueryEscape("title ne 'impossible'")
