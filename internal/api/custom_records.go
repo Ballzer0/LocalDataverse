@@ -95,14 +95,16 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			return
 		}
 		var row records.ExpandedRecord
-		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, *query.expand)
+		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, query.expand)
 		if err == nil {
-			result := make(map[string]any, len(row.Values)+2)
+			result := make(map[string]any, len(row.Values)+1+len(row.Related))
 			for field, value := range row.Values {
 				result[field] = value
 			}
 			result["@odata.context"] = contextURL + "/$entity"
-			result[query.expand.Name] = row.Related
+			for name, related := range row.Related {
+				result[name] = related
+			}
 			payload = result
 		}
 	} else {
@@ -122,7 +124,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	case errors.Is(err, records.ErrInvalidContinuation):
 		problem(w, 400, "Continuation record is no longer available. Restart the query.")
 	case errors.Is(err, records.ErrInvalidNavigationQuery):
-		problem(w, 400, "Only a single-valued lookup can be expanded here.")
+		problem(w, 400, "Only single-valued lookups can be expanded here.")
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")
 	case err != nil:
@@ -175,7 +177,7 @@ type customReadQuery struct {
 	filter             *records.FilterExpression
 	count              bool
 	order              *records.RecordOrder
-	expand             *records.RecordExpansion
+	expand             []records.RecordExpansion
 }
 
 func (q customReadQuery) linkOptions() url.Values {
@@ -244,7 +246,7 @@ func parseCustomReadOptionsMode(raw string, keyed, allowExpand bool) (customRead
 				return q, false
 			}
 			var ok bool
-			q.expand, ok = parseRecordExpansion(value)
+			q.expand, ok = parseRecordExpansions(value)
 			if !ok {
 				return q, false
 			}

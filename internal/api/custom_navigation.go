@@ -13,26 +13,70 @@ import (
 
 var customNavigationName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,127}$`)
 
-// Only one navigation is supported, with an optional nested $select. Reuse
-// the keyed projection grammar rather than accepting nested OData options.
-func parseRecordExpansion(value string) (*records.RecordExpansion, bool) {
-	name, nested, hasNested := strings.Cut(strings.TrimSpace(value), "(")
-	if !customNavigationName.MatchString(name) {
+// Split siblings without splitting commas inside their nested projections.
+// This grammar permits only one non-recursive option group per sibling.
+func parseRecordExpansions(value string) ([]records.RecordExpansion, bool) {
+	var out []records.RecordExpansion
+	seen := map[string]bool{}
+	add := func(part string) bool {
+		if len(out) >= records.MaxRecordExpansions {
+			return false
+		}
+		expand, ok := parseRecordExpansion(part)
+		if !ok || seen[expand.Name] {
+			return false
+		}
+		seen[expand.Name] = true
+		out = append(out, expand)
+		return true
+	}
+	inOptions, start := false, 0
+	for i, c := range value {
+		switch c {
+		case '(':
+			if inOptions {
+				return nil, false
+			}
+			inOptions = true
+		case ')':
+			if !inOptions {
+				return nil, false
+			}
+			inOptions = false
+		case ',':
+			if !inOptions {
+				if !add(value[start:i]) {
+					return nil, false
+				}
+				start = i + 1
+			}
+		}
+	}
+	if inOptions || !add(value[start:]) {
 		return nil, false
 	}
-	expand := &records.RecordExpansion{Name: name}
+	return out, true
+}
+
+// A sibling may specify a nested $select, not other nested OData options.
+func parseRecordExpansion(value string) (records.RecordExpansion, bool) {
+	name, nested, hasNested := strings.Cut(strings.TrimSpace(value), "(")
+	if !customNavigationName.MatchString(name) {
+		return records.RecordExpansion{}, false
+	}
+	expand := records.RecordExpansion{Name: name}
 	if hasNested {
 		nested, ok := strings.CutSuffix(nested, ")")
 		if !ok {
-			return nil, false
+			return records.RecordExpansion{}, false
 		}
 		fields, ok := strings.CutPrefix(nested, "$select=")
 		if !ok {
-			return nil, false
+			return records.RecordExpansion{}, false
 		}
 		query, ok := parseCustomReadOptions("$select="+url.QueryEscape(fields), true)
 		if !ok {
-			return nil, false
+			return records.RecordExpansion{}, false
 		}
 		expand.Selected = query.selected
 	}

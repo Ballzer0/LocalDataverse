@@ -124,10 +124,13 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, e
 	return out, nil
 }
 
-func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expand records.RecordExpansion) (records.ExpandedRecord, error) {
+func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expands []records.RecordExpansion) (records.ExpandedRecord, error) {
 	var out records.ExpandedRecord
 	if id == "" {
 		return out, records.ErrNotFound
+	}
+	if len(expands) < 1 || len(expands) > records.MaxRecordExpansions {
+		return out, records.ErrInvalidNavigationQuery
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -142,14 +145,21 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 	if err != nil {
 		return out, err
 	}
-	related, err := readRelatedRecord(ctx, tx, p, source, entitySet, id, expand.Name, expand.Selected, records.PageRequest{}, false, true)
-	if err != nil {
-		return out, err
+	related := make(map[string]map[string]*string, len(expands))
+	for _, expand := range expands {
+		if _, duplicate := related[expand.Name]; duplicate {
+			return out, records.ErrInvalidNavigationQuery
+		}
+		value, err := readRelatedRecord(ctx, tx, p, source, entitySet, id, expand.Name, expand.Selected, records.PageRequest{}, false, true)
+		if err != nil {
+			return out, err
+		}
+		related[expand.Name] = value.Values
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return out, err
 	}
-	return records.ExpandedRecord{Values: page.Rows[0], Related: related.Values}, nil
+	return records.ExpandedRecord{Values: page.Rows[0], Related: related}, nil
 }
 
 // The direct navigation and expansion paths resolve the same relationship,

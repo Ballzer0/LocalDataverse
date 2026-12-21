@@ -1421,9 +1421,65 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", customCollection+"?$expand=parentAccount", "reader", "", 400)
 	request("GET", navigationPath+"?$expand=parentAccount", "reader", "", 400)
 	request("GET", reversePath[:strings.LastIndex(reversePath, "/")]+"?$expand=fixtureChildren", "reader", "", 400)
-	for _, option := range []string{"parentAccount,other", "parentAccount($expand=other)", "parentAccount($select=title;$top=1)", "parentAccount($select=)", "parentAccount()"} {
+	for _, option := range []string{"parentAccount,parentAccount", "parentAccount($expand=other)", "parentAccount($select=title;$top=1)", "parentAccount($select=)", "parentAccount()"} {
 		request("GET", customRecordPath+"?$expand="+url.QueryEscape(option), "reader", "", 400)
 	}
+
+	const alternateLookupID = "28596acc-1c8f-441f-b1e6-c90233888906"
+	const alternateRelID = "28596acc-1c8f-441f-b1e6-c90233888907"
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`DELETE FROM role_field_grants WHERE entity='fixture_records' AND field='alternate_lookup'`,
+			`DELETE FROM catalog_one_to_many_relationships WHERE id='` + alternateRelID + `'`,
+			`DELETE FROM catalog_attributes WHERE id='` + alternateLookupID + `'`,
+			`ALTER TABLE record_data.fixture_records DROP COLUMN IF EXISTS alternate_lookup`,
+		} {
+			if _, err := fixtures.Exec(ctx, q); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for _, q := range []string{
+		`ALTER TABLE record_data.fixture_records ADD COLUMN alternate_lookup uuid REFERENCES record_data.navigation_parents(id)`,
+		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_secured)
+		  VALUES ('` + alternateLookupID + `','` + routeTableID + `','alternate_lookup','AlternateLookup','Lookup',true)`,
+		`INSERT INTO catalog_lookup_targets VALUES ('` + alternateLookupID + `','Lookup','` + navTableID + `')`,
+		`INSERT INTO catalog_one_to_many_relationships
+		 (id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation)
+		 VALUES ('` + alternateRelID + `','AlternateParent','` + alternateLookupID + `','` + navTableID + `','alternateChildren','alternateAccount',true)`,
+	} {
+		if _, err := fixtures.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	multiPath := customRecordPath + "?$select=title&$expand=" +
+		url.QueryEscape("parentAccount($select=title,private),alternateAccount($select=private)")
+	_, raw = request("GET", multiPath, "reader", "", 403)
+	if strings.Contains(raw, "Navigation target") || strings.Contains(raw, "parentAccount") {
+		t.Fatalf("denied expansion returned a partial record: %s", raw)
+	}
+	_, raw = request("GET", multiPath, "admin", "", 200)
+	if !strings.Contains(raw, `"alternateAccount":null`) || !strings.Contains(raw, "Navigation target") {
+		t.Fatalf("mixed null and non-null expansions: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET alternate_lookup=$1 WHERE id=$2`, navRecordID, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','alternate_lookup','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", multiPath, "reader", "", 200)
+	var both struct {
+		Parent    map[string]any `json:"parentAccount"`
+		Alternate map[string]any `json:"alternateAccount"`
+	}
+	if err := json.Unmarshal([]byte(raw), &both); err != nil || len(both.Parent) != 2 || len(both.Alternate) != 1 ||
+		both.Parent["title"] != "Navigation target" || both.Alternate["id"] != navRecordID ||
+		strings.Contains(raw, "Protected target data") {
+		t.Fatalf("lookup projections crossed or leaked: %s", raw)
+	}
+	request("GET", customRecordPath+"?$expand=parentAccount,notRouted", "reader", "", 404)
+	request("GET", customRecordPath+"?$expand=a,b,c,d,e,f,g,h,i", "reader", "", 400)
 
 	request("GET", customRecordPath+"/noSuchRelationship", "admin", "", 404)
 	request("GET", navigationPath+"?$select=parent_lookup", "reader", "", 400)
