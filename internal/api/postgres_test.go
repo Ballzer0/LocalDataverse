@@ -1121,7 +1121,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	upsert(conditionalURL, "admin", `{"id":"`+conditionalKey+`"}`, 400, nil)
 	upsert(conditionalURL+"?$select=title", "admin", `{"title":"bad query"}`, 400, nil)
 	request("PATCH", conditionalURL, "admin", `{"title":"unsupported representation"}`, 501, "return=representation")
-	requestWithHeaders("PATCH", conditionalURL, "admin", `{"title":"mixed"}`, 501, http.Header{"If-Match": {"*"}, "If-None-Match": {"null"}})
+	requestWithHeaders("PATCH", conditionalURL, "admin", `{"title":"update must not insert"}`, 404, http.Header{"If-Match": {"*"}, "If-None-Match": {"null"}})
 	for _, body := range []string{
 		`{"title":null}`, `{"title":400}`, `{"title":"first","title":"second"}`, `{"id":null}`, `{"id":"not-a-guid"}`, `{"id":"d28a6695Xac78X4d3fX82adX882f94f8d637"}`,
 		`{"title":"valid","external_id":"` + secondCustomID + `"}`, `{"title":"valid","internal_note":"hidden"}`,
@@ -2348,6 +2348,89 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", base+"navigation_parents("+originalParent+")", "reader", "", 200)
 	refWrite("PUT", refURL, "admin", refBody(originalParent), 204)
 	refValue(&originalParent)
+
+	// PATCH bindings share the exact reference-write path, but combine
+	// all lookup and scalar changes into one atomic row mutation.
+	bindHeaders := http.Header{"If-Match": {"*"}, "If-None-Match": {"null"}}
+	bind := func(token, body string, want int) {
+		t.Helper()
+		requestWithHeaders("PATCH", customRecordPath, token, body, want, bindHeaders)
+	}
+	binding := func(nav, target string) string {
+		return `"` + nav + `@odata.bind":"` + target + `"`
+	}
+	targetKey := func(id string) string { return "navigation_parents(" + id + ")" }
+	type bindingState struct{ title, parent, alternate, version string }
+	bindingRead := func() bindingState {
+		t.Helper()
+		var state bindingState
+		if err := fixtures.QueryRow(ctx, `SELECT title,parent_lookup::text,alternate_lookup::text,_ldv_version::text FROM record_data.fixture_records WHERE id=$1`, routeRowID).Scan(&state.title, &state.parent, &state.alternate, &state.version); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	initialBinding := bindingRead()
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=$1`, alternateRelID); err != nil {
+		t.Fatal(err)
+	}
+	newBinding := `{` + binding("parentAccount", targetKey(replacementParent)) + `,` + binding("alternateAccount", "/"+targetKey(replacementParent)) + `,"title":"Atomic binding"}`
+	// A valid first reference and scalar field cannot mask a denied second
+	// reference, nor may a missing first target reveal existence before
+	// all other lookup permissions are checked.
+	bind("reader", newBinding, 403)
+	if bindingRead() != initialBinding {
+		t.Fatal("denied binding changed record")
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','alternate_lookup','write')`, role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='write'`, role); err != nil {
+		t.Fatal(err)
+	}
+	missingTarget := "00000000-0000-0000-0000-000000000000"
+	bind("reader", `{`+binding("alternateAccount", targetKey(missingTarget))+`,`+binding("parentAccount", targetKey(replacementParent))+`,"title":"Denied"}`, 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','write')`, role); err != nil {
+		t.Fatal(err)
+	}
+	bind("reader", `{`+binding("alternateAccount", targetKey(replacementParent))+`,`+binding("parentAccount", targetKey(missingTarget))+`,"title":"Missing target"}`, 404)
+	bind("admin", `{`+binding("parentAccount", targetKey(replacementParent))+`,"id":"`+replacementParent+`"}`, 400)
+	bind("admin", `{`+binding("parentAccount", targetKey(replacementParent))+`,"parent_lookup":null}`, 400)
+	for _, body := range []string{
+		`{"parentAccount@odata.bind":null}`, `{"parentAccount@odata.bind":[]}`,
+		`{` + binding("parentAccount", targetKey(replacementParent)) + `,` + binding("parentAccount", targetKey(originalParent)) + `}`,
+		`{` + binding("parentAccount", targetKey(replacementParent)) + `,"parentAccount":null}`,
+		`{` + binding("parentAccount", "https://example.invalid"+base+targetKey(replacementParent)) + `}`,
+		`{` + binding("parentAccount", targetKey(replacementParent)+"?$select=id") + `}`,
+		`{` + binding("parentAccount", "fixture_records("+routeRowID+")") + `}`,
+	} {
+		bind("admin", body, 400)
+	}
+	bind("admin", `{`+binding("notANavigation", targetKey(replacementParent))+`}`, 404)
+	request("PATCH", customRecordPath, "admin", newBinding, 400) // no implicit binding upsert
+	request("POST", customCollection, "admin", newBinding, 400)
+	requestWithHeaders("PATCH", strings.Replace(customRecordPath, routeRowID, missingTarget, 1), "admin", newBinding, 404, bindHeaders)
+	if bindingRead() != initialBinding {
+		t.Fatal("failed bindings changed fields, relationship or version")
+	}
+	bind("reader", newBinding, 204)
+	afterBinding := bindingRead()
+	if afterBinding.parent != replacementParent || afterBinding.alternate != replacementParent ||
+		afterBinding.title != "Atomic binding" || afterBinding.version == initialBinding.version {
+		t.Fatalf("atomic binding failed: %+v", afterBinding)
+	}
+	// Concrete If-Match protects the entire mutation, and all accepted
+	// binding URL forms are resolved to local table identities.
+	restoreTarget := `{` + binding("parentAccount", srv.URL+base+targetKey(originalParent)) + `,` + binding("alternateAccount", base+targetKey(originalParent)) + `}`
+	requestWithHeaders("PATCH", customRecordPath, "admin", restoreTarget, 412, http.Header{"If-Match": {weakRecordETag(initialBinding.version)}})
+	if bindingRead() != afterBinding {
+		t.Fatal("stale conditional binding changed source")
+	}
+	requestWithHeaders("PATCH", customRecordPath, "admin", restoreTarget, 204, http.Header{"If-Match": {weakRecordETag(afterBinding.version)}})
+	finalBinding := bindingRead()
+	if finalBinding.parent != originalParent || finalBinding.alternate != originalParent ||
+		finalBinding.title != afterBinding.title || finalBinding.version == afterBinding.version {
+		t.Fatalf("conditional binding failed: %+v", finalBinding)
+	}
 
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
 		t.Fatal(err)

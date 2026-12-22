@@ -19,20 +19,20 @@ import (
 
 var _ records.CustomUpdater = (*Store)(nil)
 
-func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes map[string]*string, version *string) error {
+func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate, version *string) error {
 	for attempt := 0; ; attempt++ {
 		err := s.updateCustomRecord(ctx, p, entitySet, id, changes, version)
-		if version == nil || attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
+		if (version == nil && len(changes.References) == 0) || attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
 			return err
 		}
 	}
 }
 
-func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes map[string]*string, version *string) error {
+func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate, version *string) error {
 	if id == "" {
 		return records.ErrNotFound
 	}
-	if len(changes) == 0 {
+	if !validCustomGUID(id) || len(changes.References) > records.MaxReferenceChanges || len(changes.Fields)+len(changes.References) == 0 {
 		return records.ErrInvalidUpdate
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
@@ -47,12 +47,37 @@ func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, en
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return err
 	}
-	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes)
+	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields)
 	if err != nil {
 		return err
 	}
+	// Resolve all lookup permissions and catalog mappings before reading a
+	// target or the source version. Combine scalar and lookup assignments
+	// in a single UPDATE; any failed grant or target aborts every change.
+	columns := make(map[string]bool, len(fields)+len(changes.References))
+	for _, field := range fields {
+		columns[field.column] = true
+	}
+	references := make([]preparedReference, 0, len(changes.References))
+	for _, nav := range slices.Sorted(maps.Keys(changes.References)) {
+		ref, err := prepareCustomReference(ctx, tx, p, route, entitySet, nav, changes.References[nav])
+		if err != nil {
+			return err
+		}
+		if columns[ref.field.column] {
+			return records.ErrInvalidUpdate
+		}
+		columns[ref.field.column] = true
+		references = append(references, ref)
+		fields = append(fields, ref.field)
+	}
 	if err := requireCustomVersion(ctx, tx, route, id, version); err != nil {
 		return err
+	}
+	for _, ref := range references {
+		if err := ref.lockTarget(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
 		return err

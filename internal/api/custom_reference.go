@@ -112,9 +112,25 @@ func parseLocalReference(r *http.Request, reference string) *records.RecordRefer
 		u.RawPath != "" && u.RawPath != u.Path || !strings.HasPrefix(u.Path, base) {
 		return nil
 	}
-	key := customKeyedPath.FindStringSubmatch(strings.TrimPrefix(u.Path, base))
+	return parseReferenceKey(strings.TrimPrefix(u.Path, base))
+}
+
+func parseReferenceKey(path string) *records.RecordReference {
+	key := customKeyedPath.FindStringSubmatch(path)
 	if key == nil || key[1] == entity || !guid.MatchString(key[2]) {
 		return nil
 	}
 	return &records.RecordReference{EntitySet: key[1], ID: strings.ToLower(key[2])}
+}
+
+// Dataverse binding values may be relative to the service root, with an
+// optional leading slash, or absolute same-origin references.
+func parseBindReference(r *http.Request, value string) *records.RecordReference {
+	if strings.HasPrefix(value, base) {
+		return parseReferenceKey(strings.TrimPrefix(value, base))
+	}
+	if ref := parseReferenceKey(strings.TrimPrefix(value, "/")); ref != nil {
+		return ref
+	}
+	return parseLocalReference(r, value)
 }

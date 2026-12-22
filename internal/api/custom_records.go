@@ -471,8 +471,8 @@ func isCustomWriteCondition(r *http.Request, path, header string) bool {
 	if key == nil || key[1] == entity || !guid.MatchString(key[2]) {
 		return false
 	}
-	if (r.Method == http.MethodPatch || r.Method == http.MethodDelete) &&
-		concreteVersion(r) != nil && (len(r.Header.Values("If-None-Match")) == 0 || nullCondition(r)) {
+	if ((r.Method == http.MethodPatch || r.Method == http.MethodDelete) && concreteVersion(r) != nil ||
+		(r.Method == http.MethodPatch && wildcardCondition(r, "If-Match"))) && (len(r.Header.Values("If-None-Match")) == 0 || nullCondition(r)) {
 		return header == "If-Match" || header == "If-None-Match"
 	}
 	return r.Method == http.MethodPatch &&
@@ -533,9 +533,9 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 400, "Update takes no query options.")
 		return
 	}
-	changes, ok := parseCustomWrite(w, r, false)
+	changes, ok := parseCustomUpdate(w, r, updateOnly)
 	if !ok {
-		problem(w, 400, "Expected a non-empty JSON object of string or null properties.")
+		problem(w, 400, "Expected a non-empty JSON object of supported properties or update-only lookup bindings.")
 		return
 	}
 	if updateOnly {
@@ -544,7 +544,7 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 			return
 		}
 	} else {
-		key, err := upserter.UpsertCustomRecord(r.Context(), p, entitySet, id, changes)
+		key, err := upserter.UpsertCustomRecord(r.Context(), p, entitySet, id, changes.Fields)
 		if err != nil {
 			operationProblem(w, err)
 			return
@@ -554,7 +554,35 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func parseCustomUpdate(w http.ResponseWriter, r *http.Request, updateOnly bool) (records.RecordUpdate, bool) {
+	raw, ok := parseCustomObject(w, r, false, updateOnly)
+	if !ok {
+		return records.RecordUpdate{}, false
+	}
+	out := records.RecordUpdate{Fields: map[string]*string{}, References: map[string]*records.RecordReference{}}
+	for name, value := range raw {
+		nav, isBinding := strings.CutSuffix(name, "@odata.bind")
+		if !isBinding {
+			out.Fields[name] = value
+			continue
+		}
+		if _, conflict := raw[nav]; conflict || value == nil || len(out.References) >= records.MaxReferenceChanges {
+			return records.RecordUpdate{}, false
+		}
+		ref := parseBindReference(r, *value)
+		if ref == nil {
+			return records.RecordUpdate{}, false
+		}
+		out.References[nav] = ref
+	}
+	return out, true
+}
+
 func parseCustomWrite(w http.ResponseWriter, r *http.Request, allowEmpty bool) (map[string]*string, bool) {
+	return parseCustomObject(w, r, allowEmpty, false)
+}
+
+func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty, allowBindings bool) (map[string]*string, bool) {
 	if len(r.Header.Values("Content-Type")) != 1 {
 		return nil, false
 	}
@@ -574,7 +602,9 @@ func parseCustomWrite(w http.ResponseWriter, r *http.Request, allowEmpty bool) (
 	for d.More() {
 		token, err := d.Token()
 		field, ok := token.(string)
-		if err != nil || !ok || !customProperty.MatchString(field) {
+		nav, isBinding := strings.CutSuffix(field, "@odata.bind")
+		if err != nil || !ok || (!customProperty.MatchString(field) &&
+			!(allowBindings && isBinding && customNavigationName.MatchString(nav))) {
 			return nil, false
 		}
 		if _, exists := out[field]; exists {

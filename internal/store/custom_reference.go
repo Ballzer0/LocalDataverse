@@ -14,36 +14,32 @@ import (
 var _ records.CustomReferenceWriter = (*Store)(nil)
 
 func (s *Store) SetCustomReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, ref *records.RecordReference) error {
-	if !validCustomGUID(id) || (ref != nil && !validCustomGUID(ref.ID)) {
-		return records.ErrInvalidUpdate
-	}
-	for attempt := 0; ; attempt++ {
-		err := s.setCustomReference(ctx, p, entitySet, id, navigation, ref)
-		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
-			return err
-		}
-	}
+	return s.UpdateCustomRecord(ctx, p, entitySet, id, records.RecordUpdate{
+		References: map[string]*records.RecordReference{navigation: ref},
+	}, nil)
 }
 
-func (s *Store) setCustomReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, ref *records.RecordReference) error {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	source, err := loadCustomRoute(ctx, tx, p, entitySet, "write")
-	if err != nil {
-		return err
+type preparedReference struct {
+	field  customWriteField
+	target customRoute
+}
+
+// Prepare all reference mutations before inspecting any target record.
+// The update transaction owns the source route and its write authorization.
+func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, entitySet, navigation string, ref *records.RecordReference) (preparedReference, error) {
+	var out preparedReference
+	if ref != nil && !validCustomGUID(ref.ID) {
+		return out, records.ErrInvalidUpdate
 	}
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
-		return err
+		return out, err
 	}
 	if lookup.reverse || !lookup.writable {
-		return records.ErrNotFound
+		return out, records.ErrNotFound
 	}
 	if ref != nil && ref.EntitySet != lookup.targetSet {
-		return records.ErrInvalidUpdate
+		return out, records.ErrInvalidUpdate
 	}
 	// Organization-owned routes only. Require independent grants on both
 	// ends and both read/write grants for secured lookup fields. Check all
@@ -54,45 +50,42 @@ func (s *Store) setCustomReference(ctx context.Context, p security.Principal, en
 		!security.Can(p, lookup.targetSet, "appendto", scope) ||
 		!security.CanField(p, entitySet, lookup.column, "read", lookup.secured) ||
 		!security.CanField(p, entitySet, lookup.column, "write", lookup.secured) {
-		return records.ErrForbidden
+		return out, records.ErrForbidden
 	}
 	target, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "read")
 	if err != nil {
-		return err
-	}
-	if err := validateCustomPrimary(ctx, tx, source); err != nil {
-		return err
+		return out, err
 	}
 	if err := validateCustomPrimary(ctx, tx, target); err != nil {
-		return err
+		return out, err
 	}
 	if lookup.column == source.primary {
-		return fmt.Errorf("invalid reference lookup key")
+		return out, fmt.Errorf("invalid reference lookup key")
 	}
 	if err := validateReferenceForeignKey(ctx, tx, source, lookup, target); err != nil {
-		return err
+		return out, err
 	}
 	var value *string
 	if ref != nil {
-		// Lock only the authorized target's primary key until commit.
-		// The physical FK additionally protects consistency against other writers.
-		relation := pgx.Identifier{"record_data", target.relation}.Sanitize()
-		key := pgx.Identifier{target.primary}.Sanitize()
-		var exists int
-		err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid FOR KEY SHARE", ref.ID).Scan(&exists)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return records.ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
 		value = &ref.ID
 	}
-	fields := []customWriteField{{column: pgx.Identifier{lookup.column}.Sanitize(), cast: "::uuid", value: value}}
-	if err := updateCustomFields(ctx, tx, source, id, fields); err != nil {
-		return err
+	return preparedReference{field: customWriteField{column: pgx.Identifier{lookup.column}.Sanitize(), cast: "::uuid", value: value}, target: target}, nil
+}
+
+func (r preparedReference) lockTarget(ctx context.Context, tx pgx.Tx) error {
+	if r.field.value == nil {
+		return nil
 	}
-	return tx.Commit(ctx)
+	// Lock only the authorized target's primary key until commit.
+	// The physical FK additionally protects consistency against other writers.
+	relation := pgx.Identifier{"record_data", r.target.relation}.Sanitize()
+	key := pgx.Identifier{r.target.primary}.Sanitize()
+	var exists int
+	err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid FOR KEY SHARE", *r.field.value).Scan(&exists)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return records.ErrNotFound
+	}
+	return err
 }
 
 // Relationship metadata alone cannot authorize a write to arbitrary storage.

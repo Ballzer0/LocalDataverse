@@ -39,8 +39,17 @@ type CustomDeleter interface {
 // CustomUpdater updates one existing record, never creating a replacement.
 // A non-nil version requires an exact match inside the write transaction.
 type CustomUpdater interface {
-	UpdateCustomRecord(context.Context, security.Principal, string, string, map[string]*string, *string) error
+	UpdateCustomRecord(context.Context, security.Principal, string, string, RecordUpdate, *string) error
 }
+
+// RecordUpdate contains structural field values and parsed lookup changes.
+// A nil reference clears that lookup. The transport never supplies SQL names.
+type RecordUpdate struct {
+	Fields     map[string]*string
+	References map[string]*RecordReference
+}
+
+const MaxReferenceChanges = 8
 
 // CustomCreator inserts one record and returns its persisted GUID.
 type CustomCreator interface {
