@@ -94,6 +94,16 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 	if err != nil {
 		return records.RecordPage{}, err
 	}
+	// A row token cannot reflect changes in field security. Even when
+	// authorized now, a selected secured field can change visibility without
+	// updating this row. Always return the current projection for such reads.
+	versionSufficient := route.versioned
+	for _, c := range columns {
+		if c.secured && (selected == nil || selected[c.name]) {
+			versionSufficient = false
+			break
+		}
+	}
 	// The relation and every column come exclusively from the migration-owned
 	// catalog, are checked and quoted, and are independent of request input.
 	keyColumn := pgx.Identifier{primary}.Sanitize()
@@ -179,7 +189,7 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 		for i, name := range names {
 			out[name] = values[i]
 		}
-		return records.Record{Values: out, Version: version}, nil
+		return records.Record{Values: out, Version: version, VersionSufficient: version != "" && versionSufficient}, nil
 	}
 	var result []records.Record
 	if id != "" {

@@ -78,6 +78,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		problem(w, 400, "Unsupported or invalid custom record query.")
 		return
 	}
+	version := weakHeaderVersion(r, "If-None-Match")
 	contextURL := "$metadata#" + entitySet
 	var payload any
 	var err error
@@ -111,6 +112,11 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		var row records.ExpandedRecord
 		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, expansions, size)
 		if err == nil {
+			// A parent version says nothing about expanded records.
+			if version != nil && row.Record.Version == "" {
+				operationProblem(w, records.ErrVersionUnsupported)
+				return
+			}
 			result := make(map[string]any, len(row.Record.Values)+2+len(row.Related))
 			for field, value := range customRecordPayload(row.Record) {
 				result[field] = value
@@ -146,8 +152,17 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			contextURL += "/$entity"
 			data := customRecordPayload(row)
 			data["@odata.context"] = &contextURL
+			if version != nil && row.Version == "" {
+				operationProblem(w, records.ErrVersionUnsupported)
+				return
+			}
 			if row.Version != "" {
 				w.Header().Set("ETag", weakRecordETag(row.Version))
+				if version != nil && row.Version == *version && row.VersionSufficient &&
+					!prefersAnnotations(r) {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
 			}
 			payload = data
 		}
@@ -429,7 +444,11 @@ func (s *server) deleteCustomRecord(w http.ResponseWriter, r *http.Request, p se
 var weakVersion = regexp.MustCompile(`^W/"([!#-~]*)"$`)
 
 func concreteVersion(r *http.Request) *string {
-	v := r.Header.Values("If-Match")
+	return weakHeaderVersion(r, "If-Match")
+}
+
+func weakHeaderVersion(r *http.Request, header string) *string {
+	v := r.Header.Values(header)
 	if len(v) != 1 {
 		return nil
 	}
@@ -455,6 +474,30 @@ func isCustomWriteCondition(r *http.Request, path, header string) bool {
 	return r.Method == http.MethodPatch &&
 		(wildcardCondition(r, header) || (header == "If-None-Match" && nullCondition(r))) &&
 		(len(r.Header.Values("If-Match"))+len(r.Header.Values("If-None-Match")) == 1)
+}
+
+// Conditional retrieval is scoped to direct keyed custom reads. A null
+// header is a Dataverse cache-bypass convention, not a version condition.
+func isCustomReadCondition(r *http.Request, path, header string) bool {
+	if r.Method != http.MethodGet || header != "If-None-Match" ||
+		len(r.Header.Values("If-Match")) != 0 {
+		return false
+	}
+	key := customKeyedPath.FindStringSubmatch(path)
+	return key != nil && key[1] != entity && guid.MatchString(key[2]) &&
+		(weakHeaderVersion(r, header) != nil || nullCondition(r))
+}
+
+func prefersAnnotations(r *http.Request) bool {
+	for _, header := range r.Header.Values("Prefer") {
+		for _, pref := range strings.Split(header, ",") {
+			name, _, _ := strings.Cut(pref, "=")
+			if strings.EqualFold(strings.TrimSpace(name), "odata.include-annotations") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func wildcardCondition(r *http.Request, header string) bool {

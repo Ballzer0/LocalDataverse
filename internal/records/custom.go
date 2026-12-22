@@ -91,6 +91,9 @@ type ComparisonFilter struct {
 type Record struct {
 	Values  map[string]*string
 	Version string
+	// VersionSufficient is false unless the row version can validate the
+	// selected representation independently of secured-field grants.
+	VersionSufficient bool
 }
 
 type RecordPage struct {

@@ -1877,6 +1877,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if h.Get("ETag") != "" || strings.Contains(raw, `"@odata.etag"`) {
 		t.Fatal("non-versioned route emitted an ETag")
 	}
+	retrieveIfChanged := func(path, token, tag string, want int, prefer ...string) (http.Header, string) {
+		t.Helper()
+		return requestWithHeaders("GET", path, token, "", want, http.Header{"If-None-Match": {tag}}, prefer...)
+	}
+	retrieveIfChanged(customRecordPath, "reader", `W/"foreign"`, 501)
+	retrieveIfChanged(customRecordPath, "reader", "null", 200)
+	retrieveIfChanged(customRecordPath, "unknown", `W/"foreign"`, 403)
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET emit_version=true WHERE table_id=$1`, routeTableID); err != nil {
 		t.Fatal(err)
 	}
@@ -1918,6 +1925,59 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if tagOf(raw) != oldTag {
 		t.Fatal("version changed between projections")
 	}
+	publicProjection := customRecordPath + "?$select=title"
+	h, raw = retrieveIfChanged(publicProjection, "reader", oldTag, 304)
+	if raw != "" || h.Get("ETag") != oldTag || h.Get("Cache-Control") != "no-store" {
+		t.Fatalf("invalid not-modified response: %v %q", h, raw)
+	}
+	_, raw = retrieveIfChanged(publicProjection, "reader", `W/"foreign"`, 200)
+	if tagOf(raw) != oldTag {
+		t.Fatal("foreign version changed the current token")
+	}
+	retrieveIfChanged(publicProjection, "reader", "null", 200)
+	retrieveIfChanged(publicProjection, "reader", oldTag, 200, `odata.include-annotations="*"`)
+	retrieveIfChanged(publicProjection, "reader", oldTag, 200, "odata.maxpagesize=2", `ODATA.INCLUDE-ANNOTATIONS="*"`)
+	retrieveIfChanged(publicProjection, "unknown", oldTag, 403)
+	retrieveIfChanged(customRecordPath+"?$select=not_a_field", "reader", oldTag, 400)
+	retrieveIfChanged(customCollection+"(00000000-0000-0000-0000-000000000000)", "admin", oldTag, 404)
+	retrieveIfChanged(customCollection, "reader", oldTag, 501)
+	retrieveIfChanged(navigationPath, "reader", oldTag, 501)
+	for _, headers := range []http.Header{
+		{"If-None-Match": {oldTag, oldTag}},
+		{"If-None-Match": {oldTag + ", " + oldTag}},
+		{"If-None-Match": {strings.TrimPrefix(oldTag, "W/")}},
+		{"If-None-Match": {"*"}},
+		{"If-None-Match": {oldTag}, "If-Match": {"*"}},
+		{"If-None-Match": {oldTag}, "If-Modified-Since": {"Wed, 21 Oct 2015 07:28:00 GMT"}},
+	} {
+		requestWithHeaders("GET", publicProjection, "reader", "", 501, headers)
+	}
+	// A secured projection cannot be validated by the row version, even
+	// while the caller has the field grant. A grant can change independently.
+	protectedProjection := customRecordPath + "?$select=title,private"
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','private','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = retrieveIfChanged(protectedProjection, "reader", oldTag, 200)
+	if tagOf(raw) != oldTag || !strings.Contains(raw, `"private":`) {
+		t.Fatalf("granted projection was not returned: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, projection := range []string{protectedProjection, customRecordPath} {
+		_, raw = retrieveIfChanged(projection, "reader", oldTag, 200)
+		if tagOf(raw) != oldTag || strings.Contains(raw, `"private":`) {
+			t.Fatalf("revoked projection returned a protected field: %s", raw)
+		}
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	retrieveIfChanged(publicProjection, "reader", oldTag, 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','read','global')`, role); err != nil {
+		t.Fatal(err)
+	}
 	request("GET", customRecordPath+"?$select=_ldv_version", "admin", "", 400)
 	patch(customRecordPath, "admin", `{"_ldv_version":"`+navRecordID+`"}`, 400)
 	_, raw = request("GET", navigationPath, "reader", "", 200)
@@ -1929,6 +1989,15 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(raw), &versionedExpansion); err != nil || versionedExpansion.Tag != oldTag || versionedExpansion.Parent["@odata.etag"] != parentTag {
 		t.Fatalf("expanded versions do not match their records: %s", raw)
+	}
+	retrieveIfChanged(expandPath, "reader", oldTag, 200)
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.navigation_parents SET title='Changed related row' WHERE id=$1`, navRecordID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = retrieveIfChanged(expandPath, "reader", oldTag, 200)
+	if err := json.Unmarshal([]byte(raw), &versionedExpansion); err != nil || versionedExpansion.Tag != oldTag ||
+		versionedExpansion.Parent["title"] != "Changed related row" || versionedExpansion.Parent["@odata.etag"] == parentTag {
+		t.Fatalf("expanded related update was not returned: %s", raw)
 	}
 	_, raw = request("GET", reversePath+"?$select=id&$filter="+url.QueryEscape("id eq "+routeRowID), "reader", "", 200)
 	versionedRows, _ := readPage(raw)
@@ -1942,6 +2011,10 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	newTag := tagOf(raw)
 	if newTag == oldTag || strings.Contains(raw, "changed by authorized writer") {
 		t.Fatalf("version did not rotate or write leaked: %s", raw)
+	}
+	_, raw = retrieveIfChanged(publicProjection, "reader", oldTag, 200)
+	if tagOf(raw) != newTag || strings.Contains(raw, "changed by authorized writer") {
+		t.Fatalf("stale conditional read did not return the current authorized projection: %s", raw)
 	}
 	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title=title WHERE id=$1`, routeRowID); err != nil {
 		t.Fatal(err)
@@ -2073,6 +2146,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	patch(customRecordPath, "admin", `{"title":"invalid version configuration"}`, 500)
 	conditionalWrite("PATCH", customRecordPath, "admin", `{"title":"invalid version configuration"}`, newTag, 500)
 	conditionalWrite("DELETE", customRecordPath, "admin", "", newTag, 500)
+	retrieveIfChanged(publicProjection, "admin", newTag, 500)
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ENABLE TRIGGER ldv_version`); err != nil {
 		t.Fatal(err)
 	}
