@@ -2408,7 +2408,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	bind("admin", `{`+binding("notANavigation", targetKey(replacementParent))+`}`, 404)
 	request("PATCH", customRecordPath, "admin", newBinding, 400) // no implicit binding upsert
-	request("POST", customCollection, "admin", newBinding, 400)
+	request("POST", customCollection, "admin", newBinding, 404)
 	requestWithHeaders("PATCH", strings.Replace(customRecordPath, routeRowID, missingTarget, 1), "admin", newBinding, 404, bindHeaders)
 	if bindingRead() != initialBinding {
 		t.Fatal("failed bindings changed fields, relationship or version")
@@ -2516,6 +2516,94 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	bind("admin", "{"+strings.Join(tooMany, ",")+"}", 400)
 	if bindingRead() != beforeLimit {
 		t.Fatal("reference-count limit modified the source")
+	}
+
+	// Creation has its own relationship opt-in and field operation. An
+	// existing row must not change on POST conflict or create-only PATCH.
+	const boundID = "8ad59315-2e81-45fa-9731-832838dc060c"
+	const conditionalBoundID = "8ad59315-2e81-45fa-9731-832838dc060d"
+	boundURL := customCollection + "(" + boundID + ")"
+	conditionalBoundURL := customCollection + "(" + conditionalBoundID + ")"
+	withID := func(body, key string) string { return strings.TrimSuffix(body, "}") + `,"id":"` + key + `"}` }
+	createBinding := func(token, body string, want int) {
+		t.Helper()
+		request("POST", customCollection, token, withID(body, boundID), want)
+		conditionalPatch(conditionalBoundURL, token, body, want)
+	}
+	createBinding("admin", newBinding, 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_create=true WHERE id=ANY($1::uuid[])`, []string{navRelationshipID, alternateRelID}); err != nil {
+		t.Fatal(err)
+	}
+	createBinding("reader", newBinding, 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','create'),($1,'fixture_records','alternate_lookup','create')`, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, revoked := range []struct{ entity, operation string }{
+		{"fixture_records", "create"}, {"fixture_records", "read"}, {"fixture_records", "append"},
+		{"navigation_parents", "read"}, {"navigation_parents", "appendto"},
+	} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+		createBinding("reader", newBinding, 403)
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,$3,'global')`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='create'`, role); err != nil {
+		t.Fatal(err)
+	}
+	createBinding("reader", `{`+binding("alternateAccount", targetKey(missingTarget))+`,`+binding("parentAccount", targetKey(replacementParent))+`}`, 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','create')`, role); err != nil {
+		t.Fatal(err)
+	}
+	createBinding("reader", `{`+binding("alternateAccount", targetKey(missingTarget))+`,`+binding("parentAccount", targetKey(replacementParent))+`}`, 404)
+	for _, bad := range []string{
+		`{"parentAccount@odata.bind":null}`, `{"parentAccount":null}`, `{"parentAccount@odata.bind":[]}`,
+		`{` + binding("parentAccount", "https://example.invalid"+base+targetKey(replacementParent)) + `}`,
+		`{` + binding("parentAccount", targetKey(replacementParent)) + `,"parent_lookup":null}`,
+	} {
+		createBinding("admin", bad, 400)
+	}
+	request("GET", boundURL, "admin", "", 404)
+	request("GET", conditionalBoundURL, "admin", "", 404)
+	// A binding on create never needs the source write grant or reference
+	// update opt-in; those are independent capabilities.
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='write'`, role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field IN ('parent_lookup','alternate_lookup') AND operation='write'`, role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=false WHERE id=ANY($1::uuid[])`, []string{navRelationshipID, alternateRelID}); err != nil {
+		t.Fatal(err)
+	}
+	h, raw = request("POST", customCollection, "reader", withID(newBinding, boundID), 204)
+	if h.Get("OData-EntityId") != boundURL || raw != "" {
+		t.Fatalf("created bound row response: %v %q", h, raw)
+	}
+	conditionalPatch(conditionalBoundURL, "reader", newBinding, 204)
+	request("POST", customCollection, "reader", withID(restoreTarget, boundID), 409)
+	conditionalPatch(conditionalBoundURL, "reader", restoreTarget, 412)
+	for _, key := range []string{boundID, conditionalBoundID} {
+		var actual bindingState
+		if err := fixtures.QueryRow(ctx, `SELECT title,parent_lookup::text,alternate_lookup::text,_ldv_version::text FROM record_data.fixture_records WHERE id=$1`, key).Scan(&actual.title, &actual.parent, &actual.alternate, &actual.version); err != nil {
+			t.Fatal(err)
+		}
+		if actual.title != "Atomic binding" || actual.parent != replacementParent || actual.alternate != replacementParent || actual.version == "" {
+			t.Fatalf("created binding mismatch: %+v", actual)
+		}
+		request("GET", customCollection+"("+key+")/parentAccount", "reader", "", 200)
+		request("DELETE", customCollection+"("+key+")", "admin", "", 204)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','write','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','write'),($1,'fixture_records','alternate_lookup','write')`, role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=ANY($1::uuid[])`, []string{navRelationshipID, alternateRelID}); err != nil {
+		t.Fatal(err)
 	}
 
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {

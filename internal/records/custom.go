@@ -42,7 +42,7 @@ type CustomUpdater interface {
 	UpdateCustomRecord(context.Context, security.Principal, string, string, RecordUpdate, *string) error
 }
 
-// RecordUpdate contains structural field values and parsed lookup changes.
+// RecordUpdate contains structural field values and parsed lookup changes for a mutation.
 // A nil reference clears that lookup. The transport never supplies SQL names.
 type RecordUpdate struct {
 	Fields     map[string]*string
@@ -53,13 +53,13 @@ const MaxReferenceChanges = 8
 
 // CustomCreator inserts one record and returns its persisted GUID.
 type CustomCreator interface {
-	CreateCustomRecord(context.Context, security.Principal, string, map[string]*string) (string, error)
+	CreateCustomRecord(context.Context, security.Principal, string, RecordUpdate) (string, error)
 }
 
 // CustomConditionalCreator inserts at a caller-specified URL key only
 // when absent. An existing key returns ErrRecordExists without modifying it.
 type CustomConditionalCreator interface {
-	CreateCustomRecordIfAbsent(context.Context, security.Principal, string, string, map[string]*string) (string, error)
+	CreateCustomRecordIfAbsent(context.Context, security.Principal, string, string, RecordUpdate) (string, error)
 }
 
 // CustomUpserter performs an insert or update at a GUID in one transaction.

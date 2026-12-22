@@ -67,31 +67,31 @@ type preparedReference struct {
 }
 
 // Prepare all reference mutations before inspecting any target record.
-// The update transaction owns the source route and its write authorization.
-func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, entitySet, navigation string, ref *records.RecordReference) (preparedReference, error) {
+// The mutation transaction owns the source route and operation authorization.
+func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, entitySet, navigation, op string, ref *records.RecordReference) (preparedReference, error) {
 	var out preparedReference
-	if ref != nil && !validCustomGUID(ref.ID) {
+	if (op == "create" && ref == nil) || (ref != nil && !validCustomGUID(ref.ID)) {
 		return out, records.ErrInvalidUpdate
 	}
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
 		return out, err
 	}
-	if lookup.reverse || !lookup.writable {
+	if lookup.reverse || (op == "write" && !lookup.writable) || (op == "create" && !lookup.creatable) || (op != "write" && op != "create") {
 		return out, records.ErrNotFound
 	}
 	if ref != nil && ref.EntitySet != lookup.targetSet {
 		return out, records.ErrInvalidUpdate
 	}
 	// Organization-owned routes only. Require independent grants on both
-	// ends and both read/write grants for secured lookup fields. Check all
+	// ends and both read and mutation grants for secured lookup fields. Check all
 	// permission gates before inspecting any record or locking target rows.
 	scope := security.Record{OrganizationOwned: true}
 	if !security.Can(p, entitySet, "read", scope) ||
 		!security.Can(p, entitySet, "append", scope) ||
 		!security.Can(p, lookup.targetSet, "appendto", scope) ||
 		!security.CanField(p, entitySet, lookup.column, "read", lookup.secured) ||
-		!security.CanField(p, entitySet, lookup.column, "write", lookup.secured) {
+		!security.CanField(p, entitySet, lookup.column, op, lookup.secured) {
 		return out, records.ErrForbidden
 	}
 	target, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "read")

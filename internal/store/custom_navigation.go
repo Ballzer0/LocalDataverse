@@ -15,8 +15,8 @@ var _ records.CustomNavigator = (*Store)(nil)
 var _ records.CustomExpander = (*Store)(nil)
 
 type lookupRoute struct {
-	column, targetSet          string
-	secured, reverse, writable bool
+	column, targetSet                     string
+	secured, reverse, writable, creatable bool
 }
 
 // The route and its CSDL declaration share these eligibility rules. The
@@ -24,15 +24,15 @@ type lookupRoute struct {
 // neither may claim the ambiguous path.
 const lookupMappings = `WITH ordinary AS (
 	SELECT a.table_id,a.logical_name,a.is_secured,r.referenced_table_id,
-		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write
+		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write,r.allow_reference_create
 	FROM catalog_one_to_many_relationships r JOIN catalog_attributes a ON a.id=r.referencing_attribute_id
 	WHERE (r.allow_record_navigation OR r.allow_reverse_navigation) AND a.attribute_type='Lookup' AND NOT a.is_primary_id
 	  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
 ), directions AS (
 	SELECT table_id AS source_id,referenced_table_id AS target_id,logical_name,is_secured,
-		referencing_navigation AS navigation,false AS reverse,allow_reference_write AS writable FROM ordinary WHERE allow_record_navigation
+		referencing_navigation AS navigation,false AS reverse,allow_reference_write AS writable,allow_reference_create AS creatable FROM ordinary WHERE allow_record_navigation
 	UNION ALL
-	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false
+	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false
 		FROM ordinary WHERE allow_reverse_navigation
 ), candidates AS (
 	SELECT d.*,t.entity_set_name AS target_set,count(*) OVER (PARTITION BY d.source_id,d.navigation) AS matches
@@ -43,13 +43,13 @@ const lookupMappings = `WITH ordinary AS (
 `
 
 func loadLookupRoute(ctx context.Context, tx pgx.Tx, tableID, navigation string) (lookupRoute, error) {
-	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse,writable
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse,writable,creatable
 		FROM candidates WHERE source_id=$1::uuid AND navigation=$2 AND matches=1`, tableID, navigation)
 	if err != nil {
 		return lookupRoute{}, err
 	}
 	result, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (l lookupRoute, e error) {
-		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse, &l.writable)
+		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse, &l.writable, &l.creatable)
 		return
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

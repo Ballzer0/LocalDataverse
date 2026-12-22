@@ -55,25 +55,9 @@ func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, en
 	if err != nil {
 		return err
 	}
-	// Resolve all lookup permissions and catalog mappings before reading a
-	// target or the source version. Combine scalar and lookup assignments
-	// in a single UPDATE; any failed grant or target aborts every change.
-	columns := make(map[string]bool, len(fields)+len(changes.References))
-	for _, field := range fields {
-		columns[field.column] = true
-	}
-	references := make([]preparedReference, 0, len(changes.References))
-	for _, nav := range slices.Sorted(maps.Keys(changes.References)) {
-		ref, err := prepareCustomReference(ctx, tx, p, route, entitySet, nav, changes.References[nav])
-		if err != nil {
-			return err
-		}
-		if columns[ref.field.column] {
-			return records.ErrInvalidUpdate
-		}
-		columns[ref.field.column] = true
-		references = append(references, ref)
-		fields = append(fields, ref.field)
+	fields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "write", fields, changes)
+	if err != nil {
+		return err
 	}
 	if err := requireCustomVersion(ctx, tx, route, id, version); err != nil {
 		return err
@@ -87,6 +71,33 @@ func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, en
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func prepareCustomChanges(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, fields []customWriteField, changes records.RecordUpdate) ([]customWriteField, []preparedReference, error) {
+	if len(changes.References) > records.MaxReferenceChanges {
+		return nil, nil, records.ErrInvalidUpdate
+	}
+	// Resolve all lookup permissions and catalog mappings before reading a
+	// target or the source version. Combine scalar and lookup assignments
+	// in one SQL mutation; any failed grant or target aborts every change.
+	columns := make(map[string]bool, len(fields)+len(changes.References))
+	for _, field := range fields {
+		columns[field.column] = true
+	}
+	references := make([]preparedReference, 0, len(changes.References))
+	for _, nav := range slices.Sorted(maps.Keys(changes.References)) {
+		ref, err := prepareCustomReference(ctx, tx, p, route, entitySet, nav, op, changes.References[nav])
+		if err != nil {
+			return nil, nil, err
+		}
+		if columns[ref.field.column] {
+			return nil, nil, records.ErrInvalidUpdate
+		}
+		columns[ref.field.column] = true
+		references = append(references, ref)
+		fields = append(fields, ref.field)
+	}
+	return fields, references, nil
 }
 
 func updateCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, id string, fields []customWriteField) error {
@@ -212,18 +223,22 @@ var (
 	_ records.CustomUpserter           = (*Store)(nil)
 )
 
-func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, entitySet string, values map[string]*string) (string, error) {
-	return s.insertCustomRecord(ctx, p, entitySet, "", values)
+func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, entitySet string, changes records.RecordUpdate) (string, error) {
+	return s.retryCustomInsert(ctx, p, entitySet, "", changes)
 }
 
-func (s *Store) CreateCustomRecordIfAbsent(ctx context.Context, p security.Principal, entitySet, key string, values map[string]*string) (string, error) {
+func (s *Store) CreateCustomRecordIfAbsent(ctx context.Context, p security.Principal, entitySet, key string, changes records.RecordUpdate) (string, error) {
 	if !validCustomGUID(key) {
 		return "", records.ErrInvalidUpdate
 	}
+	return s.retryCustomInsert(ctx, p, entitySet, key, changes)
+}
+
+func (s *Store) retryCustomInsert(ctx context.Context, p security.Principal, entitySet, key string, changes records.RecordUpdate) (string, error) {
 	// A concurrent INSERT can invalidate a repeatable-read snapshot. Retry
 	// the whole transaction so the route and field checks run again too.
 	for attempt := 0; ; attempt++ {
-		id, err := s.insertCustomRecord(ctx, p, entitySet, key, values)
+		id, err := s.insertCustomRecord(ctx, p, entitySet, key, changes)
 		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
 			return id, err
 		}
@@ -311,7 +326,8 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 	return id, nil
 }
 
-func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, entitySet, urlKey string, values map[string]*string) (string, error) {
+func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, entitySet, urlKey string, changes records.RecordUpdate) (string, error) {
+	values := changes.Fields
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return "", err
@@ -340,6 +356,15 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
 	if err != nil {
 		return "", err
+	}
+	fields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "create", fields, changes)
+	if err != nil {
+		return "", err
+	}
+	for _, ref := range references {
+		if err := ref.lockTarget(ctx, tx); err != nil {
+			return "", err
+		}
 	}
 	created, err := insertCustomFields(ctx, tx, route, suppliedID, urlKey != "", fields)
 	if err != nil {
