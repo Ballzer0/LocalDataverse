@@ -44,6 +44,10 @@ func problem(w http.ResponseWriter, status int, msg string) {
 }
 func operationProblem(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, records.ErrVersionMismatch):
+		problem(w, http.StatusPreconditionFailed, "The record version does not match.")
+	case errors.Is(err, records.ErrVersionUnsupported):
+		problem(w, http.StatusNotImplemented, "Record version preconditions are not enabled.")
 	case errors.Is(err, records.ErrRecordExists):
 		problem(w, http.StatusPreconditionFailed, "A record with the supplied key already exists.")
 	case errors.Is(err, records.ErrCreateConflict):
@@ -94,8 +98,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, base)
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
 		if len(r.Header.Values(k)) > 0 {
-			if (k == "If-Match" && isCustomConditionalPatch(r, path, "If-Match")) ||
-				(k == "If-None-Match" && isCustomConditionalPatch(r, path, "If-None-Match")) {
+			if isCustomWriteCondition(r, path, k) {
 				continue
 			}
 			problem(w, 501, "Conditional requests are not implemented.")

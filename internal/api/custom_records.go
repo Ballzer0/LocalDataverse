@@ -416,19 +416,43 @@ func (s *server) deleteCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 400, "Delete takes no query options or request body.")
 		return
 	}
-	if err := deleter.DeleteCustomRecord(r.Context(), p, entitySet, id); err != nil {
+	if err := deleter.DeleteCustomRecord(r.Context(), p, entitySet, id, concreteVersion(r)); err != nil {
 		operationProblem(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func isCustomConditionalPatch(r *http.Request, path, header string) bool {
-	if r.Method != http.MethodPatch {
+// A single weak opaque ETag is compared literally; never interpret it as a
+// timestamp, counter or UUID supplied by the client. Strong tags and lists
+// are outside this subset. Dataverse examples also send If-None-Match: null.
+var weakVersion = regexp.MustCompile(`^W/"([!#-~]*)"$`)
+
+func concreteVersion(r *http.Request) *string {
+	v := r.Header.Values("If-Match")
+	if len(v) != 1 {
+		return nil
+	}
+	match := weakVersion.FindStringSubmatch(strings.TrimSpace(v[0]))
+	if match == nil {
+		return nil
+	}
+	return &match[1]
+}
+
+func isCustomWriteCondition(r *http.Request, path, header string) bool {
+	if header != "If-Match" && header != "If-None-Match" {
 		return false
 	}
 	key := customKeyedPath.FindStringSubmatch(path)
-	return key != nil && key[1] != entity && guid.MatchString(key[2]) &&
+	if key == nil || key[1] == entity || !guid.MatchString(key[2]) {
+		return false
+	}
+	if (r.Method == http.MethodPatch || r.Method == http.MethodDelete) &&
+		concreteVersion(r) != nil && (len(r.Header.Values("If-None-Match")) == 0 || nullCondition(r)) {
+		return header == "If-Match" || header == "If-None-Match"
+	}
+	return r.Method == http.MethodPatch &&
 		(wildcardCondition(r, header) || (header == "If-None-Match" && nullCondition(r))) &&
 		(len(r.Header.Values("If-Match"))+len(r.Header.Values("If-None-Match")) == 1)
 }
@@ -448,7 +472,8 @@ func nullCondition(r *http.Request) bool {
 func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string) {
 	updater, ok := s.records.(records.CustomUpdater)
 	upserter, canUpsert := s.records.(records.CustomUpserter)
-	updateOnly := wildcardCondition(r, "If-Match")
+	version := concreteVersion(r)
+	updateOnly := wildcardCondition(r, "If-Match") || version != nil
 	if id == "" || (updateOnly && !ok) || (!updateOnly && !canUpsert) {
 		problem(w, 404, "Resource not found.")
 		return
@@ -467,7 +492,7 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		return
 	}
 	if updateOnly {
-		if err := updater.UpdateCustomRecord(r.Context(), p, entitySet, id, changes); err != nil {
+		if err := updater.UpdateCustomRecord(r.Context(), p, entitySet, id, changes, version); err != nil {
 			operationProblem(w, err)
 			return
 		}

@@ -272,7 +272,16 @@ func validateVersionedRoute(ctx context.Context, tx pgx.Tx, route customRoute) e
 	return nil
 }
 
-func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string) error {
+func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, version *string) error {
+	for attempt := 0; ; attempt++ {
+		err := s.deleteCustomRecord(ctx, p, entitySet, id, version)
+		if version == nil || attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
+			return err
+		}
+	}
+}
+
+func (s *Store) deleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, version *string) error {
 	if id == "" {
 		return records.ErrNotFound
 	}
@@ -285,15 +294,11 @@ func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, en
 	if err != nil {
 		return err
 	}
-	var key customColumn
-	err = tx.QueryRow(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
-	WHERE table_id=$1::uuid AND logical_name=$2`, route.tableID, route.primary).
-		Scan(&key.name, &key.kind, &key.secured, &key.primary)
-	if err != nil {
+	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return err
 	}
-	if !key.validPrimary() {
-		return fmt.Errorf("invalid custom record primary key")
+	if err := requireCustomVersion(ctx, tx, route, id, version); err != nil {
+		return err
 	}
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	column := pgx.Identifier{route.primary}.Sanitize()
@@ -309,6 +314,32 @@ func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, en
 	default:
 		return fmt.Errorf("custom record deletion did not affect exactly one row")
 	}
+}
+
+// Check only after the operation and all supplied fields are authorized.
+// Hold the row lock until the mutation commits; concurrent changes invalidate
+// the repeatable-read snapshot and are retried from the permission checks.
+func requireCustomVersion(ctx context.Context, tx pgx.Tx, route customRoute, id string, version *string) error {
+	if version == nil {
+		return nil
+	}
+	if !route.versioned {
+		return records.ErrVersionUnsupported
+	}
+	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
+	column := pgx.Identifier{route.primary}.Sanitize()
+	var current string
+	err := tx.QueryRow(ctx, "SELECT _ldv_version::text FROM "+relation+" WHERE "+column+"=$1::uuid FOR UPDATE", id).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return records.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if current != *version {
+		return records.ErrVersionMismatch
+	}
+	return nil
 }
 
 func customProjection(p security.Principal, entitySet, primary string, columns []customColumn, selected map[string]bool) ([]string, []string, error) {

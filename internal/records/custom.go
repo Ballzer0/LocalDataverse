@@ -15,6 +15,8 @@ var (
 	ErrInvalidUpdate       = errors.New("invalid record update")
 	ErrCreateConflict      = errors.New("record creation conflicts with existing data")
 	ErrRecordExists        = errors.New("record already exists")
+	ErrVersionMismatch     = errors.New("record version mismatch")
+	ErrVersionUnsupported  = errors.New("record version preconditions are unsupported")
 )
 
 const MaxCustomTop = 1000
@@ -29,13 +31,15 @@ type CustomReader interface {
 }
 
 // CustomDeleter deletes one GUID-keyed record on a migration-enabled route.
+// A non-nil version requires an exact match inside the write transaction.
 type CustomDeleter interface {
-	DeleteCustomRecord(context.Context, security.Principal, string, string) error
+	DeleteCustomRecord(context.Context, security.Principal, string, string, *string) error
 }
 
 // CustomUpdater updates one existing record, never creating a replacement.
+// A non-nil version requires an exact match inside the write transaction.
 type CustomUpdater interface {
-	UpdateCustomRecord(context.Context, security.Principal, string, string, map[string]*string) error
+	UpdateCustomRecord(context.Context, security.Principal, string, string, map[string]*string, *string) error
 }
 
 // CustomCreator inserts one record and returns its persisted GUID.

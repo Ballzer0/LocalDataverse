@@ -1021,6 +1021,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	requestWithHeaders("PATCH", customRecordPath, "admin", `{"title":"etag"}`, 501, http.Header{"If-Match": {`W/"1"`}})
 	requestWithHeaders("PATCH", customRecordPath, "admin", `{"title":"mixed"}`, 501, http.Header{"If-Match": {"*"}, "If-None-Match": {"*"}})
+	requestWithHeaders("PATCH", customRecordPath, "admin", `{"title":"invalid date condition"}`, 501, http.Header{"If-Match": {"*"}, "If-Unmodified-Since": {"*"}})
 	requestWithHeaders("PATCH", customRecordPath, "admin", `{"title":"representation"}`, 501, updateOnlyHeaders, "return=representation")
 	patch(customRecordPath, "reader", `{"title":"needs write grant"}`, 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','write','global')`, role); err != nil {
@@ -1949,23 +1950,129 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if tagOf(raw) == newTag {
 		t.Fatal("database update did not rotate the row version")
 	}
+	// Stale and foreign opaque tags do not authorize a mutation. Verify
+	// both the record values and the version stay unchanged on rejection.
+	conditionalWrite := func(method, path, token, body, tag string, want int) {
+		t.Helper()
+		requestWithHeaders(method, path, token, body, want, http.Header{"If-Match": {tag}, "If-None-Match": {"null"}})
+	}
 	h, _ = request("POST", customCollection, "admin", `{"title":"Versioned insert"}`, 204)
 	versionedURL := h.Get("OData-EntityId")
 	_, raw = request("GET", versionedURL, "admin", "", 200)
 	createdTag := tagOf(raw)
-	request("DELETE", versionedURL, "admin", "", 204)
+	conditionalWrite("PATCH", versionedURL, "unknown", `{"title":"denied"}`, createdTag, 403)
+	conditionalWrite("DELETE", versionedURL, "unknown", "", createdTag, 403)
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('write','delete')`, role); err != nil {
+		t.Fatal(err)
+	}
+	conditionalWrite("PATCH", versionedURL, "reader", `{"title":"denied"}`, createdTag, 403)
+	conditionalWrite("DELETE", versionedURL, "reader", "", `W/"stale"`, 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','write','global'),($1,'fixture_records','delete','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+	conditionalWrite("PATCH", versionedURL, "admin", `{"title":"foreign"}`, `W/"1"`, 412)
+	conditionalWrite("PATCH", versionedURL, "admin", `{"title":"foreign"}`, `W/""`, 412)
+	for _, headers := range []http.Header{
+		{"If-Match": {createdTag, createdTag}},
+		{"If-Match": {createdTag + ", " + createdTag}},
+		{"If-Match": {strings.TrimPrefix(createdTag, "W/")}},
+		{"If-Match": {createdTag}, "If-None-Match": {"*"}},
+		{"If-Match": {createdTag}, "If-Unmodified-Since": {"Wed, 21 Oct 2015 07:28:00 GMT"}},
+	} {
+		requestWithHeaders("PATCH", versionedURL, "admin", `{"title":"invalid condition"}`, 501, headers)
+		requestWithHeaders("DELETE", versionedURL, "admin", "", 501, headers)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private' AND operation='write'`, role); err != nil {
+		t.Fatal(err)
+	}
+	conditionalWrite("PATCH", versionedURL, "reader", `{"title":"denied","private":"denied"}`, createdTag, 403)
+	conditionalWrite("PATCH", versionedURL, "reader", `{"private":"denied"}`, `W/"stale"`, 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','private','write')`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", versionedURL, "admin", "", 200)
+	if tagOf(raw) != createdTag || !strings.Contains(raw, "Versioned insert") {
+		t.Fatalf("failed versioned write changed record: %s", raw)
+	}
+	// No implicit read requirement for a write-only caller.
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	conditionalWrite("PATCH", versionedURL, "reader", `{"title":"Authorized versioned write"}`, createdTag, 204)
+	request("GET", versionedURL, "reader", "", 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','read','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", versionedURL, "admin", "", 200)
+	currentTag := tagOf(raw)
+	if currentTag == createdTag || !strings.Contains(raw, "Authorized versioned write") {
+		t.Fatalf("matching ETag did not update and rotate: %s", raw)
+	}
+	conditionalWrite("PATCH", versionedURL, "admin", `{"title":"stale"}`, createdTag, 412)
+	conditionalWrite("DELETE", versionedURL, "admin", "", createdTag, 412)
+	// Competing writes using the same token: exactly one wins, even
+	// if the other request acquired an older repeatable-read snapshot.
+	writeStart := make(chan struct{})
+	writeResults := make(chan createAttempt, 2)
+	for _, body := range []string{`{"title":"First contender"}`, `{"title":"Second contender"}`} {
+		go func(body string) {
+			<-writeStart
+			req, err := http.NewRequestWithContext(ctx, "PATCH", srv.URL+versionedURL, strings.NewReader(body))
+			if err != nil {
+				writeResults <- createAttempt{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer admin")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("If-Match", currentTag)
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				writeResults <- createAttempt{err: err}
+				return
+			}
+			res.Body.Close()
+			writeResults <- createAttempt{status: res.StatusCode}
+		}(body)
+	}
+	close(writeStart)
+	writeStatuses := map[int]int{}
+	for range 2 {
+		got := <-writeResults
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		writeStatuses[got.status]++
+	}
+	if writeStatuses[204] != 1 || writeStatuses[412] != 1 {
+		t.Fatalf("expected one versioned update and one stale request: %v", writeStatuses)
+	}
+	_, raw = request("GET", versionedURL, "admin", "", 200)
+	winnerTag := tagOf(raw)
+	if winnerTag == currentTag || !strings.Contains(raw, "contender") {
+		t.Fatalf("concurrent update result: %s", raw)
+	}
+	conditionalWrite("DELETE", versionedURL, "admin", "", currentTag, 412)
+	conditionalWrite("DELETE", versionedURL, "admin", "", winnerTag, 204)
+	conditionalWrite("PATCH", versionedURL, "admin", `{"title":"must not recreate"}`, winnerTag, 404)
+	conditionalWrite("DELETE", versionedURL, "admin", "", winnerTag, 404)
+	request("GET", versionedURL, "admin", "", 404)
 	explicitKey := strings.TrimSuffix(strings.TrimPrefix(versionedURL, customCollection+"("), ")")
 	request("POST", customCollection, "admin", `{"id":"`+explicitKey+`","title":"Recreated versioned row"}`, 204)
 	_, raw = request("GET", versionedURL, "admin", "", 200)
-	if tagOf(raw) == createdTag {
+	recreatedTag := tagOf(raw)
+	if recreatedTag == winnerTag {
 		t.Fatal("recreated record reused stale version")
 	}
-	request("DELETE", versionedURL, "admin", "", 204)
+	conditionalWrite("DELETE", versionedURL, "admin", "", winnerTag, 412)
+	conditionalWrite("PATCH", versionedURL, "admin", `{"title":"stale"}`, winnerTag, 412)
+	conditionalWrite("DELETE", versionedURL, "admin", "", recreatedTag, 204)
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DISABLE TRIGGER ldv_version`); err != nil {
 		t.Fatal(err)
 	}
 	request("GET", customRecordPath, "admin", "", 500)
 	patch(customRecordPath, "admin", `{"title":"invalid version configuration"}`, 500)
+	conditionalWrite("PATCH", customRecordPath, "admin", `{"title":"invalid version configuration"}`, newTag, 500)
+	conditionalWrite("DELETE", customRecordPath, "admin", "", newTag, 500)
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ENABLE TRIGGER ldv_version`); err != nil {
 		t.Fatal(err)
 	}

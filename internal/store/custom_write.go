@@ -19,7 +19,16 @@ import (
 
 var _ records.CustomUpdater = (*Store)(nil)
 
-func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes map[string]*string) error {
+func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes map[string]*string, version *string) error {
+	for attempt := 0; ; attempt++ {
+		err := s.updateCustomRecord(ctx, p, entitySet, id, changes, version)
+		if version == nil || attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
+			return err
+		}
+	}
+}
+
+func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes map[string]*string, version *string) error {
 	if id == "" {
 		return records.ErrNotFound
 	}
@@ -40,6 +49,9 @@ func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, en
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes)
 	if err != nil {
+		return err
+	}
+	if err := requireCustomVersion(ctx, tx, route, id, version); err != nil {
 		return err
 	}
 	if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
