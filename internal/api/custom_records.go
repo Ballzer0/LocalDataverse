@@ -399,7 +399,8 @@ func isCustomConditionalPatch(r *http.Request, path, header string) bool {
 		return false
 	}
 	key := customKeyedPath.FindStringSubmatch(path)
-	return key != nil && key[1] != entity && guid.MatchString(key[2]) && wildcardCondition(r, header) &&
+	return key != nil && key[1] != entity && guid.MatchString(key[2]) &&
+		(wildcardCondition(r, header) || (header == "If-None-Match" && nullCondition(r))) &&
 		(len(r.Header.Values("If-Match"))+len(r.Header.Values("If-None-Match")) == 1)
 }
 
@@ -408,14 +409,23 @@ func wildcardCondition(r *http.Request, header string) bool {
 	return len(v) == 1 && strings.TrimSpace(v[0]) == "*"
 }
 
+// Dataverse documents If-None-Match: null in its upsert examples.
+// Other conditional values still fail closed in ServeHTTP.
+func nullCondition(r *http.Request) bool {
+	v := r.Header.Values("If-None-Match")
+	return len(v) == 1 && strings.TrimSpace(v[0]) == "null"
+}
+
 func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string) {
 	updater, ok := s.records.(records.CustomUpdater)
-	if id == "" || !ok {
+	upserter, canUpsert := s.records.(records.CustomUpserter)
+	updateOnly := wildcardCondition(r, "If-Match")
+	if id == "" || (updateOnly && !ok) || (!updateOnly && !canUpsert) {
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	if !wildcardCondition(r, "If-Match") || len(r.Header.Values("Prefer")) > 0 {
-		problem(w, 501, "Only update-only PATCH with If-Match: * and no response preferences is supported.")
+	if len(r.Header.Values("Prefer")) > 0 {
+		problem(w, 501, "Custom PATCH response preferences are not implemented.")
 		return
 	}
 	if r.URL.RawQuery != "" {
@@ -427,9 +437,18 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 400, "Expected a non-empty JSON object of string or null properties.")
 		return
 	}
-	if err := updater.UpdateCustomRecord(r.Context(), p, entitySet, id, changes); err != nil {
-		operationProblem(w, err)
-		return
+	if updateOnly {
+		if err := updater.UpdateCustomRecord(r.Context(), p, entitySet, id, changes); err != nil {
+			operationProblem(w, err)
+			return
+		}
+	} else {
+		key, err := upserter.UpsertCustomRecord(r.Context(), p, entitySet, id, changes)
+		if err != nil {
+			operationProblem(w, err)
+			return
+		}
+		w.Header().Set("OData-EntityId", base+entitySet+"("+key+")")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

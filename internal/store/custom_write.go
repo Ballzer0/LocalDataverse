@@ -42,6 +42,13 @@ func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, en
 	if err != nil {
 		return err
 	}
+	if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func updateCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, id string, fields []customWriteField) error {
 	args := []any{id}
 	assignments := make([]string, 0, len(fields))
 	for _, f := range fields {
@@ -60,7 +67,7 @@ func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, en
 	case 0:
 		return records.ErrNotFound
 	case 1:
-		return tx.Commit(ctx)
+		return nil
 	default:
 		return fmt.Errorf("custom record update did not affect exactly one row")
 	}
@@ -161,6 +168,7 @@ func customWriteError(err error) error {
 var (
 	_ records.CustomCreator            = (*Store)(nil)
 	_ records.CustomConditionalCreator = (*Store)(nil)
+	_ records.CustomUpserter           = (*Store)(nil)
 )
 
 func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, entitySet string, values map[string]*string) (string, error) {
@@ -175,11 +183,91 @@ func (s *Store) CreateCustomRecordIfAbsent(ctx context.Context, p security.Princ
 	// the whole transaction so the route and field checks run again too.
 	for attempt := 0; ; attempt++ {
 		id, err := s.insertCustomRecord(ctx, p, entitySet, key, values)
-		var dbErr *pgconn.PgError
-		if attempt == 2 || ctx.Err() != nil || !errors.As(err, &dbErr) || dbErr.Code != "40001" {
+		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
 			return id, err
 		}
 	}
+}
+
+func customSerializationFailure(err error) bool {
+	var dbErr *pgconn.PgError
+	return errors.As(err, &dbErr) && dbErr.Code == "40001"
+}
+
+func (s *Store) UpsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, values map[string]*string) (string, error) {
+	if !validCustomGUID(id) || len(values) == 0 {
+		return "", records.ErrInvalidUpdate
+	}
+	for attempt := 0; ; attempt++ {
+		key, err := s.upsertCustomRecord(ctx, p, entitySet, strings.ToLower(id), values)
+		conflict := errors.Is(err, records.ErrRecordExists)
+		if !customSerializationFailure(err) && !conflict {
+			return key, err
+		}
+		if attempt == 2 || ctx.Err() != nil {
+			return "", fmt.Errorf("custom upsert contention: retry budget exhausted")
+		}
+	}
+}
+
+func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, values map[string]*string) (string, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+
+	// Until branch-specific Dataverse access has been differential-tested,
+	// require both migration opt-ins and both grants before even probing
+	// existence. A caller cannot use a denied operation as an existence oracle.
+	route, err := loadCustomRoute(ctx, tx, p, entitySet, "create")
+	if err != nil {
+		return "", err
+	}
+	writeRoute, err := loadCustomRoute(ctx, tx, p, entitySet, "write")
+	if err != nil {
+		return "", err
+	}
+	if route != writeRoute {
+		return "", fmt.Errorf("inconsistent custom record route")
+	}
+	if err := validateCustomPrimary(ctx, tx, route); err != nil {
+		return "", err
+	}
+	createFields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
+	if err != nil {
+		return "", err
+	}
+	writeFields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", values)
+	if err != nil {
+		return "", err
+	}
+
+	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
+	column := pgx.Identifier{route.primary}.Sanitize()
+	var exists bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM "+relation+" WHERE "+column+"=$1::uuid)", id).Scan(&exists); err != nil {
+		return "", err
+	}
+	if exists {
+		if err := updateCustomFields(ctx, tx, route, id, writeFields); err != nil {
+			return "", err
+		}
+	} else {
+		// A real INSERT (rather than ON CONFLICT DO UPDATE) avoids forcing
+		// insert defaults and constraints onto a record already being updated.
+		created, err := insertCustomFields(ctx, tx, route, &id, true, createFields)
+		if err != nil {
+			return "", err
+		}
+		if created != id {
+			return "", fmt.Errorf("upsert changed the requested primary key")
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", customCreateError(err)
+	}
+	return id, nil
 }
 
 func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, entitySet, urlKey string, values map[string]*string) (string, error) {
@@ -206,16 +294,29 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 		delete(values, route.primary)
 	}
 	if urlKey != "" {
-		suppliedID, explicitID = &urlKey, true
+		suppliedID = &urlKey
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
 	if err != nil {
 		return "", err
 	}
+	created, err := insertCustomFields(ctx, tx, route, suppliedID, urlKey != "", fields)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", customCreateError(err)
+	}
+	return created, nil
+}
+
+// insertCustomFields is shared by POST, create-only PATCH and upsert.
+// An explicit conditional insert never updates the conflicting row.
+func insertCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, suppliedID *string, rejectExisting bool, fields []customWriteField) (string, error) {
 	key := pgx.Identifier{route.primary}.Sanitize()
 	columns, params := []string{key}, []string{"gen_random_uuid()"}
 	args := make([]any, 0, len(fields)+1)
-	if explicitID {
+	if suppliedID != nil {
 		args = append(args, *suppliedID)
 		params[0] = "$1::uuid"
 	}
@@ -226,18 +327,15 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 	}
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	query := "INSERT INTO " + relation + " (" + strings.Join(columns, ",") + ") VALUES (" + strings.Join(params, ",") + ")"
-	if urlKey != "" {
+	if rejectExisting {
 		query += " ON CONFLICT (" + key + ") DO NOTHING"
 	}
 	query += " RETURNING " + key + "::text"
 	var id string
 	if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
-		if urlKey != "" && errors.Is(err, pgx.ErrNoRows) {
+		if rejectExisting && errors.Is(err, pgx.ErrNoRows) {
 			return "", records.ErrRecordExists
 		}
-		return "", customCreateError(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return "", customCreateError(err)
 	}
 	return id, nil

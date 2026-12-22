@@ -956,7 +956,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", filterURL("title eq 'nonexistent' and private eq null")+"&$top=0", "reader", "", 403)
 	request("GET", compoundNext, "reader", "", 403)
 	request("GET", customCollection+"/$count?$filter="+url.QueryEscape(compound), "reader", "", 403)
-	request("PATCH", customRecordPath, "admin", `{"title":"changed"}`, 501)
+	request("PATCH", customRecordPath, "admin", `{"title":"changed"}`, 404)
 	_, raw = request("GET", customRecordPath, "admin", "", 200)
 	if !strings.Contains(raw, "Route fixture") {
 		t.Fatalf("unsupported mutation changed the record: %s", raw)
@@ -1073,6 +1073,18 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		return requestWithHeaders("PATCH", path, token, body, want, createOnlyHeaders, prefer...)
 	}
 	conditionalPatch(conditionalURL, "admin", `{"title":"disabled create"}`, 404)
+	upsert := func(path, token, body string, want int, headers http.Header) {
+		t.Helper()
+		h, raw := requestWithHeaders("PATCH", path, token, body, want, headers)
+		if want == 204 && (raw != "" || h.Get("OData-EntityId") != path) {
+			t.Fatalf("invalid upsert success: %v %q", h, raw)
+		}
+		if want != 204 && h.Get("OData-EntityId") != "" {
+			t.Fatal("failed upsert advertised a committed record")
+		}
+	}
+	upsert(customRecordPath, "admin", `{"title":"disabled create"}`, 404, nil)
+	upsert(conditionalURL, "admin", `{"title":"disabled create"}`, 404, nil)
 	const explicitID = "d28a6695-ac78-4d3f-82ad-882f94f8d637"
 	explicitBody := `{"id":"` + strings.ToUpper(explicitID) + `","title":"Created with client ID"}`
 	for _, q := range []string{
@@ -1091,6 +1103,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("POST", customCollection, "reader", explicitBody, 403)
 	conditionalPatch(customRecordPath, "reader", `{"title":"existing key without create grant"}`, 403)
 	conditionalPatch(conditionalURL, "reader", `{"title":"missing key without create grant"}`, 403)
+	upsert(customRecordPath, "reader", `{"title":"missing create grant"}`, 403, nil)
+	upsert(conditionalURL, "reader", `{"title":"missing create grant"}`, 403, nil)
 	request("POST", customCollection, "reader", `{"id":"`+secondCustomID+`","title":"must not reveal duplicate"}`, 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','create','basic')`, role); err != nil {
 		t.Fatal(err)
@@ -1100,6 +1114,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("POST", customCollection, "reader", `{"title":"field failure","private":"write is not create"}`, 403)
+	upsert(customRecordPath, "reader", `{"title":"not atomic","private":"missing create field grant"}`, 403, nil)
+	upsert(conditionalURL, "reader", `{"title":"not atomic","private":"missing create field grant"}`, 403, nil)
+	upsert(customRecordPath, "admin", `{"external_id":"`+secondCustomID+`"}`, 400, nil) // update-only field.
+	upsert(conditionalURL, "admin", `{"id":"`+conditionalKey+`"}`, 400, nil)
+	upsert(conditionalURL+"?$select=title", "admin", `{"title":"bad query"}`, 400, nil)
+	request("PATCH", conditionalURL, "admin", `{"title":"unsupported representation"}`, 501, "return=representation")
+	requestWithHeaders("PATCH", conditionalURL, "admin", `{"title":"mixed"}`, 501, http.Header{"If-Match": {"*"}, "If-None-Match": {"null"}})
 	for _, body := range []string{
 		`{"title":null}`, `{"title":400}`, `{"title":"first","title":"second"}`, `{"id":null}`, `{"id":"not-a-guid"}`, `{"id":"d28a6695Xac78X4d3fX82adX882f94f8d637"}`,
 		`{"title":"valid","external_id":"` + secondCustomID + `"}`, `{"title":"valid","internal_note":"hidden"}`,
@@ -1198,6 +1219,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatalf("expected one insert and one failed condition: %v", statuses)
 	}
 	conditionalPatch(conditionalURL, "reader", `{"title":"Would overwrite"}`, 412)
+	upsert(conditionalURL, "reader", `{"title":"missing write grant"}`, 403, nil)
+	upsert(deleteURL, "reader", `{"title":"missing write grant"}`, 403, nil)
 	request("GET", conditionalURL, "reader", "", 403)
 	_, raw = request("GET", conditionalURL, "admin", "", 200)
 	if !strings.Contains(raw, "Created conditionally") || strings.Contains(raw, "Would overwrite") {
@@ -1211,6 +1234,79 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','write','global')`, role); err != nil {
 		t.Fatal(err)
 	}
+
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=false WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	upsert(deleteURL, "admin", `{"title":"disabled update route"}`, 404, nil)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=true WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	// No read grant is needed to perform the already-authorized mutation;
+	// both create and update are subject to the full field checks.
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private' AND operation='write'`, role); err != nil {
+		t.Fatal(err)
+	}
+	upsert(conditionalURL, "reader", `{"private":"missing write field grant"}`, 403, nil)
+	upsert(deleteURL, "reader", `{"private":"missing write field grant"}`, 403, nil)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','private','write')`, role); err != nil {
+		t.Fatal(err)
+	}
+	// Two concurrent upserts of a missing GUID must both return success,
+	// serialize to one record, and not lose track of the key.
+	upsertStart := make(chan struct{})
+	upsertResults := make(chan createAttempt, 2)
+	for _, title := range []string{"Upsert first", "Upsert second"} {
+		go func(title string) {
+			<-upsertStart
+			req, err := http.NewRequestWithContext(ctx, "PATCH", srv.URL+deleteURL, strings.NewReader(`{"title":"`+title+`"}`))
+			if err != nil {
+				upsertResults <- createAttempt{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer reader")
+			req.Header.Set("Content-Type", "application/json")
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				upsertResults <- createAttempt{err: err}
+				return
+			}
+			res.Body.Close()
+			upsertResults <- createAttempt{status: res.StatusCode, header: res.Header.Get("OData-EntityId")}
+		}(title)
+	}
+	close(upsertStart)
+	for range 2 {
+		if got := <-upsertResults; got.err != nil || got.status != 204 || got.header != deleteURL {
+			t.Fatalf("concurrent upsert: %+v", got)
+		}
+	}
+	var upsertCount int
+	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_records WHERE id=$1`, secondCustomID).Scan(&upsertCount); err != nil || upsertCount != 1 {
+		t.Fatalf("upsert key count: %d, %v", upsertCount, err)
+	}
+	request("GET", deleteURL, "reader", "", 403)
+	upsert(deleteURL, "reader", `{"title":"Updated via upsert"}`, 204, http.Header{"If-None-Match": {"null"}})
+	// On update, an omitted required field must not be treated as a missing
+	// insert value. The same request must fail when inserting a new row.
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ALTER COLUMN title DROP DEFAULT`); err != nil {
+		t.Fatal(err)
+	}
+	upsert(deleteURL, "reader", `{"private":"Updated without title"}`, 204, nil)
+	_, raw = request("GET", deleteURL, "admin", "", 200)
+	if !strings.Contains(raw, "Updated via upsert") || !strings.Contains(raw, "Updated without title") {
+		t.Fatalf("upsert failed to preserve unspecified property: %s", raw)
+	}
+	const absentUpsertID = "77000000-7700-4770-8770-770000000077"
+	absentUpsertURL := customCollection + "(" + absentUpsertID + ")"
+	request("GET", absentUpsertURL, "admin", "", 404)
+	upsert(absentUpsertURL, "reader", `{"private":"cannot create without title"}`, 400, nil)
+	request("GET", absentUpsertURL, "admin", "", 404)
+	request("DELETE", deleteURL, "admin", "", 204)
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ALTER COLUMN title SET DEFAULT 'From migration default'`); err != nil {
+		t.Fatal(err)
+	}
+
 	h, _ = request("POST", customCollection, "admin", `{}`, 204)
 	_, raw = request("GET", h.Get("OData-EntityId"), "admin", "", 200)
 	if !strings.Contains(raw, "From migration default") {

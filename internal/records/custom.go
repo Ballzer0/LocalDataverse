@@ -49,6 +49,11 @@ type CustomConditionalCreator interface {
 	CreateCustomRecordIfAbsent(context.Context, security.Principal, string, string, map[string]*string) (string, error)
 }
 
+// CustomUpserter performs an insert or update at a GUID in one transaction.
+type CustomUpserter interface {
+	UpsertCustomRecord(context.Context, security.Principal, string, string, map[string]*string) (string, error)
+}
+
 // PageRequest is either an explicit Top (Top >= 0) or keyset paging.
 type PageRequest struct {
 	Top, PageSize int
