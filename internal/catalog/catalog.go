@@ -18,6 +18,7 @@ type Table struct {
 	PrimaryID                string
 	PrimaryName              string
 	Ownership                string
+	OptimisticConcurrency    bool
 	DisplayName, Description []LocalizedLabel
 }
 

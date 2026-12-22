@@ -62,7 +62,8 @@ func metadataProjection(row map[string]any, selected map[string]bool) map[string
 func tableProperties(t catalog.Table, language int) map[string]any {
 	return map[string]any{"MetadataId": t.ID, "LogicalName": t.LogicalName, "SchemaName": t.SchemaName,
 		"EntitySetName": t.EntitySetName, "PrimaryIdAttribute": t.PrimaryID, "PrimaryNameAttribute": t.PrimaryName, "OwnershipType": t.Ownership, "LogicalCollectionName": t.LogicalCollectionName,
-		"DisplayName": labelProperty(t.DisplayName, language), "Description": labelProperty(t.Description, language)}
+		"DisplayName": labelProperty(t.DisplayName, language), "Description": labelProperty(t.Description, language),
+		"IsOptimisticConcurrencyEnabled": t.OptimisticConcurrency}
 }
 
 const (
@@ -178,6 +179,9 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 	if len(parts) == 1 {
 		out := make([]map[string]any, 0, len(tables))
 		for _, t := range tables {
+			if query.optimisticConcurrency != nil && t.OptimisticConcurrency != *query.optimisticConcurrency {
+				continue
+			}
 			row := metadataProjection(tableProperties(t, query.language), query.selected)
 			if !s.addTableExpansions(w, r, row, t.ID, query) {
 				return

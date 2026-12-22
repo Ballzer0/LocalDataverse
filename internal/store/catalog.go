@@ -9,8 +9,22 @@ import (
 var _ catalog.Reader = (*Store)(nil)
 
 func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id::text,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name,display_name,description
-		FROM catalog_tables WHERE $1='' OR logical_name=$1 OR id::text=$1 ORDER BY logical_name`, key)
+	// This is a capability, not an access grant. Derive it from the
+	// migration-owned route and the same physical check used on record IO.
+	// Invalid/missing configuration is not advertised; unrelated metadata
+	// remains available, while attempts to use the broken route fail closed.
+	rows, err := s.pool.Query(ctx, `SELECT tbl.id::text,tbl.logical_name,tbl.schema_name,tbl.entity_set_name,tbl.primary_id,tbl.primary_name,tbl.ownership,tbl.logical_collection_name,tbl.display_name,tbl.description,
+		CASE WHEN route.emit_version AND tbl.ownership='OrganizationOwned'
+			AND tbl.entity_set_name<>'accounts'
+			AND tbl.entity_set_name ~ '^[a-z][a-z0-9_]{0,62}$'
+			AND tbl.logical_name ~ '^[a-z][a-z0-9_]{0,62}$'
+			AND tbl.primary_id ~ '^[a-z][a-z0-9_]{0,62}$'
+			AND EXISTS (SELECT 1 FROM catalog_attributes pk WHERE pk.table_id=tbl.id
+				AND pk.logical_name=tbl.primary_id AND pk.attribute_type='Uniqueidentifier'
+				AND pk.is_primary_id AND NOT pk.is_secured)
+		THEN `+versionConfigurationSQL("route.relation_name")+` ELSE false END
+		FROM catalog_tables tbl LEFT JOIN catalog_record_routes route ON route.table_id=tbl.id
+		WHERE $1='' OR tbl.logical_name=$1 OR tbl.id::text=$1 ORDER BY tbl.logical_name`, key)
 	if err != nil {
 		return nil, err
 	}
@@ -18,7 +32,7 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 	out := make([]catalog.Table, 0)
 	for rows.Next() {
 		var t catalog.Table
-		if err := rows.Scan(&t.ID, &t.LogicalName, &t.SchemaName, &t.EntitySetName, &t.PrimaryID, &t.PrimaryName, &t.Ownership, &t.LogicalCollectionName, &t.DisplayName, &t.Description); err != nil {
+		if err := rows.Scan(&t.ID, &t.LogicalName, &t.SchemaName, &t.EntitySetName, &t.PrimaryID, &t.PrimaryName, &t.Ownership, &t.LogicalCollectionName, &t.DisplayName, &t.Description, &t.OptimisticConcurrency); err != nil {
 			return nil, err
 		}
 		out = append(out, t)

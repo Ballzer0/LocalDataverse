@@ -261,18 +261,7 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 // if these disagree. Permissions and route identity were checked first.
 func validateVersionedRoute(ctx context.Context, tx pgx.Tx, route customRoute) error {
 	var valid bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-		JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
-		JOIN pg_catalog.pg_trigger t ON t.tgrelid=c.oid
-		WHERE n.nspname='record_data' AND c.relname=$1
-		AND a.attname='_ldv_version' AND a.atttypid='pg_catalog.uuid'::regtype
-		AND a.attnotnull AND NOT a.attisdropped AND a.attgenerated=''
-		AND t.tgfoid='record_data.refresh_record_version()'::regprocedure
-		AND t.tgtype=23 AND t.tgenabled IN ('O','A')
-		AND NOT t.tgisinternal AND t.tgattr::text='' AND t.tgnargs=0 AND t.tgqual IS NULL
-	)`, route.relation).Scan(&valid)
+	err := tx.QueryRow(ctx, "SELECT "+versionConfigurationSQL("$1"), route.relation).Scan(&valid)
 	if err != nil {
 		return err
 	}
@@ -280,6 +269,24 @@ func validateVersionedRoute(ctx context.Context, tx pgx.Tx, route customRoute) e
 		return fmt.Errorf("versioned custom route lacks its private version column or trigger")
 	}
 	return nil
+}
+
+// Shared predicate for record execution and metadata discovery. relationExpr
+// must be a trusted SQL expression (the bound parameter or catalog column),
+// never a request value.
+func versionConfigurationSQL(relationExpr string) string {
+	return `EXISTS (
+		SELECT 1 FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+		JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+		JOIN pg_catalog.pg_trigger t ON t.tgrelid=c.oid
+		WHERE n.nspname='record_data' AND c.relname=` + relationExpr + `
+		AND a.attname='_ldv_version' AND a.atttypid='pg_catalog.uuid'::regtype
+		AND a.attnotnull AND NOT a.attisdropped AND a.attgenerated=''
+		AND t.tgfoid=pg_catalog.to_regprocedure('record_data.refresh_record_version()')
+		AND t.tgtype=23 AND t.tgenabled IN ('O','A')
+		AND NOT t.tgisinternal AND t.tgattr::text='' AND t.tgnargs=0 AND t.tgqual IS NULL
+	)`
 }
 
 func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, version *string) error {

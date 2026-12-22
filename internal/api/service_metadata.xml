@@ -16,6 +16,7 @@
   <Property Name="PrimaryIdAttribute" Type="Edm.String"/>
   <Property Name="PrimaryNameAttribute" Type="Edm.String"/>
   <Property Name="OwnershipType" Type="Microsoft.Dynamics.CRM.OwnershipTypes"/>
+  <Property Name="IsOptimisticConcurrencyEnabled" Type="Edm.Boolean"/>
   <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
   <Property Name="Description" Type="Microsoft.Dynamics.CRM.Label"/>
   <NavigationProperty Name="Attributes" Type="Collection(Microsoft.Dynamics.CRM.AttributeMetadata)" ContainsTarget="true"/>

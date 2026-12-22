@@ -1871,6 +1871,52 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", strings.Replace(reversePath, navRecordID, secondCustomID, 1), "reader", "", 404)
 	request("GET", reversePath+"?"+strings.TrimPrefix(protectedCount, "?"), "reader", "", 403)
 	request("PATCH", reversePath, "admin", `{}`, 405)
+	// Discovery uses the same migration and physical-trigger conditions
+	// as record IO, with a Boolean capability independent of caller grants.
+	const concurrencyProperty = "IsOptimisticConcurrencyEnabled"
+	concurrencyCapability := func(key, token, expectedID string, want bool) {
+		t.Helper()
+		_, body := request("GET", meta+"("+key+")?$select="+concurrencyProperty, token, "", 200)
+		var row map[string]any
+		if err := json.Unmarshal([]byte(body), &row); err != nil || row[concurrencyProperty] != want ||
+			row["MetadataId"] != expectedID || len(row) != 3 {
+			t.Fatalf("unexpected concurrency discovery: %s", body)
+		}
+	}
+	concurrencyCollection := func(want bool) map[string]bool {
+		t.Helper()
+		_, body := request("GET", meta+"?$select="+concurrencyProperty+"&$filter="+url.QueryEscape(concurrencyProperty+" eq "+strconv.FormatBool(want)), "reader", "", 200)
+		var response struct{ Value []map[string]any }
+		if err := json.Unmarshal([]byte(body), &response); err != nil {
+			t.Fatal(err)
+		}
+		ids := map[string]bool{}
+		for _, row := range response.Value {
+			id, ok := row["MetadataId"].(string)
+			if !ok || row[concurrencyProperty] != want || len(row) != 2 || ids[id] {
+				t.Fatalf("unexpected filtered capability: %s", body)
+			}
+			ids[id] = true
+		}
+		return ids
+	}
+	concurrencyCapability("LogicalName='account'", "reader", tableID, false)
+	concurrencyCapability("LogicalName='testcatalogroute'", "reader", routeTableID, false)
+	concurrencyCapability(navTableID, "reader", navTableID, false)
+	concurrencyCapability(customID, "reader", customID, false)
+	if ids := concurrencyCollection(true); ids[routeTableID] || ids[navTableID] || ids[tableID] {
+		t.Fatalf("unversioned routes advertised concurrency: %v", ids)
+	}
+	if ids := concurrencyCollection(false); !ids[routeTableID] || !ids[navTableID] || !ids[tableID] || !ids[customID] {
+		t.Fatalf("missing disabled capability: %v", ids)
+	}
+	for _, filter := range []string{concurrencyProperty + " eq 'true'", concurrencyProperty + " eq 1", concurrencyProperty + " ne true"} {
+		request("GET", meta+"?$filter="+url.QueryEscape(filter), "reader", "", 400)
+	}
+	request("GET", meta+"("+routeTableID+")?$filter="+url.QueryEscape(concurrencyProperty+" eq true"), "reader", "", 400)
+	request("GET", meta+"("+routeTableID+")/Attributes?$filter="+url.QueryEscape(concurrencyProperty+" eq true"), "reader", "", 400)
+	request("PATCH", meta+"("+routeTableID+")", "admin", `{"IsOptimisticConcurrencyEnabled":true}`, 405)
+	concurrencyCapability(routeTableID, "admin", routeTableID, false)
 	// Versioning remains opt-in and cannot be enabled through HTTP. A
 	// registered route with a missing private version column/trigger fails closed.
 	h, raw = request("GET", customRecordPath, "reader", "", 200)
@@ -1887,6 +1933,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET emit_version=true WHERE table_id=$1`, routeTableID); err != nil {
 		t.Fatal(err)
 	}
+	concurrencyCapability(routeTableID, "reader", routeTableID, false)
 	request("GET", customRecordPath, "reader", "", 500)
 	request("GET", customRecordPath, "unknown", "", 403)
 	for _, relation := range []string{"fixture_records", "navigation_parents"} {
@@ -1901,6 +1948,25 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 	}
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET emit_version=true WHERE table_id=$1`, navTableID); err != nil {
+		t.Fatal(err)
+	}
+	concurrencyCapability("LogicalName='testcatalogroute'", "reader", routeTableID, true)
+	concurrencyCapability(routeTableID, "admin", routeTableID, true)
+	concurrencyCapability("LogicalName='navigation_parent'", "reader", navTableID, true)
+	concurrencyCapability("LogicalName='account'", "reader", tableID, false)
+	if ids := concurrencyCollection(true); !ids[routeTableID] || !ids[navTableID] || ids[tableID] || ids[customID] {
+		t.Fatalf("filtered enabled capabilities: %v", ids)
+	}
+	if ids := concurrencyCollection(false); ids[routeTableID] || ids[navTableID] || !ids[tableID] || !ids[customID] {
+		t.Fatalf("filtered disabled capabilities: %v", ids)
+	}
+	// No data privilege is implied by metadata discovery.
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	concurrencyCapability(routeTableID, "reader", routeTableID, true)
+	request("GET", customRecordPath, "reader", "", 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','read','global')`, role); err != nil {
 		t.Fatal(err)
 	}
 	tagOf := func(body string) string {
@@ -2142,6 +2208,10 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DISABLE TRIGGER ldv_version`); err != nil {
 		t.Fatal(err)
 	}
+	concurrencyCapability(routeTableID, "reader", routeTableID, false)
+	if ids := concurrencyCollection(true); ids[routeTableID] || !ids[navTableID] {
+		t.Fatalf("disabled trigger advertised a capability: %v", ids)
+	}
 	request("GET", customRecordPath, "admin", "", 500)
 	patch(customRecordPath, "admin", `{"title":"invalid version configuration"}`, 500)
 	conditionalWrite("PATCH", customRecordPath, "admin", `{"title":"invalid version configuration"}`, newTag, 500)
@@ -2150,6 +2220,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ENABLE TRIGGER ldv_version`); err != nil {
 		t.Fatal(err)
 	}
+	concurrencyCapability(routeTableID, "reader", routeTableID, true)
 
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
 		t.Fatal(err)

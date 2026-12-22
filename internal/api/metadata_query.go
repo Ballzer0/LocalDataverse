@@ -10,8 +10,9 @@ import (
 )
 
 var (
-	logicalNameFilter   = regexp.MustCompile("^LogicalName +eq +'([a-z][a-z0-9_]*)'$")
-	attributeTypeFilter = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier|Lookup|Customer|Owner|Picklist)'$")
+	optimisticConcurrencyFilter = regexp.MustCompile("^IsOptimisticConcurrencyEnabled +eq +(true|false)$")
+	logicalNameFilter           = regexp.MustCompile("^LogicalName +eq +'([a-z][a-z0-9_]*)'$")
+	attributeTypeFilter         = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier|Lookup|Customer|Owner|Picklist)'$")
 )
 
 type metadataScope uint8
@@ -35,6 +36,7 @@ type metadataQuery struct {
 	schemaName                          string
 	referencedEntity, referencingEntity string
 	attributeType                       string
+	optimisticConcurrency               *bool
 	tableExpands                        []tableExpand
 	choiceExpands                       map[string]bool // true requests only Options and the key
 }
@@ -123,6 +125,9 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				out.logicalName = m[1]
 			} else if m := attributeTypeFilter.FindStringSubmatch(value); isAttribute && m != nil {
 				out.attributeType = m[1]
+			} else if m := optimisticConcurrencyFilter.FindStringSubmatch(value); scope == tableCollection && m != nil {
+				enabled := m[1] == "true"
+				out.optimisticConcurrency = &enabled
 			} else {
 				return metadataQuery{}, false
 			}

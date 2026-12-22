@@ -75,6 +75,9 @@ func TestMetadataServiceModel(t *testing.T) {
 		props := map[string]bool{}
 		for _, field := range typ.Properties {
 			props[field.Name] = true
+			if typ.Name == "EntityMetadata" && field.Name == "IsOptimisticConcurrencyEnabled" && field.Type != "Edm.Boolean" {
+				t.Errorf("incorrect optimistic concurrency CSDL type: %s", field.Type)
+			}
 			if typ.Name == "LookupAttributeMetadata" && field.Name == "Targets" && field.Type != "Collection(Edm.String)" {
 				t.Errorf("unexpected Targets CSDL type: %s", field.Type)
 			}
