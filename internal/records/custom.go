@@ -64,7 +64,7 @@ type CustomConditionalCreator interface {
 
 // CustomUpserter performs an insert or update at a GUID in one transaction.
 type CustomUpserter interface {
-	UpsertCustomRecord(context.Context, security.Principal, string, string, map[string]*string) (string, error)
+	UpsertCustomRecord(context.Context, security.Principal, string, string, RecordUpdate) (string, error)
 }
 
 // PageRequest is either an explicit Top (Top >= 0) or keyset paging.

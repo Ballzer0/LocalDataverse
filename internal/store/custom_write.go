@@ -250,12 +250,12 @@ func customSerializationFailure(err error) bool {
 	return errors.As(err, &dbErr) && dbErr.Code == "40001"
 }
 
-func (s *Store) UpsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, values map[string]*string) (string, error) {
-	if !validCustomGUID(id) || len(values) == 0 {
+func (s *Store) UpsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate) (string, error) {
+	if !validCustomGUID(id) || len(changes.Fields)+len(changes.References) == 0 || len(changes.References) > records.MaxReferenceChanges {
 		return "", records.ErrInvalidUpdate
 	}
 	for attempt := 0; ; attempt++ {
-		key, err := s.upsertCustomRecord(ctx, p, entitySet, strings.ToLower(id), values)
+		key, err := s.upsertCustomRecord(ctx, p, entitySet, strings.ToLower(id), changes)
 		conflict := errors.Is(err, records.ErrRecordExists)
 		if !customSerializationFailure(err) && !conflict {
 			return key, err
@@ -266,7 +266,7 @@ func (s *Store) UpsertCustomRecord(ctx context.Context, p security.Principal, en
 	}
 }
 
-func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, values map[string]*string) (string, error) {
+func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate) (string, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return "", err
@@ -290,13 +290,23 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
 	}
-	createFields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
+	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", changes.Fields)
 	if err != nil {
 		return "", err
 	}
-	writeFields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", values)
+	// The same catalog columns and supplied values apply on either branch;
+	// independently check the write opt-ins and privilege for every field.
+	if _, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields); err != nil {
+		return "", err
+	}
+	fields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "upsert", fields, changes)
 	if err != nil {
 		return "", err
+	}
+	for _, ref := range references {
+		if err := ref.lockTarget(ctx, tx); err != nil {
+			return "", err
+		}
 	}
 
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
@@ -306,13 +316,13 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 		return "", err
 	}
 	if exists {
-		if err := updateCustomFields(ctx, tx, route, id, writeFields); err != nil {
+		if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
 			return "", err
 		}
 	} else {
 		// A real INSERT (rather than ON CONFLICT DO UPDATE) avoids forcing
 		// insert defaults and constraints onto a record already being updated.
-		created, err := insertCustomFields(ctx, tx, route, &id, true, createFields)
+		created, err := insertCustomFields(ctx, tx, route, &id, true, fields)
 		if err != nil {
 			return "", err
 		}

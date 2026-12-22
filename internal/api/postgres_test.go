@@ -2407,7 +2407,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		bind("admin", body, 400)
 	}
 	bind("admin", `{`+binding("notANavigation", targetKey(replacementParent))+`}`, 404)
-	request("PATCH", customRecordPath, "admin", newBinding, 400) // no implicit binding upsert
+	request("PATCH", customRecordPath, "admin", newBinding, 404) // create binding opt-in disabled
 	request("POST", customCollection, "admin", newBinding, 404)
 	requestWithHeaders("PATCH", strings.Replace(customRecordPath, routeRowID, missingTarget, 1), "admin", newBinding, 404, bindHeaders)
 	if bindingRead() != initialBinding {
@@ -2605,6 +2605,116 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=ANY($1::uuid[])`, []string{navRelationshipID, alternateRelID}); err != nil {
 		t.Fatal(err)
 	}
+
+	// Unconditional binding upserts require both relationship and table
+	// operation opt-ins and both field permissions before either row lookup.
+	beforeUpsertBinding := bindingRead()
+	bindingUpsert := func(token, body string, want int) {
+		t.Helper()
+		upsert(customRecordPath, token, body, want, nil)
+		upsert(boundURL, token, body, want, http.Header{"If-None-Match": {"null"}})
+	}
+	for _, flag := range []string{"allow_reference_create", "allow_reference_write"} {
+		if _, err := fixtures.Exec(ctx, "UPDATE catalog_one_to_many_relationships SET "+flag+"=false WHERE id=$1", navRelationshipID); err != nil {
+			t.Fatal(err)
+		}
+		bindingUpsert("admin", newBinding, 404)
+		if _, err := fixtures.Exec(ctx, "UPDATE catalog_one_to_many_relationships SET "+flag+"=true WHERE id=$1", navRelationshipID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, revoked := range []struct{ entity, operation string }{
+		{"fixture_records", "create"}, {"fixture_records", "write"},
+		{"fixture_records", "read"}, {"fixture_records", "append"},
+		{"navigation_parents", "read"}, {"navigation_parents", "appendto"},
+	} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+		bindingUpsert("reader", newBinding, 403)
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,$3,'global')`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missingBinding := `{` + binding("alternateAccount", targetKey(missingTarget)) + `,` + binding("parentAccount", targetKey(replacementParent)) + `,"title":"Must not change"}`
+	for _, op := range []string{"create", "write", "read"} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation=$2`, role, op); err != nil {
+			t.Fatal(err)
+		}
+		bindingUpsert("reader", newBinding, 403)
+		bindingUpsert("reader", missingBinding, 403)
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup',$2)`, role, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bindingUpsert("reader", missingBinding, 404)
+	for _, bad := range []string{
+		`{"parentAccount@odata.bind":null}`, `{"parentAccount":null}`, `{"parentAccount@odata.bind":[]}`,
+		`{` + binding("parentAccount", "https://example.invalid"+base+targetKey(replacementParent)) + `}`,
+		`{` + binding("parentAccount", targetKey(replacementParent)) + `,"id":"` + boundID + `"}`,
+		`{` + binding("parentAccount", targetKey(replacementParent)) + `,"parent_lookup":null}`,
+	} {
+		bindingUpsert("admin", bad, 400)
+	}
+	request("GET", boundURL, "admin", "", 404)
+	if bindingRead() != beforeUpsertBinding {
+		t.Fatal("failed upsert changed existing record")
+	}
+	upsert(boundURL, "reader", newBinding, 204, nil)
+	boundState := func(key string) bindingState {
+		t.Helper()
+		var actual bindingState
+		if err := fixtures.QueryRow(ctx, `SELECT title,parent_lookup::text,alternate_lookup::text,_ldv_version::text FROM record_data.fixture_records WHERE id=$1`, key).Scan(&actual.title, &actual.parent, &actual.alternate, &actual.version); err != nil {
+			t.Fatal(err)
+		}
+		return actual
+	}
+	firstBound := boundState(boundID)
+	if firstBound.title != "Atomic binding" || firstBound.parent != replacementParent || firstBound.alternate != replacementParent || firstBound.version == "" {
+		t.Fatalf("insert upsert mismatch: %+v", firstBound)
+	}
+	upsert(boundURL, "reader", restoreTarget, 204, http.Header{"If-None-Match": {"null"}})
+	nextBound := boundState(boundID)
+	if nextBound.title != firstBound.title || nextBound.parent != originalParent || nextBound.alternate != originalParent || nextBound.version == firstBound.version {
+		t.Fatalf("update upsert mismatch: %+v", nextBound)
+	}
+	request("DELETE", boundURL, "admin", "", 204)
+
+	// Competing upserts of the same absent key must commit complete
+	// reference/scalar tuples, never a mixture of the two requests.
+	bindingStart := make(chan struct{})
+	bindingResults := make(chan createAttempt, 2)
+	for _, target := range []string{originalParent, replacementParent} {
+		go func(target string) {
+			<-bindingStart
+			body := `{"title":"` + target + `",` + binding("parentAccount", targetKey(target)) + `,` + binding("alternateAccount", targetKey(target)) + `}`
+			req, err := http.NewRequestWithContext(ctx, "PATCH", srv.URL+conditionalBoundURL, strings.NewReader(body))
+			if err != nil {
+				bindingResults <- createAttempt{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer reader")
+			req.Header.Set("Content-Type", "application/json")
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				bindingResults <- createAttempt{err: err}
+				return
+			}
+			res.Body.Close()
+			bindingResults <- createAttempt{status: res.StatusCode, header: res.Header.Get("OData-EntityId")}
+		}(target)
+	}
+	close(bindingStart)
+	for range 2 {
+		if got := <-bindingResults; got.err != nil || got.status != 204 || got.header != conditionalBoundURL {
+			t.Fatalf("concurrent binding upsert: %+v", got)
+		}
+	}
+	winnerBinding := boundState(conditionalBoundID)
+	if (winnerBinding.title != originalParent && winnerBinding.title != replacementParent) || winnerBinding.parent != winnerBinding.title || winnerBinding.alternate != winnerBinding.title {
+		t.Fatalf("mixed concurrent upsert: %+v", winnerBinding)
+	}
+	request("DELETE", conditionalBoundURL, "admin", "", 204)
 
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
 		t.Fatal(err)

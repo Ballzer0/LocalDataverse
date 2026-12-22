@@ -533,9 +533,9 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 400, "Update takes no query options.")
 		return
 	}
-	changes, ok := parseCustomMutation(w, r, false, updateOnly, updateOnly)
+	changes, ok := parseCustomMutation(w, r, false, updateOnly)
 	if !ok {
-		problem(w, 400, "Expected a non-empty JSON object of supported properties or update-only lookup bindings.")
+		problem(w, 400, "Expected a non-empty JSON object of supported properties or lookup bindings.")
 		return
 	}
 	if updateOnly {
@@ -545,7 +545,7 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		}
 		w.Header().Set("OData-EntityId", base+entitySet+"("+id+")")
 	} else {
-		key, err := upserter.UpsertCustomRecord(r.Context(), p, entitySet, id, changes.Fields)
+		key, err := upserter.UpsertCustomRecord(r.Context(), p, entitySet, id, changes)
 		if err != nil {
 			operationProblem(w, err)
 			return
@@ -555,8 +555,8 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, allowBindings, allowClear bool) (records.RecordUpdate, bool) {
-	raw, ok := parseCustomObject(w, r, allowEmpty, allowBindings)
+func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, allowClear bool) (records.RecordUpdate, bool) {
+	raw, ok := parseCustomObject(w, r, allowEmpty)
 	if !ok {
 		return records.RecordUpdate{}, false
 	}
@@ -589,7 +589,7 @@ func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, all
 	return out, true
 }
 
-func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty, allowBindings bool) (map[string]*string, bool) {
+func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) (map[string]*string, bool) {
 	if len(r.Header.Values("Content-Type")) != 1 {
 		return nil, false
 	}
@@ -611,7 +611,7 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty, allow
 		field, ok := token.(string)
 		nav, isBinding := strings.CutSuffix(field, "@odata.bind")
 		if err != nil || !ok || (!customProperty.MatchString(field) &&
-			!(allowBindings && customNavigationName.MatchString(nav))) {
+			!customNavigationName.MatchString(nav)) {
 			return nil, false
 		}
 		if _, exists := out[field]; exists {
@@ -651,7 +651,7 @@ func (s *server) createCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 400, "Create takes no query options.")
 		return
 	}
-	changes, ok := parseCustomMutation(w, r, true, true, false)
+	changes, ok := parseCustomMutation(w, r, true, false)
 	if !ok {
 		problem(w, 400, "Expected a JSON object of supported properties or non-null lookup bindings.")
 		return

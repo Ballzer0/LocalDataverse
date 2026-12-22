@@ -70,15 +70,33 @@ type preparedReference struct {
 // The mutation transaction owns the source route and operation authorization.
 func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, entitySet, navigation, op string, ref *records.RecordReference) (preparedReference, error) {
 	var out preparedReference
-	if (op == "create" && ref == nil) || (ref != nil && !validCustomGUID(ref.ID)) {
+	if (op != "write" && ref == nil) || (ref != nil && !validCustomGUID(ref.ID)) {
 		return out, records.ErrInvalidUpdate
 	}
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
 		return out, err
 	}
-	if lookup.reverse || (op == "write" && !lookup.writable) || (op == "create" && !lookup.creatable) || (op != "write" && op != "create") {
+	// An unconditional upsert must be allowed on both branches before
+	// either source or target existence is checked.
+	var operations []string
+	switch op {
+	case "write":
+		operations = []string{"write"}
+	case "create":
+		operations = []string{"create"}
+	case "upsert":
+		operations = []string{"create", "write"}
+	default:
+		return out, records.ErrInvalidUpdate
+	}
+	if lookup.reverse {
 		return out, records.ErrNotFound
+	}
+	for _, operation := range operations {
+		if (operation == "write" && !lookup.writable) || (operation == "create" && !lookup.creatable) {
+			return out, records.ErrNotFound
+		}
 	}
 	if ref != nil && ref.EntitySet != lookup.targetSet {
 		return out, records.ErrInvalidUpdate
@@ -90,9 +108,13 @@ func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal
 	if !security.Can(p, entitySet, "read", scope) ||
 		!security.Can(p, entitySet, "append", scope) ||
 		!security.Can(p, lookup.targetSet, "appendto", scope) ||
-		!security.CanField(p, entitySet, lookup.column, "read", lookup.secured) ||
-		!security.CanField(p, entitySet, lookup.column, op, lookup.secured) {
+		!security.CanField(p, entitySet, lookup.column, "read", lookup.secured) {
 		return out, records.ErrForbidden
+	}
+	for _, operation := range operations {
+		if !security.CanField(p, entitySet, lookup.column, operation, lookup.secured) {
+			return out, records.ErrForbidden
+		}
 	}
 	target, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "read")
 	if err != nil {
