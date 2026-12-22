@@ -1297,6 +1297,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		{"contains(title,'rT FiX') and startswith(title,'SORT') and endswith(title,'TURE')", "5"},
 		{"contains(title,'%') or startswith(title,'_')", "0"},
 		{"endswith(title,'')", "5"},
+		{"not (external_id eq " + sortKeyPrefix + "7)", "3"},
+		{"not (external_id eq null or external_id eq " + sortKeyPrefix + "7)", "1"},
+		{"not (external_id eq null and id eq " + sortKeyPrefix + "1)", "4"},
+		{"not not startswith(title,'Sort') and not endswith(title,'xyz')", "5"},
+		{"not contains(title,'fixture') and id eq " + sortKeyPrefix + "1 or id eq " + sortKeyPrefix + "5", "1"},
 		{"title ne 'sOrT FiXtUrE'", "0"}, // Same folding as eq.
 		{"(external_id ne null and external_id ne " + sortKeyPrefix + "7) or id eq " + sortKeyPrefix + "1", "2"},
 	} {
@@ -1311,6 +1316,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", filterURL("external_id ne 'wrong type'"), "reader", "", 400)
 	request("GET", filterURL("contains(external_id,'2000')"), "reader", "", 400)
 	request("GET", filterURL("title eq 'Sort fixture' or startswith(private,'Create')")+"&$top=0", "reader", "", 403)
+	request("GET", filterURL("not (title eq 'Sort fixture' or startswith(private,'Create'))")+"&$top=0", "reader", "", 403)
+	_, raw = request("GET", countURL+"?$filter="+url.QueryEscape("not contains(private,'Create-only')"), "admin", "", 200)
+	if raw != "0" {
+		t.Fatalf("negating a string predicate matched nulls: %q", raw)
+	}
 	_, raw = request("GET", countURL+"?$filter="+url.QueryEscape("contains(private,'Create-only')"), "admin", "", 200)
 	if raw != "1" {
 		t.Fatalf("nullable secured string comparison: %q", raw)
@@ -1666,7 +1676,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		punctuatedTitle, routeRowID, sortKeyPrefix+"2"); err != nil {
 		t.Fatal(err)
 	}
-	filter := "(contains(title,'Nora''s (A,B); note') or id eq " + sortKeyPrefix + "3) and id ne " + sortKeyPrefix + "4"
+	filter := "(contains(title,'Nora''s (A,B); note') or id eq " + sortKeyPrefix + "3) and not (id eq " + sortKeyPrefix + "4)"
 	sortedExpand := strings.TrimSuffix(reversePath, "/fixtureChildren") + "?$expand=" +
 		url.QueryEscape("fixtureChildren($select=title;$filter="+filter+";$orderby=title desc,id asc)")
 	_, raw = request("GET", sortedExpand, "reader", "", 200, "odata.maxpagesize=1")

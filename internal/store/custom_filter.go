@@ -11,9 +11,9 @@ import (
 
 func compileCustomFilter(p security.Principal, entitySet string, columns []customColumn, root *records.FilterExpression) (string, []any, error) {
 	var args []any
-	remaining := 2*records.MaxCustomFilterTerms - 1
-	var compile func(*records.FilterExpression) (string, error)
-	compile = func(node *records.FilterExpression) (string, error) {
+	remaining := 2*records.MaxCustomFilterTerms - 1 + records.MaxCustomFilterNegations
+	var compile func(*records.FilterExpression, bool) (string, error)
+	compile = func(node *records.FilterExpression, negate bool) (string, error) {
 		if node == nil || remaining == 0 {
 			return "", records.ErrInvalidFilter
 		}
@@ -23,20 +23,40 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 			if node.Left != nil || node.Right != nil {
 				return "", records.ErrInvalidFilter
 			}
-			return customComparisonSQL(p, entitySet, columns, node.Comparison, node.Op, &args)
+			op := node.Op
+			// OData eq/ne are complements even when the property is null.
+			// Bare SQL NOT(column=value) would instead drop that row.
+			if negate {
+				switch op {
+				case records.FilterEqual:
+					op, negate = records.FilterNotEqual, false
+				case records.FilterNotEqual:
+					op, negate = records.FilterEqual, false
+				}
+			}
+			sql, err := customComparisonSQL(p, entitySet, columns, node.Comparison, op, &args)
+			if err == nil && negate {
+				sql = "NOT (" + sql + ")" // A null string remains unknown.
+			}
+			return sql, err
+		case records.FilterNot:
+			if node.Right != nil {
+				return "", records.ErrInvalidFilter
+			}
+			return compile(node.Left, !negate)
 		case records.FilterAnd, records.FilterOr:
 			// Check both operands before executing any SQL. A caller must
 			// not learn about a secured field through membership or counts.
-			left, err := compile(node.Left)
+			left, err := compile(node.Left, negate)
 			if err != nil {
 				return "", err
 			}
-			right, err := compile(node.Right)
+			right, err := compile(node.Right, negate)
 			if err != nil {
 				return "", err
 			}
 			op := " AND "
-			if node.Op == records.FilterOr {
+			if (node.Op == records.FilterOr) != negate {
 				op = " OR "
 			}
 			return "(" + left + op + right + ")", nil
@@ -44,7 +64,7 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 			return "", records.ErrInvalidFilter
 		}
 	}
-	sql, err := compile(root)
+	sql, err := compile(root, false)
 	return sql, args, err
 }
 

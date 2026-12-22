@@ -1,6 +1,7 @@
 package records
 
 const MaxCustomFilterTerms = 16
+const MaxCustomFilterNegations = 16
 
 type FilterOperator uint8
 
@@ -12,9 +13,10 @@ const (
 	FilterEndsWith
 	FilterAnd
 	FilterOr
+	FilterNot
 )
 
-// FilterExpression has either one comparison operand or two logical children.
+// FilterExpression has a predicate operand, one child (Not), or two children.
 type FilterExpression struct {
 	Op          FilterOperator
 	Comparison  ComparisonFilter

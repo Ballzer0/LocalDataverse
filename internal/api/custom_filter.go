@@ -7,7 +7,7 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 )
 
-const maxCustomFilterGroupDepth = 8
+const maxCustomFilterNesting = 8
 
 // The last capture excludes the delimiter; the parser consumes that
 // delimiter separately. Doubled quotes represent one quote in an OData string.
@@ -16,8 +16,9 @@ var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endsw
 var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne) +('(?:[^']|'')*'|null|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
-	rest  string
-	terms int
+	rest      string
+	terms     int
+	negations int
 }
 
 func parseCustomFilter(text string) (*records.FilterExpression, bool) {
@@ -61,8 +62,24 @@ func (p *customFilterParser) parseAnd(depth int) *records.FilterExpression {
 
 func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 	p.rest = strings.TrimLeft(p.rest, " ")
+	if suffix, ok := strings.CutPrefix(p.rest, "not "); ok {
+		if depth >= maxCustomFilterNesting || p.negations >= records.MaxCustomFilterNegations {
+			return nil
+		}
+		p.rest = strings.TrimLeft(suffix, " ")
+		// A comparison must be bracketed: "not (field eq value)".
+		if !strings.HasPrefix(p.rest, "(") && !strings.HasPrefix(p.rest, "not ") && !customStringFunctionPrefix.MatchString(p.rest) {
+			return nil
+		}
+		p.negations++
+		child := p.parseTerm(depth + 1)
+		if child == nil {
+			return nil
+		}
+		return &records.FilterExpression{Op: records.FilterNot, Left: child}
+	}
 	if strings.HasPrefix(p.rest, "(") {
-		if depth >= maxCustomFilterGroupDepth {
+		if depth >= maxCustomFilterNesting {
 			return nil
 		}
 		p.rest = p.rest[1:]
