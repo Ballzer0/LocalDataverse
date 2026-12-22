@@ -2222,6 +2222,133 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	concurrencyCapability(routeTableID, "reader", routeTableID, true)
 
+	// Single-valued reference writes require an independent relationship
+	// opt-in, ordinary source update permission, and both-end grants.
+	refURL := navigationPath + "/$ref"
+	refBody := func(targetID string) string {
+		return `{"@odata.id":"` + srv.URL + base + "navigation_parents(" + targetID + `)"}`
+	}
+	refWrite := func(method, path, token, body string, want int) {
+		t.Helper()
+		_, response := requestWithHeaders(method, path, token, body, want, http.Header{"If-None-Match": {"null"}})
+		if want == 204 && response != "" {
+			t.Fatalf("reference write returned response data: %s", response)
+		}
+	}
+	refValue := func(want *string) {
+		t.Helper()
+		var actual *string
+		if err := fixtures.QueryRow(ctx, `SELECT parent_lookup::text FROM record_data.fixture_records WHERE id=$1`, routeRowID).Scan(&actual); err != nil {
+			t.Fatal(err)
+		}
+		if (want == nil) != (actual == nil) || (want != nil && actual != nil && *want != *actual) {
+			t.Fatalf("unexpected lookup: %v, want %v", actual, want)
+		}
+	}
+	originalParent, replacementParent := navRecordID, emptyParentID
+	refWrite("PUT", refURL, "admin", refBody(replacementParent), 404)
+	refWrite("DELETE", refURL, "admin", "", 404)
+	refValue(&originalParent)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", refURL, "admin", "", 405)
+	request("POST", refURL, "admin", refBody(replacementParent), 405)
+	refWrite("DELETE", reversePath+"/$ref", "admin", "", 404)
+	refWrite("PUT", refURL, "unknown", refBody(replacementParent), 403)
+	refWrite("PUT", refURL, "reader", refBody(replacementParent), 403)
+	refWrite("DELETE", refURL, "reader", "", 403)
+	for _, grant := range []string{
+		`INSERT INTO role_grants VALUES ($1,'fixture_records','append','basic')`,
+		`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity='fixture_records' AND operation='append'`,
+		`INSERT INTO role_grants VALUES ($1,'navigation_parents','appendto','global')`,
+	} {
+		if _, err := fixtures.Exec(ctx, grant, role); err != nil {
+			t.Fatal(err)
+		}
+		refWrite("PUT", refURL, "reader", refBody(replacementParent), 403)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','write')`, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, revoked := range []struct{ entity, operation string }{
+		{"fixture_records", "read"}, {"fixture_records", "write"},
+		{"fixture_records", "append"}, {"navigation_parents", "read"}, {"navigation_parents", "appendto"},
+	} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+		refWrite("PUT", refURL, "reader", refBody(replacementParent), 403)
+		refWrite("DELETE", refURL, "reader", "", 403)
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,$3,'global')`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("PUT", refURL, "reader", refBody(replacementParent), 403)
+	refWrite("DELETE", refURL, "reader", "", 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		`{}`, `{"@odata.id":null}`, `{"@odata.id":123}`,
+		`{"@odata.id":"` + base + "navigation_parents(" + replacementParent + `)"}`,
+		`{"@odata.id":"https://example.invalid` + base + "navigation_parents(" + replacementParent + `)"}`,
+		`{"@odata.id":"` + srv.URL + base + "navigation_parents(" + replacementParent + `)?$select=id"}`,
+		`{"@odata.id":"` + srv.URL + base + "fixture_records(" + routeRowID + `)"}`,
+		`{"@odata.id":"` + srv.URL + base + "navigation_parents(" + replacementParent + `)/$ref"}`,
+		strings.TrimSuffix(refBody(replacementParent), "}") + `,"@odata.id":"duplicate"}`,
+		strings.TrimSuffix(refBody(replacementParent), "}") + `,"extra":true}`,
+		refBody(replacementParent) + `{}`,
+	} {
+		refWrite("PUT", refURL, "admin", bad, 400)
+	}
+	refWrite("PUT", refURL, "admin", refBody("00000000-0000-0000-0000-000000000000"), 404)
+	refWrite("PUT", strings.Replace(refURL, routeRowID, "00000000-0000-0000-0000-000000000000", 1), "admin", refBody(replacementParent), 404)
+	refWrite("DELETE", refURL, "admin", refBody(replacementParent), 400)
+	refWrite("PUT", refURL+"?$select=id", "admin", refBody(replacementParent), 400)
+	requestWithHeaders("PUT", refURL, "admin", refBody(replacementParent), 501, http.Header{"If-Match": {"*"}})
+	patch(customRecordPath, "admin", `{"parent_lookup":"`+replacementParent+`"}`, 400)
+	refValue(&originalParent)
+	// The source update flag and validated physical FK are separate gates.
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=false WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("PUT", refURL, "admin", refBody(replacementParent), 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=true WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP CONSTRAINT fixture_records_parent_lookup_fkey`); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("PUT", refURL, "admin", refBody(replacementParent), 500)
+	refWrite("DELETE", refURL, "admin", "", 500)
+	refValue(&originalParent)
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ADD FOREIGN KEY(parent_lookup) REFERENCES record_data.navigation_parents(id)`); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", customRecordPath, "admin", "", 200)
+	beforeRefTag := tagOf(raw)
+	refWrite("PUT", refURL, "reader", refBody(replacementParent), 204)
+	refValue(&replacementParent)
+	_, raw = request("GET", navigationPath, "reader", "", 200)
+	if !strings.Contains(raw, replacementParent) {
+		t.Fatalf("associated target not navigable: %s", raw)
+	}
+	_, raw = request("GET", customRecordPath, "admin", "", 200)
+	if tagOf(raw) == beforeRefTag {
+		t.Fatal("reference write did not rotate version")
+	}
+	refWrite("DELETE", refURL, "reader", "", 204)
+	refValue(nil)
+	request("GET", navigationPath, "reader", "", 204)
+	request("GET", base+"navigation_parents("+replacementParent+")", "reader", "", 200)
+	request("GET", base+"navigation_parents("+originalParent+")", "reader", "", 200)
+	refWrite("PUT", refURL, "admin", refBody(originalParent), 204)
+	refValue(&originalParent)
+
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
 		t.Fatal(err)
 	}
@@ -2243,6 +2370,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(e)
 	}
 	request("GET", navigationPath, "reader", "", 403)
+	refWrite("PUT", refURL, "reader", refBody(replacementParent), 403)
+	refWrite("DELETE", refURL, "reader", "", 403)
+	refValue(&originalParent)
 	request("GET", expandPath, "reader", "", 403)
 	request("GET", countURL, "reader", "", 403)
 	request("GET", countNext, "reader", "", 403)

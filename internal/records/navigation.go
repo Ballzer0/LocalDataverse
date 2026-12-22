@@ -38,3 +38,14 @@ type ExpandedRecord struct {
 type CustomExpander interface {
 	CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expands []RecordExpansion, pageSize int) (ExpandedRecord, error)
 }
+
+// RecordReference denotes an already parsed same-service GUID-keyed reference.
+// It is a local record identity, never a URL to fetch.
+type RecordReference struct {
+	EntitySet, ID string
+}
+
+// CustomReferenceWriter replaces or clears (nil) a single-valued lookup.
+type CustomReferenceWriter interface {
+	SetCustomReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target *RecordReference) error
+}

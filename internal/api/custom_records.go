@@ -26,6 +26,10 @@ var customProperty = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 var customTop = regexp.MustCompile(`^[0-9]+$`)
 
 func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, path string) {
+	if set, id, nav, ok := customReferencePath(path); ok {
+		s.serveCustomReference(w, r, p, set, id, nav)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodDelete && r.Method != http.MethodPatch && r.Method != http.MethodPost {
 		problem(w, 404, "Resource not found.")
 		return

@@ -98,7 +98,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, base)
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
 		if len(r.Header.Values(k)) > 0 {
-			if isCustomWriteCondition(r, path, k) || isCustomReadCondition(r, path, k) {
+			if isCustomWriteCondition(r, path, k) || isCustomReadCondition(r, path, k) || isReferenceCondition(r, path, k) {
 				continue
 			}
 			problem(w, 501, "Conditional requests are not implemented.")
