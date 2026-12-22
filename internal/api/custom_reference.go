@@ -13,54 +13,108 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
 
-func customReferencePath(path string) (set, id, nav string, ok bool) {
+func customReferencePath(path string) (set, id, nav, childID string, ok bool) {
 	prefix, tail, found := strings.Cut(path, "/")
 	if !found {
 		return
 	}
 	nav, found = strings.CutSuffix(tail, "/$ref")
 	key := customKeyedPath.FindStringSubmatch(prefix)
-	if !found || key == nil || key[1] == entity || !guid.MatchString(key[2]) || !customNavigationName.MatchString(nav) {
-		return "", "", "", false
+	if !found || key == nil || key[1] == entity || !guid.MatchString(key[2]) {
+		return "", "", "", "", false
 	}
-	return key[1], strings.ToLower(key[2]), nav, true
+	if name, child, keyed := strings.Cut(nav, "("); keyed {
+		value, closed := strings.CutSuffix(child, ")")
+		if !closed || !guid.MatchString(value) {
+			return "", "", "", "", false
+		}
+		nav, childID = name, strings.ToLower(value)
+	}
+	if !customNavigationName.MatchString(nav) {
+		return "", "", "", "", false
+	}
+	return key[1], strings.ToLower(key[2]), nav, childID, true
 }
 
 func isReferenceCondition(r *http.Request, path, header string) bool {
 	if header != "If-None-Match" || !nullCondition(r) || len(r.Header.Values("If-Match")) != 0 ||
-		(r.Method != http.MethodPut && r.Method != http.MethodDelete) {
+		(r.Method != http.MethodPut && r.Method != http.MethodPost && r.Method != http.MethodDelete) {
 		return false
 	}
-	_, _, _, ok := customReferencePath(path)
+	_, _, _, _, ok := customReferencePath(path)
 	return ok
 }
 
-func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p security.Principal, set, id, nav string) {
-	if r.Method != http.MethodPut && r.Method != http.MethodDelete {
-		unsupported(w, "PUT, DELETE")
+func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p security.Principal, set, id, nav, childID string) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		unsupported(w, "PUT, POST, DELETE")
 		return
 	}
-	writer, ok := s.records.(records.CustomReferenceWriter)
-	if !ok {
-		problem(w, 404, "Resource not found.")
-		return
-	}
-	if r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values("Prefer")) > 0 {
-		problem(w, 400, "Reference writes do not support query options or preferences.")
+	if len(r.Header.Values("Prefer")) > 0 || (r.URL.ForceQuery && r.URL.RawQuery == "") {
+		problem(w, 400, "Reference writes do not support preferences or empty query options.")
 		return
 	}
 	var target *records.RecordReference
-	if r.Method == http.MethodPut {
+	var collection bool
+	switch r.Method {
+	case http.MethodPut, http.MethodPost:
+		if childID != "" || r.URL.RawQuery != "" {
+			problem(w, 400, "Reference association takes no child key or query options.")
+			return
+		}
+		collection = r.Method == http.MethodPost
 		target = parseReferenceBody(w, r)
 		if target == nil {
 			problem(w, 400, "Expected one absolute same-service @odata.id GUID reference.")
 			return
 		}
-	} else if r.ContentLength != 0 {
-		problem(w, 400, "Reference deletion takes no request body.")
-		return
+	case http.MethodDelete:
+		if r.ContentLength != 0 {
+			problem(w, 400, "Reference deletion takes no request body.")
+			return
+		}
+		if childID != "" {
+			if r.URL.RawQuery != "" {
+				problem(w, 400, "Specify only one child reference.")
+				return
+			}
+			collection = true
+			target = &records.RecordReference{ID: childID}
+		} else if r.URL.RawQuery != "" {
+			if len(r.URL.RawQuery) > 8192 {
+				problem(w, 400, "Reference query too long.")
+				return
+			}
+			query, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil || len(query) != 1 || len(query["$id"]) != 1 {
+				problem(w, 400, "Expected exactly one $id reference.")
+				return
+			}
+			collection = true
+			target = parseLocalReference(r, query["$id"][0])
+			if target == nil {
+				problem(w, 400, "Expected an absolute same-service $id GUID reference.")
+				return
+			}
+		}
 	}
-	if err := writer.SetCustomReference(r.Context(), p, set, id, nav, target); err != nil {
+	var err error
+	if collection {
+		writer, ok := s.records.(records.CustomCollectionReferenceWriter)
+		if !ok {
+			problem(w, 404, "Resource not found.")
+			return
+		}
+		err = writer.ChangeCustomCollectionReference(r.Context(), p, set, id, nav, *target, r.Method == http.MethodDelete)
+	} else {
+		writer, ok := s.records.(records.CustomReferenceWriter)
+		if !ok {
+			problem(w, 404, "Resource not found.")
+			return
+		}
+		err = writer.SetCustomReference(r.Context(), p, set, id, nav, target)
+	}
+	if err != nil {
 		operationProblem(w, err)
 		return
 	}

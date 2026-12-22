@@ -1,0 +1,88 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/security"
+)
+
+var _ records.CustomCollectionReferenceWriter = (*Store)(nil)
+
+func (s *Store) ChangeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target records.RecordReference, remove bool) error {
+	if !validCustomGUID(id) || !validCustomGUID(target.ID) || (!remove && target.EntitySet == "") {
+		return records.ErrInvalidUpdate
+	}
+	for attempt := 0; ; attempt++ {
+		err := s.changeCustomCollectionReference(ctx, p, entitySet, id, navigation, target, remove)
+		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
+			return err
+		}
+	}
+}
+
+func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target records.RecordReference, remove bool) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	parent, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
+	if err != nil {
+		return err
+	}
+	lookup, err := loadLookupRoute(ctx, tx, parent.tableID, navigation)
+	if err != nil {
+		return err
+	}
+	if !lookup.reverse || !lookup.reverseWritable {
+		return records.ErrNotFound
+	}
+	if target.EntitySet != "" && target.EntitySet != lookup.targetSet {
+		return records.ErrInvalidUpdate
+	}
+	child, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "write")
+	if err != nil {
+		return err
+	}
+	if err := validateCustomPrimary(ctx, tx, child); err != nil {
+		return err
+	}
+	// Reverse collection writes are ordinary child lookup updates. Resolve
+	// the forward path with the same independent grants, FK checks, route
+	// checks and mutation opt-in used by single-valued PATCH and $ref.
+	ref, err := prepareCustomReference(ctx, tx, p, child, lookup.targetSet, lookup.forwardNavigation, "write", &records.RecordReference{EntitySet: entitySet, ID: id})
+	if err != nil {
+		return err
+	}
+	if ref.target != parent || ref.field.column != (pgx.Identifier{lookup.column}).Sanitize() {
+		return fmt.Errorf("inconsistent reverse reference mapping")
+	}
+	if err := ref.lockTarget(ctx, tx); err != nil {
+		return err
+	}
+	if remove {
+		// Never detach a child from a different parent. Lock the matching
+		// child inside this transaction before clearing the shared lookup.
+		relation := pgx.Identifier{"record_data", child.relation}.Sanitize()
+		key := pgx.Identifier{child.primary}.Sanitize()
+		var exists int
+		err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid AND "+ref.field.column+"=$2::uuid FOR UPDATE", target.ID, id).Scan(&exists)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return records.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		ref.field.value = nil
+	}
+	if err := updateCustomFields(ctx, tx, child, target.ID, []customWriteField{ref.field}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}

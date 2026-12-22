@@ -2254,7 +2254,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("GET", refURL, "admin", "", 405)
-	request("POST", refURL, "admin", refBody(replacementParent), 405)
+	request("POST", refURL, "admin", refBody(replacementParent), 404)
 	refWrite("DELETE", reversePath+"/$ref", "admin", "", 404)
 	refWrite("PUT", refURL, "unknown", refBody(replacementParent), 403)
 	refWrite("PUT", refURL, "reader", refBody(replacementParent), 403)
@@ -2716,6 +2716,93 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("DELETE", conditionalBoundURL, "admin", "", 204)
 
+	// Reverse collection mutations are explicitly enabled separately and
+	// resolve to the same child foreign-key mutation as the forward path.
+	childRefBody := `{"@odata.id":"` + srv.URL + customRecordPath + `"}`
+	reverseRef := reversePath + "/$ref"
+	childRemoval := reversePath + "(" + routeRowID + ")/$ref"
+	otherReverse := strings.Replace(reversePath, originalParent, replacementParent, 1)
+	otherRemoval := otherReverse + "(" + routeRowID + ")/$ref"
+	queryRemoval := func(path string) string { return path + "/$ref?$id=" + url.QueryEscape(srv.URL+customRecordPath) }
+	reverseBefore := bindingRead()
+	refWrite("POST", reverseRef, "admin", childRefBody, 404)
+	refWrite("DELETE", childRemoval, "admin", "", 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reverse_reference_write=true WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	for _, revoked := range []struct{ entity, operation string }{
+		{"fixture_records", "read"}, {"fixture_records", "write"}, {"fixture_records", "append"},
+		{"navigation_parents", "read"}, {"navigation_parents", "appendto"},
+	} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+		refWrite("POST", otherReverse+"/$ref", "reader", childRefBody, 403)
+		refWrite("DELETE", childRemoval, "reader", "", 403)
+		refWrite("DELETE", queryRemoval(reversePath), "reader", "", 403)
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,$3,'global')`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, op := range []string{"read", "write"} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation=$2`, role, op); err != nil {
+			t.Fatal(err)
+		}
+		refWrite("POST", otherReverse+"/$ref", "reader", childRefBody, 403)
+		refWrite("DELETE", childRemoval, "reader", "", 403)
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup',$2)`, role, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refWrite("POST", reverseRef, "admin", refBody(replacementParent), 400) // wrong child table
+	refWrite("POST", reverseRef, "admin", `{"@odata.id":"https://example.invalid`+customRecordPath+`"}`, 400)
+	refWrite("POST", reverseRef, "admin", `{"@odata.id":"`+srv.URL+strings.Replace(customRecordPath, routeRowID, missingTarget, 1)+`"}`, 404)
+	refWrite("POST", strings.Replace(reverseRef, originalParent, missingTarget, 1), "admin", childRefBody, 404)
+	refWrite("DELETE", otherRemoval, "admin", "", 404) // wrong parent
+	refWrite("DELETE", queryRemoval(otherReverse), "admin", "", 404)
+	refWrite("DELETE", reverseRef, "admin", "", 404) // never clear collection
+	refWrite("DELETE", childRemoval+"?$id="+url.QueryEscape(srv.URL+customRecordPath), "admin", "", 400)
+	refWrite("DELETE", queryRemoval(reversePath)+"&$id="+url.QueryEscape(srv.URL+customRecordPath), "admin", "", 400)
+	refWrite("DELETE", reverseRef+"?$id="+url.QueryEscape("https://example.invalid"+customRecordPath), "admin", "", 400)
+	refWrite("DELETE", reverseRef+"?$id="+url.QueryEscape(srv.URL+base+targetKey(replacementParent)), "admin", "", 400)
+	requestWithHeaders("POST", reverseRef, "admin", childRefBody, 501, http.Header{"If-Match": {"*"}})
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=false WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("POST", otherReverse+"/$ref", "admin", childRefBody, 404)
+	refWrite("DELETE", childRemoval, "admin", "", 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=true WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ADD CONSTRAINT reverse_test_required CHECK (id<>'`+routeRowID+`' OR parent_lookup IS NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("DELETE", childRemoval, "admin", "", 400)
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP CONSTRAINT reverse_test_required`); err != nil {
+		t.Fatal(err)
+	}
+	if bindingRead() != reverseBefore {
+		t.Fatal("failed reverse mutations changed child")
+	}
+	refWrite("POST", otherReverse+"/$ref", "reader", childRefBody, 204)
+	reparented := bindingRead()
+	if reparented.parent != replacementParent || reparented.alternate != reverseBefore.alternate || reparented.title != reverseBefore.title || reparented.version == reverseBefore.version {
+		t.Fatalf("reverse association not atomic: %+v", reparented)
+	}
+	refWrite("DELETE", childRemoval, "reader", "", 404)
+	refValue(&replacementParent)
+	refWrite("DELETE", queryRemoval(otherReverse), "reader", "", 204)
+	refValue(nil)
+	refWrite("DELETE", otherRemoval, "reader", "", 404)
+	request("GET", customRecordPath, "reader", "", 200)
+	request("GET", base+targetKey(replacementParent), "reader", "", 200)
+	refWrite("POST", reverseRef, "reader", childRefBody, 204)
+	refValue(&originalParent)
+	refWrite("DELETE", childRemoval, "reader", "", 204)
+	refValue(nil)
+	refWrite("POST", reverseRef, "reader", childRefBody, 204)
+	refValue(&originalParent)
+
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
 		t.Fatal(err)
 	}
@@ -2739,6 +2826,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", navigationPath, "reader", "", 403)
 	refWrite("PUT", refURL, "reader", refBody(replacementParent), 403)
 	refWrite("DELETE", refURL, "reader", "", 403)
+	refWrite("POST", reverseRef, "reader", childRefBody, 403)
+	refWrite("DELETE", childRemoval, "reader", "", 403)
 	refValue(&originalParent)
 	request("GET", expandPath, "reader", "", 403)
 	request("GET", countURL, "reader", "", 403)

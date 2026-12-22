@@ -49,3 +49,10 @@ type RecordReference struct {
 type CustomReferenceWriter interface {
 	SetCustomReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target *RecordReference) error
 }
+
+// CustomCollectionReferenceWriter mutates the child lookup on an authorized
+// reverse collection. Remove only detaches a child currently in that collection.
+// An empty target EntitySet denotes a GUID key relative to the collection.
+type CustomCollectionReferenceWriter interface {
+	ChangeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target RecordReference, remove bool) error
+}
