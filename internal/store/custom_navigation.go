@@ -162,7 +162,7 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 	if err := tx.Commit(ctx); err != nil {
 		return out, err
 	}
-	return records.ExpandedRecord{Values: page.Rows[0], Related: related}, nil
+	return records.ExpandedRecord{Record: page.Rows[0], Related: related}, nil
 }
 
 // The direct navigation and expansion paths resolve the same relationship,
@@ -242,7 +242,7 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 		if err != nil {
 			return records.RelatedRecord{}, err
 		}
-		out.Values = page.Rows[0]
+		out.Record = &page.Rows[0]
 	}
 	if parent == nil && selected != nil {
 		columns, err := loadCustomColumns(ctx, tx, target.tableID)

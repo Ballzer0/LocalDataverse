@@ -24,13 +24,13 @@ type customColumn struct {
 	secured, primary bool
 }
 
-func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (map[string]*string, error) {
+func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (records.Record, error) {
 	if id == "" {
-		return nil, records.ErrNotFound
+		return records.Record{}, records.ErrNotFound
 	}
 	page, err := s.readCustomRecords(ctx, p, entitySet, id, selected, records.PageRequest{})
 	if err != nil {
-		return nil, err
+		return records.Record{}, err
 	}
 	return page.Rows[0], nil
 }
@@ -98,6 +98,9 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 	// catalog, are checked and quoted, and are independent of request input.
 	keyColumn := pgx.Identifier{primary}.Sanitize()
 	from := " FROM " + pgx.Identifier{"record_data", relation}.Sanitize() + " AS " + customRecordSource
+	if route.versioned {
+		projection = append(projection, pgx.Identifier{customRecordSource, "_ldv_version"}.Sanitize()+"::text")
+	}
 	q := "SELECT " + strings.Join(projection, ",")
 	var count *int
 	var rows pgx.Rows
@@ -142,7 +145,7 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 			count = &n
 		}
 		if limit == 0 {
-			return records.RecordPage{Rows: []map[string]*string{}, Count: count}, nil
+			return records.RecordPage{Rows: []records.Record{}, Count: count}, nil
 		}
 		if request.After != "" {
 			where, args, err = order.after(ctx, tx, from, where, args, request.After)
@@ -156,29 +159,36 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 	if err != nil {
 		return records.RecordPage{}, err
 	}
-	decode := func(r pgx.CollectableRow) (map[string]*string, error) {
+	decode := func(r pgx.CollectableRow) (records.Record, error) {
 		values := make([]*string, len(names))
 		dest := make([]any, len(values))
 		for i := range values {
 			dest[i] = &values[i]
 		}
+		var version string
+		if route.versioned {
+			dest = append(dest, &version)
+		}
 		if err := r.Scan(dest...); err != nil {
-			return nil, err
+			return records.Record{}, err
+		}
+		if route.versioned && !validCustomGUID(version) {
+			return records.Record{}, fmt.Errorf("invalid custom record version")
 		}
 		out := make(map[string]*string, len(names))
 		for i, name := range names {
 			out[name] = values[i]
 		}
-		return out, nil
+		return records.Record{Values: out, Version: version}, nil
 	}
-	var result []map[string]*string
+	var result []records.Record
 	if id != "" {
-		var row map[string]*string
+		var row records.Record
 		row, err = pgx.CollectExactlyOneRow(rows, decode)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return records.RecordPage{}, records.ErrNotFound
 		}
-		result = []map[string]*string{row}
+		result = []records.Record{row}
 	} else {
 		result, err = pgx.CollectRows(rows, decode)
 	}
@@ -186,12 +196,12 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 		return records.RecordPage{}, err
 	}
 	if result == nil {
-		result = []map[string]*string{}
+		result = []records.Record{}
 	}
 	page := records.RecordPage{Rows: result, Count: count}
 	if id == "" && request.Top < 0 && len(result) > request.PageSize {
 		page.Rows = result[:request.PageSize]
-		last := page.Rows[request.PageSize-1][primary]
+		last := page.Rows[request.PageSize-1].Values[primary]
 		if last == nil {
 			return records.RecordPage{}, fmt.Errorf("null custom cursor key")
 		}
@@ -202,15 +212,16 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 
 type customRoute struct {
 	tableID, relation, primary string
+	versioned                  bool
 }
 
 func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string) (customRoute, error) {
 	var route customRoute
 	var ownership string
 	var allowDelete, allowUpdate, allowCreate bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate)
+		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -227,7 +238,38 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 	if !recordIdentifier.MatchString(route.relation) || !recordIdentifier.MatchString(route.primary) {
 		return customRoute{}, fmt.Errorf("invalid custom record route")
 	}
+	if route.versioned {
+		if err := validateVersionedRoute(ctx, tx, route); err != nil {
+			return customRoute{}, err
+		}
+	}
 	return route, nil
+}
+
+// A migration must install both the private UUID column and the exact
+// enabled row trigger before advertising a versioned route. Fail closed
+// if these disagree. Permissions and route identity were checked first.
+func validateVersionedRoute(ctx context.Context, tx pgx.Tx, route customRoute) error {
+	var valid bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+		JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+		JOIN pg_catalog.pg_trigger t ON t.tgrelid=c.oid
+		WHERE n.nspname='record_data' AND c.relname=$1
+		AND a.attname='_ldv_version' AND a.atttypid='pg_catalog.uuid'::regtype
+		AND a.attnotnull AND NOT a.attisdropped AND a.attgenerated=''
+		AND t.tgfoid='record_data.refresh_record_version()'::regprocedure
+		AND t.tgtype=23 AND t.tgenabled IN ('O','A')
+		AND NOT t.tgisinternal AND t.tgattr::text='' AND t.tgnargs=0 AND t.tgqual IS NULL
+	)`, route.relation).Scan(&valid)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return fmt.Errorf("versioned custom route lacks its private version column or trigger")
+	}
+	return nil
 }
 
 func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string) error {

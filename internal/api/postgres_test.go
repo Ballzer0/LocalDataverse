@@ -1870,6 +1870,106 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", strings.Replace(reversePath, navRecordID, secondCustomID, 1), "reader", "", 404)
 	request("GET", reversePath+"?"+strings.TrimPrefix(protectedCount, "?"), "reader", "", 403)
 	request("PATCH", reversePath, "admin", `{}`, 405)
+	// Versioning remains opt-in and cannot be enabled through HTTP. A
+	// registered route with a missing private version column/trigger fails closed.
+	h, raw = request("GET", customRecordPath, "reader", "", 200)
+	if h.Get("ETag") != "" || strings.Contains(raw, `"@odata.etag"`) {
+		t.Fatal("non-versioned route emitted an ETag")
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET emit_version=true WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", customRecordPath, "reader", "", 500)
+	request("GET", customRecordPath, "unknown", "", 403)
+	for _, relation := range []string{"fixture_records", "navigation_parents"} {
+		// Identifiers come from the test's trusted fixture definitions.
+		for _, q := range []string{
+			"ALTER TABLE record_data." + relation + " ADD COLUMN _ldv_version uuid NOT NULL DEFAULT gen_random_uuid()",
+			"CREATE TRIGGER ldv_version BEFORE INSERT OR UPDATE ON record_data." + relation + " FOR EACH ROW EXECUTE FUNCTION record_data.refresh_record_version()",
+		} {
+			if _, err := fixtures.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET emit_version=true WHERE table_id=$1`, navTableID); err != nil {
+		t.Fatal(err)
+	}
+	tagOf := func(body string) string {
+		t.Helper()
+		var row map[string]any
+		if err := json.Unmarshal([]byte(body), &row); err != nil {
+			t.Fatal(err)
+		}
+		tag, ok := row["@odata.etag"].(string)
+		if !ok || !strings.HasPrefix(tag, `W/"`) || !strings.HasSuffix(tag, `"`) ||
+			!guid.MatchString(strings.TrimSuffix(strings.TrimPrefix(tag, `W/"`), `"`)) || row["_ldv_version"] != nil {
+			t.Fatalf("invalid versioned record: %s", body)
+		}
+		return tag
+	}
+	h, raw = request("GET", customRecordPath+"?$select=title,private", "reader", "", 200)
+	oldTag := tagOf(raw)
+	if h.Get("ETag") != oldTag || strings.Contains(raw, `"private":`) {
+		t.Fatalf("versioned projection: %v %s", h, raw)
+	}
+	_, raw = request("GET", customRecordPath+"?$select=id", "reader", "", 200)
+	if tagOf(raw) != oldTag {
+		t.Fatal("version changed between projections")
+	}
+	request("GET", customRecordPath+"?$select=_ldv_version", "admin", "", 400)
+	patch(customRecordPath, "admin", `{"_ldv_version":"`+navRecordID+`"}`, 400)
+	_, raw = request("GET", navigationPath, "reader", "", 200)
+	parentTag := tagOf(raw)
+	_, raw = request("GET", expandPath, "reader", "", 200)
+	var versionedExpansion struct {
+		Tag    string         `json:"@odata.etag"`
+		Parent map[string]any `json:"parentAccount"`
+	}
+	if err := json.Unmarshal([]byte(raw), &versionedExpansion); err != nil || versionedExpansion.Tag != oldTag || versionedExpansion.Parent["@odata.etag"] != parentTag {
+		t.Fatalf("expanded versions do not match their records: %s", raw)
+	}
+	_, raw = request("GET", reversePath+"?$select=id&$filter="+url.QueryEscape("id eq "+routeRowID), "reader", "", 200)
+	versionedRows, _ := readPage(raw)
+	if len(versionedRows) != 1 || versionedRows[0]["@odata.etag"] != oldTag {
+		t.Fatalf("reverse collection token: %s", raw)
+	}
+	// Changes from either the API or a migration/operator invalidate the
+	// row token, even for a secured property omitted from this projection.
+	patch(customRecordPath, "admin", `{"private":"changed by authorized writer"}`, 204)
+	_, raw = request("GET", customRecordPath+"?$select=title,private", "reader", "", 200)
+	newTag := tagOf(raw)
+	if newTag == oldTag || strings.Contains(raw, "changed by authorized writer") {
+		t.Fatalf("version did not rotate or write leaked: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title=title WHERE id=$1`, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", customRecordPath, "reader", "", 200)
+	if tagOf(raw) == newTag {
+		t.Fatal("database update did not rotate the row version")
+	}
+	h, _ = request("POST", customCollection, "admin", `{"title":"Versioned insert"}`, 204)
+	versionedURL := h.Get("OData-EntityId")
+	_, raw = request("GET", versionedURL, "admin", "", 200)
+	createdTag := tagOf(raw)
+	request("DELETE", versionedURL, "admin", "", 204)
+	explicitKey := strings.TrimSuffix(strings.TrimPrefix(versionedURL, customCollection+"("), ")")
+	request("POST", customCollection, "admin", `{"id":"`+explicitKey+`","title":"Recreated versioned row"}`, 204)
+	_, raw = request("GET", versionedURL, "admin", "", 200)
+	if tagOf(raw) == createdTag {
+		t.Fatal("recreated record reused stale version")
+	}
+	request("DELETE", versionedURL, "admin", "", 204)
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DISABLE TRIGGER ldv_version`); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", customRecordPath, "admin", "", 500)
+	patch(customRecordPath, "admin", `{"title":"invalid version configuration"}`, 500)
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ENABLE TRIGGER ldv_version`); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
 		t.Fatal(err)
 	}

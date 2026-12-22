@@ -12,7 +12,7 @@ var ErrInvalidNavigationQuery = errors.New("invalid record navigation query")
 type RelatedRecord struct {
 	Collection *RecordPage
 	EntitySet  string
-	Values     map[string]*string // nil for an authorized null lookup
+	Record     *Record // nil for an authorized null lookup
 }
 
 type CustomNavigator interface {
@@ -31,7 +31,7 @@ type RecordExpansion struct {
 }
 
 type ExpandedRecord struct {
-	Values  map[string]*string
+	Record  Record
 	Related map[string]RelatedRecord
 }
 

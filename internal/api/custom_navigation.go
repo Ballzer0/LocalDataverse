@@ -151,11 +151,12 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 		writeCustomCount(w, related.Collection.Count)
 	case related.Collection != nil:
 		jsonReply(w, 200, customListPayload(w, *related.Collection, related.EntitySet, set, scope, query, page.PageSize, preferred))
-	case related.Values == nil:
+	case related.Record == nil:
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		contextURL := "$metadata#" + related.EntitySet + "/$entity"
-		related.Values["@odata.context"] = &contextURL
-		jsonReply(w, 200, related.Values)
+		data := customRecordPayload(*related.Record)
+		data["@odata.context"] = &contextURL
+		jsonReply(w, 200, data)
 	}
 }

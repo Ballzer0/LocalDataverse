@@ -25,7 +25,7 @@ const MaxCustomOrderTerms = 8
 // is always included. Fields absent from the result must not be inferred.
 type CustomReader interface {
 	CustomRecords(ctx context.Context, p security.Principal, entitySet string, selected map[string]bool, request PageRequest) (RecordPage, error)
-	CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (map[string]*string, error)
+	CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (Record, error)
 }
 
 // CustomDeleter deletes one GUID-keyed record on a migration-enabled route.
@@ -82,8 +82,15 @@ type ComparisonFilter struct {
 	Kind         LiteralKind
 }
 
+// Record exposes authorized values and an optional opaque row version.
+// The transport chooses how to render the version; it is not a property.
+type Record struct {
+	Values  map[string]*string
+	Version string
+}
+
 type RecordPage struct {
-	Rows      []map[string]*string
+	Rows      []Record
 	NextAfter string
 	Count     *int // count before the page boundary, when requested
 }

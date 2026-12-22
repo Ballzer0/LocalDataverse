@@ -111,8 +111,8 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		var row records.ExpandedRecord
 		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, expansions, size)
 		if err == nil {
-			result := make(map[string]any, len(row.Values)+1+len(row.Related))
-			for field, value := range row.Values {
+			result := make(map[string]any, len(row.Record.Values)+2+len(row.Related))
+			for field, value := range customRecordPayload(row.Record) {
 				result[field] = value
 			}
 			result["@odata.context"] = contextURL + "/$entity"
@@ -120,11 +120,15 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			for _, expand := range query.expand {
 				related := row.Related[expand.name]
 				if related.Collection == nil {
-					result[expand.name] = related.Values
+					if related.Record == nil {
+						result[expand.name] = nil
+					} else {
+						result[expand.name] = customRecordPayload(*related.Record)
+					}
 					continue
 				}
 				hasPagedCollection = hasPagedCollection || expand.query.top < 0
-				result[expand.name] = related.Collection.Rows
+				result[expand.name] = customRecordList(related.Collection.Rows)
 				if related.Collection.NextAfter != "" {
 					scope := entitySet + "(" + id + ")/" + expand.name
 					result[expand.name+"@odata.nextLink"] = customNextLink(entitySet, scope, related.Collection.NextAfter, expand.query, size)
@@ -136,13 +140,17 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			payload = result
 		}
 	} else {
-		var row map[string]*string
+		var row records.Record
 		row, err = reader.CustomRecord(r.Context(), p, entitySet, id, query.selected)
 		if err == nil {
 			contextURL += "/$entity"
-			row["@odata.context"] = &contextURL
+			data := customRecordPayload(row)
+			data["@odata.context"] = &contextURL
+			if row.Version != "" {
+				w.Header().Set("ETag", weakRecordETag(row.Version))
+			}
+			payload = data
 		}
-		payload = row
 	}
 	switch {
 	case errors.Is(err, records.ErrInvalidFilter):
@@ -178,8 +186,29 @@ func customListRequest(r *http.Request, query customReadQuery, set, scope string
 	return out, preferred, true
 }
 
+func weakRecordETag(version string) string {
+	return `W/"` + version + `"`
+}
+
+func customRecordPayload(row records.Record) map[string]*string {
+	out := maps.Clone(row.Values)
+	if row.Version != "" {
+		tag := weakRecordETag(row.Version)
+		out["@odata.etag"] = &tag
+	}
+	return out
+}
+
+func customRecordList(rows []records.Record) []map[string]*string {
+	out := make([]map[string]*string, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, customRecordPayload(row))
+	}
+	return out
+}
+
 func customListPayload(w http.ResponseWriter, page records.RecordPage, targetSet, sourceSet, scope string, query customReadQuery, size int, preferred bool) map[string]any {
-	list := map[string]any{"@odata.context": "$metadata#" + targetSet, "value": page.Rows}
+	list := map[string]any{"@odata.context": "$metadata#" + targetSet, "value": customRecordList(page.Rows)}
 	if page.Count != nil {
 		list["@odata.count"] = *page.Count
 	}
