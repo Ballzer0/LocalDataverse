@@ -543,6 +543,7 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 			operationProblem(w, err)
 			return
 		}
+		w.Header().Set("OData-EntityId", base+entitySet+"("+id+")")
 	} else {
 		key, err := upserter.UpsertCustomRecord(r.Context(), p, entitySet, id, changes.Fields)
 		if err != nil {
@@ -566,8 +567,12 @@ func parseCustomUpdate(w http.ResponseWriter, r *http.Request, updateOnly bool) 
 			out.Fields[name] = value
 			continue
 		}
-		if _, conflict := raw[nav]; conflict || value == nil || len(out.References) >= records.MaxReferenceChanges {
+		if _, conflict := raw[nav]; conflict || len(out.References) >= records.MaxReferenceChanges {
 			return records.RecordUpdate{}, false
+		}
+		if value == nil {
+			out.References[nav] = nil
+			continue
 		}
 		ref := parseBindReference(r, *value)
 		if ref == nil {
@@ -604,7 +609,7 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty, allow
 		field, ok := token.(string)
 		nav, isBinding := strings.CutSuffix(field, "@odata.bind")
 		if err != nil || !ok || (!customProperty.MatchString(field) &&
-			!(allowBindings && isBinding && customNavigationName.MatchString(nav))) {
+			!(allowBindings && customNavigationName.MatchString(nav))) {
 			return nil, false
 		}
 		if _, exists := out[field]; exists {
@@ -612,6 +617,11 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty, allow
 		}
 		var value *string
 		if err := d.Decode(&value); err != nil || (value != nil && strings.ContainsRune(*value, 0)) {
+			return nil, false
+		}
+		// A bare navigation may only carry null. Lowercase names can also
+		// be structural properties, so store-side catalog resolution decides.
+		if !isBinding && !customProperty.MatchString(field) && value != nil {
 			return nil, false
 		}
 		out[field] = value

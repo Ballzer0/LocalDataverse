@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/jackc/pgx/v5"
 
@@ -17,6 +18,47 @@ func (s *Store) SetCustomReference(ctx context.Context, p security.Principal, en
 	return s.UpdateCustomRecord(ctx, p, entitySet, id, records.RecordUpdate{
 		References: map[string]*records.RecordReference{navigation: ref},
 	}, nil)
+}
+
+// Bare null properties may name structural fields or single-valued
+// navigations. Resolve only unambiguous catalog navigation names, using the
+// same collision/eligibility rules as reads. Ordinary field validation still
+// handles non-navigation properties. Do not mutate the caller's maps because
+// the transaction can retry with a different catalog snapshot.
+func resolveNullReferences(ctx context.Context, tx pgx.Tx, source customRoute, changes records.RecordUpdate) (records.RecordUpdate, error) {
+	var nullable []string
+	for name, value := range changes.Fields {
+		if value == nil {
+			nullable = append(nullable, name)
+		}
+	}
+	if len(nullable) == 0 {
+		return changes, nil
+	}
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT navigation FROM candidates
+		WHERE source_id=$1::uuid AND navigation=ANY($2::text[]) AND matches=1`, source.tableID, nullable)
+	if err != nil {
+		return records.RecordUpdate{}, err
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return records.RecordUpdate{}, err
+	}
+	if len(names) == 0 {
+		return changes, nil
+	}
+	out := records.RecordUpdate{Fields: maps.Clone(changes.Fields), References: maps.Clone(changes.References)}
+	if out.References == nil {
+		out.References = make(map[string]*records.RecordReference, len(names))
+	}
+	for _, name := range names {
+		if _, duplicate := out.References[name]; duplicate || len(out.References) >= records.MaxReferenceChanges {
+			return records.RecordUpdate{}, records.ErrInvalidUpdate
+		}
+		delete(out.Fields, name)
+		out.References[name] = nil
+	}
+	return out, nil
 }
 
 type preparedReference struct {

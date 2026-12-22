@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/store"
 )
 
@@ -2364,7 +2365,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	bindingRead := func() bindingState {
 		t.Helper()
 		var state bindingState
-		if err := fixtures.QueryRow(ctx, `SELECT title,parent_lookup::text,alternate_lookup::text,_ldv_version::text FROM record_data.fixture_records WHERE id=$1`, routeRowID).Scan(&state.title, &state.parent, &state.alternate, &state.version); err != nil {
+		if err := fixtures.QueryRow(ctx, `SELECT title,COALESCE(parent_lookup::text,''),COALESCE(alternate_lookup::text,''),_ldv_version::text FROM record_data.fixture_records WHERE id=$1`, routeRowID).Scan(&state.title, &state.parent, &state.alternate, &state.version); err != nil {
 			t.Fatal(err)
 		}
 		return state
@@ -2396,7 +2397,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	bind("admin", `{`+binding("parentAccount", targetKey(replacementParent))+`,"id":"`+replacementParent+`"}`, 400)
 	bind("admin", `{`+binding("parentAccount", targetKey(replacementParent))+`,"parent_lookup":null}`, 400)
 	for _, body := range []string{
-		`{"parentAccount@odata.bind":null}`, `{"parentAccount@odata.bind":[]}`,
+		`{"parentAccount@odata.bind":[]}`,
 		`{` + binding("parentAccount", targetKey(replacementParent)) + `,` + binding("parentAccount", targetKey(originalParent)) + `}`,
 		`{` + binding("parentAccount", targetKey(replacementParent)) + `,"parentAccount":null}`,
 		`{` + binding("parentAccount", "https://example.invalid"+base+targetKey(replacementParent)) + `}`,
@@ -2430,6 +2431,91 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if finalBinding.parent != originalParent || finalBinding.alternate != originalParent ||
 		finalBinding.title != afterBinding.title || finalBinding.version == afterBinding.version {
 		t.Fatalf("conditional binding failed: %+v", finalBinding)
+	}
+	// Both Microsoft-documented clearing forms share the lookup grants
+	// and the source ETag, including when mixed with structural updates.
+	clearBody := `{"parentAccount":null,"alternateAccount@odata.bind":null,"title":"Cleared both lookups"}`
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='write'`, role); err != nil {
+		t.Fatal(err)
+	}
+	bind("reader", clearBody, 403)
+	bind("reader", `{"parentAccount@odata.bind":null}`, 403)
+	if bindingRead() != finalBinding {
+		t.Fatal("denied clearing altered record")
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','write')`, role); err != nil {
+		t.Fatal(err)
+	}
+	requestWithHeaders("PATCH", customRecordPath, "admin", clearBody, 412, http.Header{"If-Match": {weakRecordETag(initialBinding.version)}})
+	bind("admin", `{"parentAccount":null,"parentAccount@odata.bind":null}`, 400)
+	bind("admin", `{"parent_lookup":null}`, 400)
+	bind("admin", `{"parentAccount":"not a null reference"}`, 400)
+	bind("admin", `{"unknownNavigation":null}`, 400)
+	request("PATCH", customRecordPath, "admin", clearBody, 400)
+	request("POST", customCollection, "admin", clearBody, 400)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=false WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	bind("admin", clearBody, 404)
+	bind("admin", `{"parentAccount@odata.bind":null}`, 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	// Database nullability is still authoritative, with no partial commit.
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ADD CONSTRAINT ref_test_required CHECK (id<>'`+routeRowID+`' OR parent_lookup IS NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	bind("admin", clearBody, 400)
+	if bindingRead() != finalBinding {
+		t.Fatal("failed clearing modified scalar or reference state")
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP CONSTRAINT ref_test_required`); err != nil {
+		t.Fatal(err)
+	}
+	h, raw = requestWithHeaders("PATCH", customRecordPath, "reader", clearBody, 204, http.Header{"If-Match": {weakRecordETag(finalBinding.version)}, "If-None-Match": {"null"}})
+	if h.Get("OData-EntityId") != customRecordPath || raw != "" {
+		t.Fatalf("invalid successful update response: %v %q", h, raw)
+	}
+	cleared := bindingRead()
+	if cleared.parent != "" || cleared.alternate != "" || cleared.title != "Cleared both lookups" ||
+		cleared.version == finalBinding.version {
+		t.Fatalf("atomic disassociation did not clear both lookups: %+v", cleared)
+	}
+	request("GET", navigationPath, "reader", "", 204)
+	request("GET", customRecordPath+"/alternateAccount", "reader", "", 204)
+	request("GET", base+"navigation_parents("+originalParent+")", "reader", "", 200)
+	bind("reader", restoreTarget, 204)
+	// Lowercase names are not guessed by the transport: the catalog
+	// distinguishes a structural null from a navigation null.
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET referencing_navigation='parent_account' WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	bind("reader", `{"parent_account":null,"external_id":null}`, 204)
+	if state := bindingRead(); state.parent != "" || state.alternate != originalParent {
+		t.Fatalf("lowercase navigation was not cleared: %+v", state)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET referencing_navigation='parentAccount' WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	bind("reader", restoreTarget, 204)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET referencing_navigation='external_id' WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	// A catalog scalar collision must never be interpreted as a reference.
+	bind("admin", `{"external_id@odata.bind":null}`, 404)
+	bind("reader", `{"external_id":null}`, 204)
+	refValue(&originalParent)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET referencing_navigation='parentAccount' WHERE id=$1`, navRelationshipID); err != nil {
+		t.Fatal(err)
+	}
+	beforeLimit := bindingRead()
+	tooMany := []string{`"parentAccount":null`}
+	for n := range records.MaxReferenceChanges {
+		tooMany = append(tooMany, binding("notNavigation"+strconv.Itoa(n), targetKey(originalParent)))
+	}
+	bind("admin", "{"+strings.Join(tooMany, ",")+"}", 400)
+	if bindingRead() != beforeLimit {
+		t.Fatal("reference-count limit modified the source")
 	}
 
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {

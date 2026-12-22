@@ -22,7 +22,7 @@ var _ records.CustomUpdater = (*Store)(nil)
 func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate, version *string) error {
 	for attempt := 0; ; attempt++ {
 		err := s.updateCustomRecord(ctx, p, entitySet, id, changes, version)
-		if (version == nil && len(changes.References) == 0) || attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
+		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
 			return err
 		}
 	}
@@ -45,6 +45,10 @@ func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, en
 		return err
 	}
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
+		return err
+	}
+	changes, err = resolveNullReferences(ctx, tx, route, changes)
+	if err != nil {
 		return err
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields)
