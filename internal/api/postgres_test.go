@@ -3046,6 +3046,39 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 	}
 	originalParent, replacementParent := navRecordID, emptyParentID
+	// Declare physical keys on the target independently of the source.
+	// Use escaped apostrophes, commas and an encoded # to exercise URI
+	// decoding exactly once. Local # behavior is not differential parity.
+	const targetSingleKey = "28596acc-1c8f-441f-b1e6-c90233888830"
+	const targetCompositeKey = "28596acc-1c8f-441f-b1e6-c90233888831"
+	for _, q := range []string{
+		`ALTER TABLE record_data.navigation_parents ADD COLUMN integration_code text UNIQUE, ADD COLUMN integration_region text DEFAULT 'north'`,
+		`ALTER TABLE record_data.navigation_parents ADD UNIQUE(integration_region,integration_code)`,
+		`UPDATE record_data.navigation_parents SET integration_code='D''Angelo, north' WHERE id='` + originalParent + `'`,
+		`UPDATE record_data.navigation_parents SET integration_code='E#2' WHERE id='` + replacementParent + `'`,
+		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)
+		 SELECT gen_random_uuid(),'` + navTableID + `',col,col,'String' FROM (VALUES ('integration_code'),('integration_region')) v(col)`,
+		`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES
+		 ('` + targetSingleKey + `','` + navTableID + `','target_code','TargetCode',1),
+		 ('` + targetCompositeKey + `','` + navTableID + `','target_pair','TargetPair',2)`,
+		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetSingleKey + `',table_id,id,1 FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name='integration_code'`,
+		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetCompositeKey + `',table_id,id,CASE logical_name WHEN 'integration_region' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name IN ('integration_code','integration_region')`,
+	} {
+		if _, err := fixtures.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey}); err != nil {
+			t.Error(err)
+		}
+	})
+	originalTargetAlias := "navigation_parents(integration_code=" + url.PathEscape("'D''Angelo, north'") + ")"
+	replacementTargetAlias := "navigation_parents(integration_code='E%232')"
+	replacementTargetComposite := "navigation_parents(integration_region='north',integration_code='E%232')"
+	missingTargetAlias := "navigation_parents(integration_code='missing')"
+	aliasRefBody := func(path string) string { return `{"@odata.id":"` + srv.URL + base + path + `"}` }
+	refWrite("PUT", refURL, "admin", aliasRefBody(replacementTargetAlias), 404)
 	refWrite("PUT", refURL, "admin", refBody(replacementParent), 404)
 	refWrite("DELETE", refURL, "admin", "", 404)
 	refValue(&originalParent)
@@ -3078,6 +3111,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, revoked.entity, revoked.operation); err != nil {
 			t.Fatal(err)
 		}
+		refWrite("PUT", refURL, "reader", aliasRefBody(replacementTargetAlias), 403)
+		refWrite("PUT", refURL, "reader", aliasRefBody(missingTargetAlias), 403)
 		refWrite("PUT", refURL, "reader", refBody(replacementParent), 403)
 		refWrite("DELETE", refURL, "reader", "", 403)
 		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,$3,'global')`, role, revoked.entity, revoked.operation); err != nil {
@@ -3111,6 +3146,49 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("PUT", refURL+"?$select=id", "admin", refBody(replacementParent), 400)
 	requestWithHeaders("PUT", refURL, "admin", refBody(replacementParent), 501, http.Header{"If-Match": {"*"}})
 	patch(customRecordPath, "admin", `{"parent_lookup":"`+replacementParent+`"}`, 400)
+	refValue(&originalParent)
+	// Rejected alternate targets do not mutate a reference. In particular
+	// a relative @odata.id, raw fragment and double-escaped input are invalid.
+	for _, path := range []string{
+		"navigation_parents(integration_code='E#2')",
+		"navigation_parents(integration_code='E%25232')",
+		"navigation_parents(integration_code='x%2Fy')",
+		"navigation_parents(integration_code='E%232',integration_code='E%232')",
+		"navigation_parents(integration_region='north')",
+		"navigation_parents(id='" + replacementParent + "')",
+		"fixture_records(title='anything')",
+		"navigation_parents(integration_code='E%232')?$select=id",
+	} {
+		refWrite("PUT", refURL, "admin", aliasRefBody(path), 400)
+	}
+	refWrite("PUT", refURL, "admin", aliasRefBody(missingTargetAlias), 404)
+	refWrite("PUT", refURL, "admin", `{"@odata.id":"`+base+replacementTargetAlias+`"}`, 400)
+	refWrite("PUT", refURL, "admin", `{"@odata.id":"https://example.invalid`+base+replacementTargetAlias+`"}`, 400)
+	refWrite("POST", refURL, "admin", aliasRefBody(replacementTargetAlias), 501)
+	refValue(&originalParent)
+	// Catalog key is mandatory; physical uniqueness alone does not suffice.
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.navigation_parents DROP CONSTRAINT navigation_parents_integration_code_key`); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("PUT", refURL, "reader", aliasRefBody(replacementTargetAlias), 500)
+	refWrite("PUT", refURL, "reader", aliasRefBody(replacementTargetComposite), 204)
+	refValue(&replacementParent)
+	// Changing the target alias does not rewrite the child's stored GUID
+	// and the old URI must no longer resolve in later transactions.
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.navigation_parents SET integration_code='renamed' WHERE id=$1`, replacementParent); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("PUT", refURL, "reader", aliasRefBody(replacementTargetComposite), 404)
+	refValue(&replacementParent)
+	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_region='north',integration_code='renamed')"), 204)
+	refValue(&replacementParent)
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.navigation_parents SET integration_code='E#2' WHERE id=$1`, replacementParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.navigation_parents ADD UNIQUE(integration_code)`); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("PUT", refURL, "reader", aliasRefBody(originalTargetAlias), 204)
 	refValue(&originalParent)
 	// The source update flag and validated physical FK are separate gates.
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=false WHERE table_id=$1`, routeTableID); err != nil {
@@ -3202,7 +3280,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=$1`, alternateRelID); err != nil {
 		t.Fatal(err)
 	}
-	newBinding := `{` + binding("parentAccount", targetKey(replacementParent)) + `,` + binding("alternateAccount", "/"+targetKey(replacementParent)) + `,"title":"Atomic binding"}`
+	newBinding := `{` + binding("parentAccount", "/"+replacementTargetComposite) + `,` + binding("alternateAccount", srv.URL+base+replacementTargetAlias) + `,"title":"Atomic binding"}`
 	// A valid first reference and scalar field cannot mask a denied second
 	// reference, nor may a missing first target reveal existence before
 	// all other lookup permissions are checked.
@@ -3219,7 +3297,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	missingTarget := "00000000-0000-0000-0000-000000000000"
-	bind("reader", `{`+binding("alternateAccount", targetKey(missingTarget))+`,`+binding("parentAccount", targetKey(replacementParent))+`,"title":"Denied"}`, 403)
+	bind("reader", `{`+binding("alternateAccount", missingTargetAlias)+`,`+binding("parentAccount", replacementTargetComposite)+`,"title":"Denied"}`, 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','write')`, role); err != nil {
 		t.Fatal(err)
 	}
@@ -3233,6 +3311,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		`{` + binding("parentAccount", "https://example.invalid"+base+targetKey(replacementParent)) + `}`,
 		`{` + binding("parentAccount", targetKey(replacementParent)+"?$select=id") + `}`,
 		`{` + binding("parentAccount", "fixture_records("+routeRowID+")") + `}`,
+		`{` + binding("parentAccount", "//example.invalid"+base+replacementTargetAlias) + `}`,
+		`{` + binding("parentAccount", replacementTargetAlias+"?$select=id") + `}`,
+		`{` + binding("parentAccount", "navigation_parents(integration_code='E#2')") + `}`,
+		`{` + binding("parentAccount", "navigation_parents(integration_code='E%25232')") + `}`,
+		`{` + binding("parentAccount", "navigation_parents(integration_code='x%2fy')") + `}`,
 	} {
 		bind("admin", body, 400)
 	}
@@ -3259,7 +3342,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	// Concrete If-Match protects the entire mutation, and all accepted
 	// binding URL forms are resolved to local table identities.
-	restoreTarget := `{` + binding("parentAccount", srv.URL+base+targetKey(originalParent)) + `,` + binding("alternateAccount", base+targetKey(originalParent)) + `}`
+	restoreTarget := `{` + binding("parentAccount", originalTargetAlias) + `,` + binding("alternateAccount", base+originalTargetAlias) + `}`
 	requestWithHeaders("PATCH", bindingAlias, "admin", restoreTarget, 412, http.Header{"If-Match": {weakRecordETag(initialBinding.version)}})
 	if bindingRead() != afterBinding {
 		t.Fatal("stale conditional binding changed source")
@@ -3395,11 +3478,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='create'`, role); err != nil {
 		t.Fatal(err)
 	}
-	createBinding("reader", `{`+binding("alternateAccount", targetKey(missingTarget))+`,`+binding("parentAccount", targetKey(replacementParent))+`}`, 403)
+	createBinding("reader", `{`+binding("alternateAccount", missingTargetAlias)+`,`+binding("parentAccount", replacementTargetComposite)+`}`, 403)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','create')`, role); err != nil {
 		t.Fatal(err)
 	}
-	createBinding("reader", `{`+binding("alternateAccount", targetKey(missingTarget))+`,`+binding("parentAccount", targetKey(replacementParent))+`}`, 404)
+	createBinding("reader", `{`+binding("alternateAccount", missingTargetAlias)+`,`+binding("parentAccount", replacementTargetComposite)+`}`, 404)
 	for _, bad := range []string{
 		`{"parentAccount@odata.bind":null}`, `{"parentAccount":null}`, `{"parentAccount@odata.bind":[]}`,
 		`{` + binding("parentAccount", "https://example.invalid"+base+targetKey(replacementParent)) + `}`,
@@ -3488,7 +3571,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	missingBinding := `{` + binding("alternateAccount", targetKey(missingTarget)) + `,` + binding("parentAccount", targetKey(replacementParent)) + `,"title":"Must not change"}`
+	missingBinding := `{` + binding("alternateAccount", missingTargetAlias) + `,` + binding("parentAccount", replacementTargetAlias) + `,"title":"Must not change"}`
 	for _, op := range []string{"create", "write", "read"} {
 		if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation=$2`, role, op); err != nil {
 			t.Fatal(err)
@@ -3591,6 +3674,15 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP COLUMN integration_alias`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('integration_code','integration_region')`, navTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.navigation_parents DROP COLUMN integration_code,DROP COLUMN integration_region`); err != nil {
 		t.Fatal(err)
 	}
 	// Reverse collection mutations are explicitly enabled separately and

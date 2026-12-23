@@ -67,7 +67,7 @@ func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, en
 	if err != nil {
 		return "", err
 	}
-	fields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "write", fields, changes)
+	references, err := prepareCustomReferences(ctx, tx, p, route, entitySet, "write", fields, changes)
 	if err != nil {
 		return "", err
 	}
@@ -87,11 +87,11 @@ func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, en
 	if err := requireCustomVersion(ctx, tx, route, id, version); err != nil {
 		return "", err
 	}
-	for _, ref := range references {
-		if err := ref.lockTarget(ctx, tx); err != nil {
-			return "", err
-		}
+	referenceFields, err := lockReferenceFields(ctx, tx, references)
+	if err != nil {
+		return "", err
 	}
+	fields = append(fields, referenceFields...)
 	if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
 		return "", err
 	}
@@ -101,9 +101,9 @@ func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, en
 	return id, nil
 }
 
-func prepareCustomChanges(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, fields []customWriteField, changes records.RecordUpdate) ([]customWriteField, []preparedReference, error) {
+func prepareCustomReferences(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, fields []customWriteField, changes records.RecordUpdate) ([]preparedReference, error) {
 	if len(changes.References) > records.MaxReferenceChanges {
-		return nil, nil, records.ErrInvalidUpdate
+		return nil, records.ErrInvalidUpdate
 	}
 	// Resolve all lookup permissions and catalog mappings before reading a
 	// target or the source version. Combine scalar and lookup assignments
@@ -116,16 +116,27 @@ func prepareCustomChanges(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	for _, nav := range slices.Sorted(maps.Keys(changes.References)) {
 		ref, err := prepareCustomReference(ctx, tx, p, route, entitySet, nav, op, changes.References[nav])
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if columns[ref.field.column] {
-			return nil, nil, records.ErrInvalidUpdate
+			return nil, records.ErrInvalidUpdate
 		}
 		columns[ref.field.column] = true
 		references = append(references, ref)
-		fields = append(fields, ref.field)
 	}
-	return fields, references, nil
+	return references, nil
+}
+
+func lockReferenceFields(ctx context.Context, tx pgx.Tx, references []preparedReference) ([]customWriteField, error) {
+	fields := make([]customWriteField, 0, len(references))
+	for _, ref := range references {
+		field, err := ref.lockTarget(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		fields = append(fields, field)
+	}
+	return fields, nil
 }
 
 func updateCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, id string, fields []customWriteField) error {
@@ -374,12 +385,10 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 	}
 	// The body fields require both grants. URL members are immutable
 	// addressing inputs on update, but require create grants on insert.
-	scalarCount := len(createFields)
-	createFields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "upsert", createFields, changes)
+	references, err := prepareCustomReferences(ctx, tx, p, route, entitySet, "upsert", createFields, changes)
 	if err != nil {
 		return "", err
 	}
-	updateFields = append(updateFields, createFields[scalarCount:]...)
 	var resolved resolvedAlternateKey
 	if alternate != nil {
 		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
@@ -387,11 +396,12 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 			return "", err
 		}
 	}
-	for _, ref := range references {
-		if err := ref.lockTarget(ctx, tx); err != nil {
-			return "", err
-		}
+	referenceFields, err := lockReferenceFields(ctx, tx, references)
+	if err != nil {
+		return "", err
 	}
+	createFields = append(createFields, referenceFields...)
+	updateFields = append(updateFields, referenceFields...)
 
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	column := pgx.Identifier{route.primary}.Sanitize()
@@ -480,15 +490,15 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 	if err != nil {
 		return "", err
 	}
-	fields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "create", fields, changes)
+	references, err := prepareCustomReferences(ctx, tx, p, route, entitySet, "create", fields, changes)
 	if err != nil {
 		return "", err
 	}
-	for _, ref := range references {
-		if err := ref.lockTarget(ctx, tx); err != nil {
-			return "", err
-		}
+	referenceFields, err := lockReferenceFields(ctx, tx, references)
+	if err != nil {
+		return "", err
 	}
+	fields = append(fields, referenceFields...)
 	var resolved resolvedAlternateKey
 	if alternate != nil {
 		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)

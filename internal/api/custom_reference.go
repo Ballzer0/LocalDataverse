@@ -65,7 +65,7 @@ func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p 
 		collection = r.Method == http.MethodPost
 		target = parseReferenceBody(w, r)
 		if target == nil {
-			problem(w, 400, "Expected one absolute same-service @odata.id GUID reference.")
+			problem(w, 400, "Expected one absolute same-service @odata.id record reference.")
 			return
 		}
 	case http.MethodDelete:
@@ -100,6 +100,10 @@ func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p 
 	}
 	var err error
 	if collection {
+		if target.Alternate != nil {
+			problem(w, 501, "Alternate-key collection reference targets are not implemented.")
+			return
+		}
 		writer, ok := s.records.(records.CustomCollectionReferenceWriter)
 		if !ok {
 			problem(w, 404, "Resource not found.")
@@ -153,38 +157,58 @@ func parseReferenceBody(w http.ResponseWriter, r *http.Request) *records.RecordR
 	return parseLocalReference(r, reference)
 }
 
+// Decode the URI path exactly once. A literal fragment is never part of a
+// reference; percent-encoded characters are validated by the key grammar.
+// Only direct same-origin absolute references are allowed; no URL is fetched.
 func parseLocalReference(r *http.Request, reference string) *records.RecordReference {
+	if strings.Contains(reference, "#") {
+		return nil
+	}
 	u, err := url.ParseRequestURI(reference)
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	// Only compare the current direct request's origin. Never trust a
-	// forwarded host/scheme or make an HTTP request to a reference URL.
 	if err != nil || u.Scheme != scheme || u.Host == "" || !strings.EqualFold(u.Host, r.Host) ||
 		u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
-		u.RawPath != "" && u.RawPath != u.Path || !strings.HasPrefix(u.Path, base) {
+		!strings.HasPrefix(u.Path, base) {
 		return nil
 	}
-	return parseReferenceKey(strings.TrimPrefix(u.Path, base))
+	return parseDecodedReference(u, strings.TrimPrefix(u.Path, base))
 }
 
-func parseReferenceKey(path string) *records.RecordReference {
+func parseDecodedReference(u *url.URL, path string) *records.RecordReference {
 	key := customKeyedPath.FindStringSubmatch(path)
-	if key == nil || key[1] == entity || !guid.MatchString(key[2]) {
+	if key != nil && key[1] != entity && guid.MatchString(key[2]) {
+		// Preserve the existing canonical GUID URI restriction.
+		if u.RawPath != "" && u.RawPath != u.Path {
+			return nil
+		}
+		return &records.RecordReference{EntitySet: key[1], ID: strings.ToLower(key[2])}
+	}
+	set, alternate, ok := alternateKeyPath(path)
+	if !ok || set == entity {
 		return nil
 	}
-	return &records.RecordReference{EntitySet: key[1], ID: strings.ToLower(key[2])}
+	return &records.RecordReference{EntitySet: set, Alternate: alternate}
 }
 
 // Dataverse binding values may be relative to the service root, with an
 // optional leading slash, or absolute same-origin references.
 func parseBindReference(r *http.Request, value string) *records.RecordReference {
-	if strings.HasPrefix(value, base) {
-		return parseReferenceKey(strings.TrimPrefix(value, base))
+	if strings.Contains(value, "#") || strings.HasPrefix(value, "//") {
+		return nil
 	}
-	if ref := parseReferenceKey(strings.TrimPrefix(value, "/")); ref != nil {
-		return ref
+	if strings.Contains(value, "://") {
+		return parseLocalReference(r, value)
 	}
-	return parseLocalReference(r, value)
+	u, err := url.ParseRequestURI("/" + strings.TrimPrefix(value, "/"))
+	if err != nil || u.Scheme != "" || u.Host != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil
+	}
+	path := strings.TrimPrefix(u.Path, "/")
+	if strings.HasPrefix(u.Path, base) {
+		path = strings.TrimPrefix(u.Path, base)
+	}
+	return parseDecodedReference(u, path)
 }

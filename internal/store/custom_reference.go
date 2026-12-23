@@ -62,16 +62,23 @@ func resolveNullReferences(ctx context.Context, tx pgx.Tx, source customRoute, c
 }
 
 type preparedReference struct {
-	field  customWriteField
-	target customRoute
+	field     customWriteField
+	target    customRoute
+	alternate *resolvedAlternateKey
 }
 
 // Prepare all reference mutations before inspecting any target record.
 // The mutation transaction owns the source route and operation authorization.
 func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, entitySet, navigation, op string, ref *records.RecordReference) (preparedReference, error) {
 	var out preparedReference
-	if (op != "write" && ref == nil) || (ref != nil && !validCustomGUID(ref.ID)) {
+	if op != "write" && ref == nil {
 		return out, records.ErrInvalidUpdate
+	}
+	if ref != nil {
+		if ref.Alternate == nil && !validCustomGUID(ref.ID) ||
+			ref.Alternate != nil && (ref.ID != "" || len(ref.Alternate) == 0 || len(ref.Alternate) > records.MaxAlternateKeyFields) {
+			return out, records.ErrInvalidUpdate
+		}
 	}
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
@@ -129,20 +136,40 @@ func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal
 	if err := validateReferenceForeignKey(ctx, tx, source, lookup, target); err != nil {
 		return out, err
 	}
-	var value *string
+	out = preparedReference{field: customWriteField{column: pgx.Identifier{lookup.column}.Sanitize(), cast: "::uuid"}, target: target}
 	if ref != nil {
-		value = &ref.ID
+		if ref.Alternate != nil {
+			// Validation only; no target row is inspected until all
+			// supplied relationships have passed their permission checks.
+			resolved, err := resolveAlternateKey(ctx, tx, p, target, lookup.targetSet, ref.Alternate)
+			if err != nil {
+				return preparedReference{}, err
+			}
+			out.alternate = &resolved
+		} else {
+			out.field.value = &ref.ID
+		}
 	}
-	return preparedReference{field: customWriteField{column: pgx.Identifier{lookup.column}.Sanitize(), cast: "::uuid", value: value}, target: target}, nil
+	return out, nil
 }
 
-func (r preparedReference) lockTarget(ctx context.Context, tx pgx.Tx) error {
-	if r.field.value == nil {
-		return nil
+// Only this step produces a writable lookup assignment. For alternate
+// keys, lock the matching row and materialize its GUID in this transaction.
+func (r preparedReference) lockTarget(ctx context.Context, tx pgx.Tx) (customWriteField, error) {
+	field := r.field
+	if r.alternate != nil {
+		id, err := lockResolvedAlternateRecord(ctx, tx, r.target, *r.alternate)
+		if err != nil {
+			return customWriteField{}, err
+		}
+		field.value = &id
+	} else if field.value != nil {
+		// The physical FK also protects against concurrent deletion.
+		if err := lockCustomRecordKey(ctx, tx, r.target, *field.value); err != nil {
+			return customWriteField{}, err
+		}
 	}
-	// Lock only the authorized target's primary key until commit.
-	// The physical FK additionally protects consistency against other writers.
-	return lockCustomRecordKey(ctx, tx, r.target, *r.field.value)
+	return field, nil
 }
 
 func lockCustomRecordKey(ctx context.Context, tx pgx.Tx, route customRoute, id string) error {

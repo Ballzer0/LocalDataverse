@@ -14,7 +14,7 @@ import (
 var _ records.CustomCollectionReferenceWriter = (*Store)(nil)
 
 func (s *Store) ChangeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target records.RecordReference, remove bool) error {
-	if !validCustomGUID(id) || !validCustomGUID(target.ID) || (!remove && target.EntitySet == "") {
+	if !validCustomGUID(id) || target.Alternate != nil || !validCustomGUID(target.ID) || (!remove && target.EntitySet == "") {
 		return records.ErrInvalidUpdate
 	}
 	for attempt := 0; ; attempt++ {
@@ -69,7 +69,8 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 	if ref.target != parent || ref.field.column != (pgx.Identifier{lookup.column}).Sanitize() {
 		return fmt.Errorf("inconsistent reverse reference mapping")
 	}
-	if err := ref.lockTarget(ctx, tx); err != nil {
+	field, err := ref.lockTarget(ctx, tx)
+	if err != nil {
 		return err
 	}
 	if remove {
@@ -78,16 +79,16 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		relation := pgx.Identifier{"record_data", child.relation}.Sanitize()
 		key := pgx.Identifier{child.primary}.Sanitize()
 		var exists int
-		err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid AND "+ref.field.column+"=$2::uuid FOR UPDATE", target.ID, id).Scan(&exists)
+		err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid AND "+field.column+"=$2::uuid FOR UPDATE", target.ID, id).Scan(&exists)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return records.ErrNotFound
 		}
 		if err != nil {
 			return err
 		}
-		ref.field.value = nil
+		field.value = nil
 	}
-	if err := updateCustomFields(ctx, tx, child, target.ID, []customWriteField{ref.field}); err != nil {
+	if err := updateCustomFields(ctx, tx, child, target.ID, []customWriteField{field}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
