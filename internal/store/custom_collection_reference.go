@@ -13,28 +13,27 @@ import (
 
 var _ records.CustomCollectionReferenceWriter = (*Store)(nil)
 
-func (s *Store) ChangeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target records.RecordReference, remove bool) error {
-	if !validCustomGUID(id) ||
-		target.Alternate == nil && (!validCustomGUID(target.ID) || !remove && target.EntitySet == "") ||
-		target.Alternate != nil && (target.ID != "" || target.EntitySet == "" || len(target.Alternate) == 0 || len(target.Alternate) > records.MaxAlternateKeyFields) {
+func (s *Store) ChangeCustomCollectionReference(ctx context.Context, p security.Principal, source records.RecordReference, navigation string, target records.RecordReference, remove bool) error {
+	if source.EntitySet == "" || !validReferenceIdentity(source) ||
+		!validReferenceIdentity(target) || (!remove && target.EntitySet == "") {
 		return records.ErrInvalidUpdate
 	}
 	for attempt := 0; ; attempt++ {
-		err := s.changeCustomCollectionReference(ctx, p, entitySet, id, navigation, target, remove)
+		err := s.changeCustomCollectionReference(ctx, p, source, navigation, target, remove)
 		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
 			return err
 		}
 	}
 }
 
-func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target records.RecordReference, remove bool) error {
+func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.Principal, source records.RecordReference, navigation string, target records.RecordReference, remove bool) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
-	parent, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
+	parent, err := loadCustomRoute(ctx, tx, p, source.EntitySet, "read")
 	if err != nil {
 		return err
 	}
@@ -49,7 +48,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		return records.ErrInvalidUpdate
 	}
 	if lookup.many {
-		if err := changeManyToManyReference(ctx, tx, p, entitySet, parent, id, lookup, target, remove); err != nil {
+		if err := changeManyToManyReference(ctx, tx, p, source, parent, lookup, target, remove); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
@@ -64,7 +63,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 	// Reverse collection writes are ordinary child lookup updates. Resolve
 	// the forward path with the same independent grants, FK checks, route
 	// checks and mutation opt-in used by single-valued PATCH and $ref.
-	ref, err := prepareCustomReference(ctx, tx, p, child, lookup.targetSet, lookup.forwardNavigation, "write", &records.RecordReference{EntitySet: entitySet, ID: id})
+	ref, err := prepareCustomReference(ctx, tx, p, child, lookup.targetSet, lookup.forwardNavigation, "write", &source)
 	if err != nil {
 		return err
 	}
@@ -80,8 +79,17 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		}
 		alternate = &resolved
 	}
-	field, err := ref.lockTarget(ctx, tx)
-	if err != nil {
+	// A reverse write changes the child only. A share lock on the
+	// parent alternate address prevents concurrent rename/deletion.
+	field := ref.field
+	id := source.ID
+	if ref.alternate != nil {
+		id, err = lockResolvedAlternateRecordShared(ctx, tx, parent, *ref.alternate)
+		if err != nil {
+			return err
+		}
+		field.value = &id
+	} else if err := lockCustomRecordKey(ctx, tx, parent, id); err != nil {
 		return err
 	}
 	targetID := target.ID

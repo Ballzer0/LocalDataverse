@@ -14,26 +14,39 @@ var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) *= *('(?:[^']|'
 
 func alternateKeyPath(path string) (string, records.AlternateKey, bool) {
 	set, rest, found := strings.Cut(path, "(")
-	if !found || !customProperty.MatchString(set) || !strings.HasSuffix(rest, ")") || len(rest) > 8192 {
+	if !found || !customProperty.MatchString(set) {
 		return "", nil, false
+	}
+	key, ok := alternateKeyPredicate(rest)
+	if !ok {
+		return "", nil, false
+	}
+	return set, key, true
+}
+
+// rest contains the predicate after the opening parenthesis, including
+// the closing parenthesis. It is shared by entity and navigation keys.
+func alternateKeyPredicate(rest string) (records.AlternateKey, bool) {
+	if !strings.HasSuffix(rest, ")") || len(rest) > 8192 {
+		return nil, false
 	}
 	rest = strings.TrimSpace(rest[:len(rest)-1])
 	key := make(records.AlternateKey)
 	for rest != "" {
 		match := namedKeyPrefix.FindStringSubmatch(rest)
 		if match == nil || len(key) >= records.MaxAlternateKeyFields {
-			return "", nil, false
+			return nil, false
 		}
 		name, literal := match[1], match[2]
 		value := strings.ReplaceAll(literal[1:len(literal)-1], "''", "'")
 		if _, duplicate := key[name]; duplicate || !records.ValidAlternateKeyValue(value) {
-			return "", nil, false
+			return nil, false
 		}
 		key[name] = value
 		rest = strings.TrimLeft(rest[len(match[0]):], " ")
 		if strings.HasSuffix(match[0], ",") && rest == "" {
-			return "", nil, false
+			return nil, false
 		}
 	}
-	return set, key, len(key) > 0
+	return key, len(key) > 0
 }

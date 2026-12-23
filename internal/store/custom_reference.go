@@ -14,10 +14,21 @@ import (
 
 var _ records.CustomReferenceWriter = (*Store)(nil)
 
-func (s *Store) SetCustomReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, ref *records.RecordReference) error {
-	return s.UpdateCustomRecord(ctx, p, entitySet, id, records.RecordUpdate{
+func (s *Store) SetCustomReference(ctx context.Context, p security.Principal, source records.RecordReference, navigation string, ref *records.RecordReference) error {
+	if source.EntitySet == "" || !validReferenceIdentity(source) {
+		return records.ErrInvalidUpdate
+	}
+	_, err := s.retryCustomUpdate(ctx, p, source.EntitySet, source.ID, source.Alternate, records.RecordUpdate{
 		References: map[string]*records.RecordReference{navigation: ref},
 	}, nil)
+	return err
+}
+
+func validReferenceIdentity(ref records.RecordReference) bool {
+	if ref.Alternate == nil {
+		return validCustomGUID(ref.ID)
+	}
+	return ref.ID == "" && len(ref.Alternate) > 0 && len(ref.Alternate) <= records.MaxAlternateKeyFields
 }
 
 // Bare null properties may name structural fields or single-valued
@@ -74,11 +85,8 @@ func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal
 	if op != "write" && ref == nil {
 		return out, records.ErrInvalidUpdate
 	}
-	if ref != nil {
-		if ref.Alternate == nil && !validCustomGUID(ref.ID) ||
-			ref.Alternate != nil && (ref.ID != "" || len(ref.Alternate) == 0 || len(ref.Alternate) > records.MaxAlternateKeyFields) {
-			return out, records.ErrInvalidUpdate
-		}
+	if ref != nil && !validReferenceIdentity(*ref) {
+		return out, records.ErrInvalidUpdate
 	}
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {

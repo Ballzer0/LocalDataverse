@@ -48,13 +48,13 @@ type RecordReference struct {
 
 // CustomReferenceWriter replaces or clears (nil) a single-valued lookup.
 type CustomReferenceWriter interface {
-	SetCustomReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target *RecordReference) error
+	SetCustomReference(ctx context.Context, p security.Principal, source RecordReference, navigation string, target *RecordReference) error
 }
 
 // CustomCollectionReferenceWriter mutates the child lookup on an authorized
 // reverse collection or private many-to-many edge. Remove only detaches a
 // record currently in that collection.
-// An empty target EntitySet denotes a GUID key relative to the collection.
+// An empty target EntitySet denotes a key relative to the collection (removal only).
 type CustomCollectionReferenceWriter interface {
-	ChangeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target RecordReference, remove bool) error
+	ChangeCustomCollectionReference(ctx context.Context, p security.Principal, source RecordReference, navigation string, target RecordReference, remove bool) error
 }

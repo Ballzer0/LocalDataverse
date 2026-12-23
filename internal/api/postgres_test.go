@@ -3667,6 +3667,32 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("DELETE", conditionalBoundURL, "admin", "", 204)
 
+	// Standalone single-valued reference mutations resolve alternate
+	// source and target addresses in the existing authorized update.
+	sourceRef := strings.Replace(refURL, customRecordPath, bindingAlias, 1)
+	missingSourceRef := strings.Replace(refURL, customRecordPath, bindingAliasMissing, 1)
+	refWrite("PUT", missingSourceRef, "reader", aliasRefBody(replacementTargetComposite), 404)
+	refWrite("PUT", sourceRef, "unknown", aliasRefBody(replacementTargetComposite), 403)
+	for _, op := range []string{"read", "write", "append"} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation=$2`, role, op); err != nil {
+			t.Fatal(err)
+		}
+		refWrite("PUT", missingSourceRef, "reader", aliasRefBody(replacementTargetComposite), 403)
+		refWrite("DELETE", sourceRef, "reader", "", 403)
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records',$2,'global')`, role, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refWrite("PUT", sourceRef, "reader", aliasRefBody(missingTargetAlias), 404)
+	refValue(&originalParent)
+	refWrite("PUT", sourceRef, "reader", aliasRefBody(replacementTargetComposite), 204)
+	refValue(&replacementParent)
+	refWrite("DELETE", sourceRef, "reader", "", 204)
+	refValue(nil)
+	refWrite("PUT", sourceRef, "reader", aliasRefBody(originalTargetAlias), 204)
+	refValue(&originalParent)
+	requestWithHeaders("DELETE", sourceRef, "reader", "", 501, http.Header{"If-Match": {"*"}})
+
 	// Reverse collection mutations are explicitly enabled separately and
 	// resolve to the same child foreign-key mutation as the forward path.
 	childRefBody := `{"@odata.id":"` + srv.URL + customRecordPath + `"}`
@@ -3674,6 +3700,12 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	childRemoval := reversePath + "(" + routeRowID + ")/$ref"
 	otherReverse := strings.Replace(reversePath, originalParent, replacementParent, 1)
 	otherRemoval := otherReverse + "(" + routeRowID + ")/$ref"
+	reverseAlias := strings.Replace(reversePath, base+targetKey(originalParent), base+originalTargetAlias, 1)
+	otherReverseAlias := strings.Replace(otherReverse, base+targetKey(replacementParent), base+replacementTargetComposite, 1)
+	missingReverseAlias := strings.Replace(reversePath, base+targetKey(originalParent), base+missingTargetAlias, 1)
+	relativeChildKey := "(integration_alias='binding-source')"
+	aliasChildRemoval := reverseAlias + relativeChildKey + "/$ref"
+	otherAliasChildRemoval := otherReverseAlias + relativeChildKey + "/$ref"
 	queryRemoval := func(path string) string { return path + "/$ref?$id=" + url.QueryEscape(srv.URL+customRecordPath) }
 	childAliasBody := `{"@odata.id":"` + srv.URL + bindingAlias + `"}`
 	missingChildAliasBody := `{"@odata.id":"` + srv.URL + bindingAliasMissing + `"}`
@@ -3684,6 +3716,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("POST", reverseRef, "admin", childRefBody, 404)
 	refWrite("POST", reverseRef, "admin", childAliasBody, 404)
 	refWrite("DELETE", childRemoval, "admin", "", 404)
+	refWrite("POST", reverseAlias+"/$ref", "admin", childAliasBody, 404)
+	refWrite("DELETE", aliasChildRemoval, "admin", "", 404)
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reverse_reference_write=true WHERE id=$1`, navRelationshipID); err != nil {
 		t.Fatal(err)
 	}
@@ -3699,6 +3733,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		refWrite("DELETE", queryRemoval(reversePath), "reader", "", 403)
 		refWrite("POST", otherReverse+"/$ref", "reader", missingChildAliasBody, 403)
 		refWrite("DELETE", aliasRemoval(reversePath, bindingAlias), "reader", "", 403)
+		refWrite("POST", missingReverseAlias+"/$ref", "reader", childAliasBody, 403)
+		refWrite("DELETE", aliasChildRemoval, "reader", "", 403)
 		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,$3,'global')`, role, revoked.entity, revoked.operation); err != nil {
 			t.Fatal(err)
 		}
@@ -3720,6 +3756,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("POST", reverseRef, "admin", aliasRefBody("fixture_records(title='anything')"), 400)
 	refWrite("DELETE", aliasRemoval(otherReverse, bindingAlias), "admin", "", 404)
 	refWrite("DELETE", aliasRemoval(reversePath, bindingAliasMissing), "admin", "", 404)
+	refWrite("DELETE", otherAliasChildRemoval, "reader", "", 404)
+	refWrite("DELETE", reverseAlias+"(integration_alias='missing')/$ref", "reader", "", 404)
+	refWrite("POST", missingReverseAlias+"/$ref", "reader", childAliasBody, 404)
+	refWrite("DELETE", aliasChildRemoval+"?$id="+url.QueryEscape(srv.URL+bindingAlias), "reader", "", 400)
+	refWrite("POST", aliasChildRemoval, "reader", childAliasBody, 400)
+	refWrite("PUT", aliasChildRemoval, "reader", childAliasBody, 400)
+	refWrite("DELETE", reverseAlias+"(title='not-a-key')/$ref", "reader", "", 400)
 	refWrite("POST", reverseRef, "admin", `{"@odata.id":"https://example.invalid`+customRecordPath+`"}`, 400)
 	refWrite("POST", reverseRef, "admin", `{"@odata.id":"`+srv.URL+strings.Replace(customRecordPath, routeRowID, missingTarget, 1)+`"}`, 404)
 	refWrite("POST", strings.Replace(reverseRef, originalParent, missingTarget, 1), "admin", childRefBody, 404)
@@ -3766,7 +3809,16 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refValue(&originalParent)
 	refWrite("DELETE", childRemoval, "reader", "", 204)
 	refValue(nil)
-	refWrite("POST", reverseRef, "reader", childRefBody, 204)
+	refWrite("POST", reverseAlias+"/$ref", "reader", childAliasBody, 204)
+	refValue(&originalParent)
+	refWrite("DELETE", aliasChildRemoval, "reader", "", 204)
+	refValue(nil)
+	refWrite("DELETE", aliasChildRemoval, "reader", "", 404)
+	refWrite("POST", reverseAlias+"/$ref", "reader", childRefBody, 204)
+	refValue(&originalParent)
+	refWrite("DELETE", reverseAlias+"("+routeRowID+")/$ref", "reader", "", 204)
+	refValue(nil)
+	refWrite("POST", reverseRef, "reader", childAliasBody, 204)
 	refValue(&originalParent)
 
 	// N:N record navigation is independent from metadata discovery. The
@@ -3967,6 +4019,10 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	manyChildAliasBody := `{"@odata.id":"` + srv.URL + manyChildAlias + `"}`
 	manyParentAlias := "navigation_parents(integration_code='many%23parent',integration_region='north')"
 	manyParentAliasBody := aliasRefBody(manyParentAlias)
+	aliasNewParents := manyChildAlias + "/manyParents"
+	aliasManyChildren := base + manyParentAlias + "/manyChildren"
+	aliasParentRemoval := aliasNewParents + "(integration_code='many%23parent',integration_region='north')/$ref"
+	aliasManyChildRemoval := aliasManyChildren + "(integration_alias='many-child')/$ref"
 	_, beforeChild := request("GET", newChildPath, "admin", "", 200)
 	_, beforeParent := request("GET", base+targetKey(navRecordID), "admin", "", 200)
 	refWrite("POST", newParents+"/$ref", "reader", refBody(navRecordID), 403)
@@ -3990,11 +4046,14 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			refWrite("POST", newParents+"/$ref", "reader", refBody(missingTarget), 403)
 			refWrite("POST", newParents+"/$ref", "reader", aliasRefBody(missingTargetAlias), 403)
 			refWrite("DELETE", aliasRemoval(newParents, base+manyParentAlias), "reader", "", 403)
+			refWrite("DELETE", aliasParentRemoval, "reader", "", 403)
+			refWrite("POST", bindingAliasMissing+"/manyParents/$ref", "reader", manyParentAliasBody, 403)
 		}
 		if revoked.operation != "appendto" || revoked.entity == "navigation_parents" {
 			refWrite("POST", manyChildren+"/$ref", "reader", newChildBody, 403)
 			refWrite("DELETE", manyChildren+"("+routeRowID+")/$ref", "reader", "", 403)
 			refWrite("POST", manyChildren+"/$ref", "reader", manyChildAliasBody, 403)
+			refWrite("DELETE", aliasManyChildRemoval, "reader", "", 403)
 		}
 		countEdges(3)
 		if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, revoked.entity, revoked.operation); err != nil {
@@ -4010,14 +4069,17 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("POST", newParents+"/$ref", "reader", manyChildAliasBody, 400)
 	refWrite("POST", newParents+"/$ref", "reader", aliasRefBody("navigation_parents(integration_region='north')"), 400)
 	refWrite("DELETE", aliasRemoval(newParents, base+manyParentAlias), "reader", "", 404)
+	refWrite("POST", bindingAliasMissing+"/manyParents/$ref", "reader", manyParentAliasBody, 404)
+	refWrite("DELETE", aliasParentRemoval, "reader", "", 404)
+	refWrite("DELETE", aliasManyChildRemoval, "reader", "", 404)
 	countEdges(3)
 	// Concurrent opposite-direction additions of the same pair are
 	// idempotent and cannot create duplicate edges.
 	edgeStart := make(chan struct{})
 	edgeResults := make(chan createAttempt, 2)
 	for _, attempt := range []struct{ path, body string }{
-		{newParents + "/$ref", manyParentAliasBody},
-		{manyChildren + "/$ref", manyChildAliasBody},
+		{aliasNewParents + "/$ref", manyParentAliasBody},
+		{aliasManyChildren + "/$ref", manyChildAliasBody},
 	} {
 		go func() {
 			<-edgeStart
@@ -4062,6 +4124,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("DELETE", parentQueryRemoval, "reader", "", 204)
 	refWrite("POST", manyChildren+"/$ref", "reader", newChildBody, 204)
 	refWrite("DELETE", newChildRemoval, "reader", "", 204)
+	countEdges(3)
+	refWrite("POST", aliasNewParents+"/$ref", "reader", refBody(navRecordID), 204)
+	refWrite("DELETE", aliasManyChildRemoval, "reader", "", 204)
+	refWrite("POST", aliasManyChildren+"/$ref", "reader", manyChildAliasBody, 204)
+	refWrite("DELETE", aliasParentRemoval, "reader", "", 204)
 	countEdges(3)
 	_, afterChild := request("GET", newChildPath, "admin", "", 200)
 	_, afterParent := request("GET", base+targetKey(navRecordID), "admin", "", 200)

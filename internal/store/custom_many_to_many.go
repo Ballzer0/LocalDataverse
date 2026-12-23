@@ -35,16 +35,16 @@ func validateManyToManyBridge(ctx context.Context, tx pgx.Tx, lookup lookupRoute
 // appendable at global scope; additionally require Append To on the source.
 // Apply the same conservative rule for removal until differential tests
 // establish the exact Dataverse privilege matrix.
-func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Principal, sourceSet string, source customRoute, sourceID string, lookup lookupRoute, reference records.RecordReference, remove bool) error {
+func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Principal, address records.RecordReference, source customRoute, lookup lookupRoute, reference records.RecordReference, remove bool) error {
 	scope := security.Record{OrganizationOwned: true}
-	for _, set := range []string{sourceSet, lookup.targetSet} {
+	for _, set := range []string{address.EntitySet, lookup.targetSet} {
 		for _, operation := range []string{"write", "append"} {
 			if !security.Can(p, set, operation, scope) {
 				return records.ErrForbidden
 			}
 		}
 	}
-	if !security.Can(p, sourceSet, "appendto", scope) {
+	if !security.Can(p, address.EntitySet, "appendto", scope) {
 		return records.ErrForbidden
 	}
 	target, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "read")
@@ -73,7 +73,21 @@ func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Princi
 		}
 		alternate = &resolved
 	}
-	if err := lockCustomRecordKey(ctx, tx, source, sourceID); err != nil {
+	var sourceAlternate *resolvedAlternateKey
+	if address.Alternate != nil {
+		resolved, err := resolveAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
+		if err != nil {
+			return err
+		}
+		sourceAlternate = &resolved
+	}
+	sourceID := address.ID
+	if sourceAlternate != nil {
+		sourceID, err = lockResolvedAlternateRecordShared(ctx, tx, source, *sourceAlternate)
+		if err != nil {
+			return err
+		}
+	} else if err := lockCustomRecordKey(ctx, tx, source, sourceID); err != nil {
 		return err
 	}
 	targetID := reference.ID
