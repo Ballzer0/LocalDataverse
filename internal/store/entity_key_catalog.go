@@ -16,7 +16,15 @@ var _ catalog.EntityKeyReader = (*Store)(nil)
 // an invalid key. Index status is only a physical uniqueness observation,
 // not a promise that alternate-key record routing is implemented.
 func (s *Store) EntityKeys(ctx context.Context, q catalog.EntityKeyQuery) ([]catalog.EntityKey, error) {
-	rows, err := s.pool.Query(ctx, `WITH definitions AS (
+	return loadEntityKeys(ctx, s.pool, q)
+}
+
+type entityKeyQuerier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+func loadEntityKeys(ctx context.Context, db entityKeyQuerier, q catalog.EntityKeyQuery) ([]catalog.EntityKey, error) {
+	rows, err := db.Query(ctx, `WITH definitions AS (
         SELECT k.id,k.table_id,t.logical_name AS entity_name,k.logical_name,k.schema_name,k.display_name,
             r.relation_name,
             ARRAY(SELECT a.logical_name FROM catalog_entity_key_attributes m JOIN catalog_attributes a ON a.id=m.attribute_id

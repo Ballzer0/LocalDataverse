@@ -840,7 +840,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	const pendingKeyID = "28596acc-1c8f-441f-b1e6-c90233888822"
 	keyPath := meta + "(" + routeTableID + ")/Keys"
 	cleanupKeys := func() {
-		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{singleKeyID, compositeKeyID, pendingKeyID}); err != nil {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{singleKeyID, compositeKeyID, pendingKeyID, "28596acc-1c8f-441f-b1e6-c90233888823"}); err != nil {
 			t.Error(err)
 		}
 		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name='key_code'`, routeTableID); err != nil {
@@ -944,6 +944,103 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("GET", meta+"?$filter="+url.QueryEscape("LogicalName eq 'no_such_table'")+"&$expand=Keys", "reader", "", 200)
 	request("GET", base+"fixture_records("+routeRowID+")", "reader", "", 403)
+
+	// The data route uses the same migration-defined keys, while metadata
+	// access alone continues to grant no records, including missing keys.
+	altPath := base + "fixture_records(title='Route%20fixture')"
+	missingAlt := base + "fixture_records(title='missing')"
+	compositePath := base + "fixture_records(key_code='code',title='Route%20fixture')"
+	request("GET", altPath, "reader", "", 403)
+	request("GET", missingAlt, "reader", "", 403)
+	request("GET", altPath, "unknown", "", 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES($1,'fixture_records','read','basic')`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", altPath, "reader", "", 403)
+	request("GET", missingAlt, "reader", "", 403)
+	if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, guidProjection := request("GET", base+"fixture_records("+routeRowID+")?$select=title,private", "reader", "", 200)
+	for _, path := range []string{altPath, compositePath, base + "fixture_records(title='Route%20fixture',key_code='code')"} {
+		_, body := request("GET", path+"?$select=title,private", "reader", "", 200)
+		if body != guidProjection || strings.Contains(body, "Protected content") {
+			t.Fatalf("alternate key diverges from GUID: %s", body)
+		}
+	}
+	_, raw = request("GET", altPath+"?$select=private", "admin", "", 200)
+	if !strings.Contains(raw, "Protected content") || !strings.Contains(raw, routeRowID) {
+		t.Fatalf("admin alternate read: %s", raw)
+	}
+	request("GET", missingAlt, "reader", "", 404)
+	request("GET", base+"fixture_records(title='route%20fixture')", "reader", "", 404) // exact database collation
+	request("GET", base+"fixture_records(key_code='code')", "reader", "", 400)
+	request("GET", base+"fixture_records(id='"+routeRowID+"')", "reader", "", 400)
+	request("GET", base+"fixture_records(internal_note='Uncataloged%20content')", "admin", "", 400)
+	request("GET", base+"fixture_records(private='Protected%20content')", "reader", "", 403)
+	request("GET", base+"fixture_records(private='Protected%20content')", "admin", "", 400)
+	request("GET", altPath+"?$top=1", "reader", "", 400)
+	request("GET", altPath+"?$expand=Keys", "reader", "", 400)
+	request("GET", altPath+"?$select=internal_note", "reader", "", 400)
+	request("PATCH", altPath, "admin", `{"title":"forbidden"}`, 405)
+	request("DELETE", altPath, "admin", "", 405)
+	// Escaped quotes and commas remain literal bound values, never SQL.
+	escapedTitle := "D'Angelo, (nord)"
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title=$1 WHERE id=$2`, escapedTitle, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+	escapedPath := base + "fixture_records(title=" + url.PathEscape("'D''Angelo, (nord)'") + ")"
+	_, raw = request("GET", escapedPath, "reader", "", 200)
+	if !strings.Contains(raw, escapedTitle) || !strings.Contains(raw, routeRowID) {
+		t.Fatalf("escaped key failed: %s", raw)
+	}
+	request("GET", base+"fixture_records(title="+url.PathEscape("'x'' OR ''1''=''1'")+")", "reader", "", 404)
+	for _, path := range []string{"title=@p", "title=null", "title='x%2Fy'", "title='x%252Fy'", "title='a',title='b'", "title='x',"} {
+		request("GET", base+"fixture_records("+path+")", "reader", "", 400)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title='Route fixture' WHERE id=$1`, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+	requestWithHeaders("GET", altPath, "reader", "", 200, http.Header{"If-None-Match": {"null"}})
+	requestWithHeaders("GET", altPath, "reader", "", 501, http.Header{"If-None-Match": {`W/"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"`}})
+	// Reuse the GUID path's exact authorized version/ETag response.
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ADD COLUMN _ldv_version uuid NOT NULL DEFAULT gen_random_uuid();
+        CREATE TRIGGER ldv_version BEFORE INSERT OR UPDATE ON record_data.fixture_records FOR EACH ROW EXECUTE FUNCTION record_data.refresh_record_version()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET emit_version=true WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	versionHeader, _ := request("GET", altPath+"?$select=title", "reader", "", 200)
+	versionTag := versionHeader.Get("ETag")
+	if versionTag == "" {
+		t.Fatal("alternate read omitted ETag")
+	}
+	requestWithHeaders("GET", altPath+"?$select=title", "reader", "", 304, http.Header{"If-None-Match": {versionTag}})
+	requestWithHeaders("GET", altPath+"?$select=title,private", "reader", "", 200, http.Header{"If-None-Match": {versionTag}})
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title='Renamed' WHERE id=$1`, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+	requestWithHeaders("GET", altPath+"?$select=title", "reader", "", 404, http.Header{"If-None-Match": {versionTag}})
+	_, raw = requestWithHeaders("GET", base+"fixture_records(title='Renamed')?$select=title", "reader", "", 200, http.Header{"If-None-Match": {versionTag}})
+	if !strings.Contains(raw, "Renamed") {
+		t.Fatalf("changed alternate key failed: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title='Route fixture' WHERE id=$1`, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	requestWithHeaders("GET", altPath+"?$select=title", "reader", "", 403, http.Header{"If-None-Match": {versionTag}})
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET emit_version=false WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DROP TRIGGER ldv_version ON record_data.fixture_records; ALTER TABLE record_data.fixture_records DROP COLUMN _ldv_version`); err != nil {
+		t.Fatal(err)
+	}
+
 	// Wrong table members, duplicates and invalid positions are rejected
 	// by the migration's relational constraints.
 	for i, invalid := range []string{
@@ -964,10 +1061,36 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !strings.Contains(raw, `"EntityKeyIndexStatus":"Failed"`) {
 		t.Fatalf("missing unique constraint advertised Active: %s", raw)
 	}
+	request("GET", altPath, "admin", "", 500)
+	request("GET", compositePath, "admin", "", 200)
+	// A physical value's castability is not enough; the declared String
+	// member must be text/varchar. Keep the unique pair while changing type.
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ALTER COLUMN key_code DROP DEFAULT;
+        ALTER TABLE record_data.fixture_records ALTER COLUMN key_code TYPE integer USING 1`); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", base+"fixture_records(key_code='1',title='Route%20fixture')", "admin", "", 500)
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ALTER COLUMN key_code TYPE text USING 'code'::text`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot)
+        VALUES('28596acc-1c8f-441f-b1e6-c90233888823',$1,'duplicate_members','DuplicateMembers',3)`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_entity_key_attributes SELECT '28596acc-1c8f-441f-b1e6-c90233888823',table_id,attribute_id,position
+        FROM catalog_entity_key_attributes WHERE key_id=$1`, compositeKeyID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", compositePath, "admin", "", 500)
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id='28596acc-1c8f-441f-b1e6-c90233888823'`); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", compositePath, "admin", "", 200)
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='title'`, routeTableID); err != nil {
 		t.Fatal(err)
 	}
 	request("GET", keyPath, "reader", "", 500)
+	request("GET", compositePath, "admin", "", 400)
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='title'`, routeTableID); err != nil {
 		t.Fatal(err)
 	}

@@ -100,6 +100,10 @@ func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]custom
 }
 
 func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, selected map[string]bool, request records.PageRequest, related *relatedConstraint) (records.RecordPage, error) {
+	return readCustomRouteByKey(ctx, tx, p, route, entitySet, id, nil, selected, request, related)
+}
+
+func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate *resolvedAlternateKey, selected map[string]bool, request records.PageRequest, related *relatedConstraint) (records.RecordPage, error) {
 	relation, primary := route.relation, route.primary
 	columns, err := loadCustomColumns(ctx, tx, route.tableID)
 	if err != nil {
@@ -131,6 +135,8 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 	var rows pgx.Rows
 	if id != "" {
 		rows, err = tx.Query(ctx, q+from+" WHERE "+keyColumn+"=$1::uuid LIMIT 2", id)
+	} else if alternate != nil {
+		rows, err = tx.Query(ctx, q+from+" WHERE "+alternate.predicate+" LIMIT 2", alternate.args...)
 	} else {
 		limit := request.Top
 		if request.Top < 0 {
@@ -207,7 +213,7 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 		return records.Record{Values: out, Version: version, VersionSufficient: version != "" && versionSufficient}, nil
 	}
 	var result []records.Record
-	if id != "" {
+	if id != "" || alternate != nil {
 		var row records.Record
 		row, err = pgx.CollectExactlyOneRow(rows, decode)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -224,7 +230,7 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 		result = []records.Record{}
 	}
 	page := records.RecordPage{Rows: result, Count: count}
-	if id == "" && request.Top < 0 && len(result) > request.PageSize {
+	if id == "" && alternate == nil && request.Top < 0 && len(result) > request.PageSize {
 		page.Rows = result[:request.PageSize]
 		last := page.Rows[request.PageSize-1].Values[primary]
 		if last == nil {

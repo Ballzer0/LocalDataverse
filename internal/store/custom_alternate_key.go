@@ -1,0 +1,123 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/Ballzer0/LocalDataverse/internal/catalog"
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/jackc/pgx/v5"
+)
+
+var _ records.CustomAlternateReader = (*Store)(nil)
+
+// A read resolves the key definition and the record in the same snapshot.
+// There is no GUID-resolution endpoint or separate authorization path.
+func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Principal, entitySet string, key records.AlternateKey, selected map[string]bool) (records.Record, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return records.Record{}, err
+	}
+	defer tx.Rollback(ctx)
+	route, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
+	if err != nil {
+		return records.Record{}, err
+	}
+	alternate, err := resolveAlternateKey(ctx, tx, p, route, entitySet, key)
+	if err != nil {
+		return records.Record{}, err
+	}
+	page, err := readCustomRouteByKey(ctx, tx, p, route, entitySet, "", &alternate, selected, records.PageRequest{}, nil)
+	if err != nil {
+		return records.Record{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return records.Record{}, err
+	}
+	return page.Rows[0], nil
+}
+
+type resolvedAlternateKey struct {
+	predicate string
+	args      []any
+}
+
+func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
+	var out resolvedAlternateKey
+	if len(key) == 0 || len(key) > records.MaxAlternateKeyFields {
+		return out, records.ErrInvalidAlternateKey
+	}
+	columns, err := loadCustomColumns(ctx, tx, route.tableID)
+	if err != nil {
+		return out, err
+	}
+	byName := make(map[string]customColumn, len(columns))
+	for _, c := range columns {
+		byName[c.name] = c
+	}
+	for name, value := range key {
+		c, ok := byName[name]
+		if !ok || !recordIdentifier.MatchString(c.name) || !records.ValidAlternateKeyValue(value) {
+			return out, records.ErrInvalidAlternateKey
+		}
+		if !security.CanField(p, entitySet, c.name, "read", c.secured) {
+			return out, records.ErrForbidden
+		}
+		if c.secured || c.primary || c.kind != "String" {
+			return out, records.ErrInvalidAlternateKey
+		}
+	}
+	definitions, err := loadEntityKeys(ctx, tx, catalog.EntityKeyQuery{TableIDs: []string{route.tableID}})
+	if err != nil {
+		return out, err
+	}
+	var matched *catalog.EntityKey
+	for _, d := range definitions {
+		if len(d.Attributes) != len(key) {
+			continue
+		}
+		exact := true
+		for _, name := range d.Attributes {
+			if _, ok := key[name]; !ok {
+				exact = false
+				break
+			}
+		}
+		if !exact {
+			continue
+		}
+		if matched != nil {
+			return out, fmt.Errorf("ambiguous alternate key definition")
+		}
+		copy := d
+		matched = &copy
+	}
+	if matched == nil {
+		return out, records.ErrInvalidAlternateKey
+	}
+	if matched.IndexStatus != "Active" {
+		return out, fmt.Errorf("alternate key has no validated physical unique constraint")
+	}
+	// Metadata String attributes must really be text or varchar. This
+	// avoids implicit casts to other types and mismatched key semantics.
+	var valid bool
+	err = tx.QueryRow(ctx, `SELECT count(*)=cardinality($2::text[]) FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='record_data' AND c.relname=$1 AND a.attname=ANY($2::text[])
+        AND NOT a.attisdropped AND a.atttypid IN ('pg_catalog.text'::regtype,'pg_catalog.varchar'::regtype)`, route.relation, matched.Attributes).Scan(&valid)
+	if err != nil {
+		return out, err
+	}
+	if !valid {
+		return out, fmt.Errorf("alternate key columns lack supported physical types")
+	}
+	terms := make([]string, 0, len(matched.Attributes))
+	for _, name := range matched.Attributes {
+		out.args = append(out.args, key[name])
+		terms = append(terms, pgx.Identifier{name}.Sanitize()+fmt.Sprintf("=$%d::text", len(out.args)))
+	}
+	out.predicate = strings.Join(terms, " AND ")
+	return out, nil
+}

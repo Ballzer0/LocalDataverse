@@ -50,11 +50,24 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		}
 	}
 	entitySet, id := path, ""
+	var alternate records.AlternateKey
 	if key := customKeyedPath.FindStringSubmatch(path); key != nil && guid.MatchString(key[2]) {
 		entitySet, id = key[1], strings.ToLower(key[2])
 	} else if !customProperty.MatchString(path) {
-		problem(w, 404, "Resource not found.")
-		return
+		set, key, ok := alternateKeyPath(path)
+		if !ok {
+			if prefix, _, found := strings.Cut(path, "("); found && customProperty.MatchString(prefix) && strings.Contains(path, "=") {
+				operationProblem(w, records.ErrInvalidAlternateKey)
+			} else {
+				problem(w, 404, "Resource not found.")
+			}
+			return
+		}
+		if r.Method != http.MethodGet {
+			unsupported(w, "GET")
+			return
+		}
+		entitySet, alternate = set, key
 	}
 	if r.Method == http.MethodDelete {
 		s.deleteCustomRecord(w, r, p, entitySet, id)
@@ -77,7 +90,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	query, ok := parseCustomReadOptionsMode(r.URL.RawQuery, id != "", id != "")
+	query, ok := parseCustomReadOptionsMode(r.URL.RawQuery, id != "" || alternate != nil, id != "")
 	if !ok {
 		problem(w, 400, "Unsupported or invalid custom record query.")
 		return
@@ -86,7 +99,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	contextURL := "$metadata#" + entitySet
 	var payload any
 	var err error
-	if id == "" {
+	if id == "" && alternate == nil {
 		pageRequest, preferred, valid := customListRequest(r, query, entitySet, "")
 		if !valid {
 			problem(w, 400, "Invalid custom continuation token or page size.")
@@ -151,7 +164,16 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		}
 	} else {
 		var row records.Record
-		row, err = reader.CustomRecord(r.Context(), p, entitySet, id, query.selected)
+		if alternate != nil {
+			alternateReader, ok := s.records.(records.CustomAlternateReader)
+			if !ok {
+				problem(w, 501, "Alternate key reads unavailable.")
+				return
+			}
+			row, err = alternateReader.CustomRecordByAlternateKey(r.Context(), p, entitySet, alternate, query.selected)
+		} else {
+			row, err = reader.CustomRecord(r.Context(), p, entitySet, id, query.selected)
+		}
 		if err == nil {
 			contextURL += "/$entity"
 			data := customRecordPayload(row)
@@ -488,8 +510,12 @@ func isCustomReadCondition(r *http.Request, path, header string) bool {
 		return false
 	}
 	key := customKeyedPath.FindStringSubmatch(path)
-	return key != nil && key[1] != entity && guid.MatchString(key[2]) &&
-		(weakHeaderVersion(r, header) != nil || nullCondition(r))
+	valid := key != nil && key[1] != entity && guid.MatchString(key[2])
+	if !valid {
+		set, _, ok := alternateKeyPath(path)
+		valid = ok && set != entity
+	}
+	return valid && (weakHeaderVersion(r, header) != nil || nullCondition(r))
 }
 
 func prefersAnnotations(r *http.Request) bool {
