@@ -38,12 +38,12 @@ const lookupMappings = `WITH ordinary AS (
 	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation,false,'','',''
 		FROM ordinary WHERE allow_reverse_navigation
 	UNION ALL
-	SELECT entity1_table_id,entity2_table_id,'',false,entity1_navigation,true,false,false,false,'',true,
+	SELECT entity1_table_id,entity2_table_id,'',false,entity1_navigation,true,false,false,allow_reference_write,'',true,
 		intersect_entity_name,entity1_intersect_attribute,entity2_intersect_attribute
 		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
 		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
 	UNION ALL
-	SELECT entity2_table_id,entity1_table_id,'',false,entity2_navigation,true,false,false,false,'',true,
+	SELECT entity2_table_id,entity1_table_id,'',false,entity2_navigation,true,false,false,allow_reference_write,'',true,
 		intersect_entity_name,entity2_intersect_attribute,entity1_intersect_attribute
 		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
 		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)

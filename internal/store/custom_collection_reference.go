@@ -40,11 +40,17 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 	if err != nil {
 		return err
 	}
-	if lookup.many || !lookup.reverse || !lookup.reverseWritable {
+	if !lookup.reverse || !lookup.reverseWritable {
 		return records.ErrNotFound
 	}
 	if target.EntitySet != "" && target.EntitySet != lookup.targetSet {
 		return records.ErrInvalidUpdate
+	}
+	if lookup.many {
+		if err := changeManyToManyReference(ctx, tx, p, entitySet, parent, id, lookup, target.ID, remove); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 	child, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "write")
 	if err != nil {

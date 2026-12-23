@@ -2945,7 +2945,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.fixture_intersect VALUES ($1,$2),($1,$3),($4,$2),($1,$2)`, routeRowID, navRecordID, emptyParentID, sortKeyPrefix+"3"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_many_to_many_relationships VALUES ($1,'Fixture_NavigationMany',$2,$3,'child_id','parent_id','manyParents','manyChildren','fixture_intersect',false)`, navManyID, routeTableID, navTableID); err != nil {
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_many_to_many_relationships VALUES ($1,'Fixture_NavigationMany',$2,$3,'child_id','parent_id','manyParents','manyChildren','fixture_intersect',false,false)`, navManyID, routeTableID, navTableID); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -3085,6 +3085,135 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("GET", manyParents, "reader", "", 200)
 
+	// Mutation has a separate migration opt-in and stricter physical
+	// bridge requirements. Existing duplicates remain untouched on failure.
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET allow_record_navigation=false,allow_reference_write=true WHERE id=$1`, navManyID); err == nil {
+		t.Fatal("enabled N:N writes without navigation")
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET allow_reference_write=true WHERE id=$1`, navManyID); err != nil {
+		t.Fatal(err)
+	}
+	refWrite("POST", manyParents+"/$ref", "admin", refBody(navRecordID), 500)
+	refWrite("DELETE", manyParents+"("+navRecordID+")/$ref", "admin", "", 500)
+	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_intersect`).Scan(&edgeCount); err != nil || edgeCount != 4 {
+		t.Fatalf("invalid bridge changed: %d %v", edgeCount, err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM record_data.fixture_intersect WHERE ctid IN (
+        SELECT ctid FROM record_data.fixture_intersect WHERE child_id=$1 AND parent_id=$2 LIMIT 1
+    )`, routeRowID, navRecordID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_intersect ADD UNIQUE(parent_id,child_id)`); err != nil {
+		t.Fatal(err)
+	}
+
+	newChildID := sortKeyPrefix + "2"
+	newChildPath := customCollection + "(" + newChildID + ")"
+	newParents := newChildPath + "/manyParents"
+	newChildBody := `{"@odata.id":"` + srv.URL + newChildPath + `"}`
+	newChildRemoval := manyChildren + "(" + newChildID + ")/$ref"
+	newParentRemoval := newParents + "(" + navRecordID + ")/$ref"
+	parentQueryRemoval := newParents + "/$ref?$id=" + url.QueryEscape(srv.URL+base+targetKey(navRecordID))
+	countEdges := func(want int) {
+		t.Helper()
+		var actual int
+		if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_intersect`).Scan(&actual); err != nil || actual != want {
+			t.Fatalf("edge count: %d, want %d: %v", actual, want, err)
+		}
+	}
+	_, beforeChild := request("GET", newChildPath, "admin", "", 200)
+	_, beforeParent := request("GET", base+targetKey(navRecordID), "admin", "", 200)
+	refWrite("POST", newParents+"/$ref", "reader", refBody(navRecordID), 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'navigation_parents','write','global'),
+        ($1,'navigation_parents','append','global'),($1,'fixture_records','appendto','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, revoked := range []struct{ entity, operation string }{
+		{"fixture_records", "read"}, {"navigation_parents", "read"},
+		{"fixture_records", "write"}, {"navigation_parents", "write"},
+		{"fixture_records", "append"}, {"navigation_parents", "append"},
+		{"fixture_records", "appendto"}, {"navigation_parents", "appendto"},
+	} {
+		if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+		// Append To is directional; every other grant is symmetric.
+		if revoked.operation != "appendto" || revoked.entity == "fixture_records" {
+			refWrite("POST", newParents+"/$ref", "reader", refBody(navRecordID), 403)
+			refWrite("DELETE", manyParents+"("+navRecordID+")/$ref", "reader", "", 403)
+			refWrite("POST", newParents+"/$ref", "reader", refBody(missingTarget), 403)
+		}
+		if revoked.operation != "appendto" || revoked.entity == "navigation_parents" {
+			refWrite("POST", manyChildren+"/$ref", "reader", newChildBody, 403)
+			refWrite("DELETE", manyChildren+"("+routeRowID+")/$ref", "reader", "", 403)
+		}
+		countEdges(3)
+		if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, revoked.entity, revoked.operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refWrite("POST", newParents+"/$ref", "reader", childRefBody, 400)
+	refWrite("POST", newParents+"/$ref", "reader", `{"@odata.id":"https://example.invalid`+base+targetKey(navRecordID)+`"}`, 400)
+	refWrite("POST", newParents+"/$ref", "reader", refBody(missingTarget), 404)
+	refWrite("POST", strings.Replace(newParents, newChildID, missingTarget, 1)+"/$ref", "reader", refBody(navRecordID), 404)
+	refWrite("DELETE", newParentRemoval, "reader", "", 404)
+	countEdges(3)
+	// Concurrent opposite-direction additions of the same pair are
+	// idempotent and cannot create duplicate edges.
+	edgeStart := make(chan struct{})
+	edgeResults := make(chan createAttempt, 2)
+	for _, attempt := range []struct{ path, body string }{
+		{newParents + "/$ref", refBody(navRecordID)},
+		{manyChildren + "/$ref", newChildBody},
+	} {
+		go func() {
+			<-edgeStart
+			req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+attempt.path, strings.NewReader(attempt.body))
+			if err != nil {
+				edgeResults <- createAttempt{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer reader")
+			req.Header.Set("Content-Type", "application/json")
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				edgeResults <- createAttempt{err: err}
+				return
+			}
+			res.Body.Close()
+			edgeResults <- createAttempt{status: res.StatusCode}
+		}()
+	}
+	close(edgeStart)
+	for range 2 {
+		if got := <-edgeResults; got.err != nil || got.status != 204 {
+			t.Fatalf("concurrent many-to-many association: %+v", got)
+		}
+	}
+	countEdges(4)
+	_, raw = request("GET", newParents+"/$count", "reader", "", 200)
+	if raw != "1" {
+		t.Fatalf("new edge missing: %s", raw)
+	}
+	refWrite("DELETE", newChildRemoval, "reader", "", 204)
+	countEdges(3)
+	refWrite("POST", manyChildren+"/$ref", "reader", newChildBody, 204)
+	countEdges(4)
+	refWrite("DELETE", newParents+"("+replacementParent+")/$ref", "reader", "", 404)
+	countEdges(4)
+	refWrite("DELETE", parentQueryRemoval, "reader", "", 204)
+	countEdges(3)
+	refWrite("DELETE", parentQueryRemoval, "reader", "", 404)
+	_, afterChild := request("GET", newChildPath, "admin", "", 200)
+	_, afterParent := request("GET", base+targetKey(navRecordID), "admin", "", 200)
+	if beforeChild != afterChild || beforeParent != afterParent {
+		t.Fatal("N:N mutation changed an endpoint record or ETag")
+	}
+	refValue(&originalParent)
+	patch(customRecordPath, "admin", `{"manyParents@odata.bind":"`+targetKey(replacementParent)+`"}`, 404)
+	request("POST", base+"fixture_intersect", "admin", `{"child_id":"`+newChildID+`","parent_id":"`+navRecordID+`"}`, 404)
+	countEdges(3)
+
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
 		t.Fatal(err)
 	}
@@ -3110,6 +3239,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("DELETE", refURL, "reader", "", 403)
 	refWrite("POST", reverseRef, "reader", childRefBody, 403)
 	refWrite("DELETE", childRemoval, "reader", "", 403)
+	refWrite("POST", manyChildren+"/$ref", "reader", newChildBody, 403)
+	refWrite("DELETE", newChildRemoval, "reader", "", 403)
+	countEdges(3)
 	refValue(&originalParent)
 	request("GET", expandPath, "reader", "", 403)
 	request("GET", countURL, "reader", "", 403)

@@ -142,10 +142,14 @@ func (r preparedReference) lockTarget(ctx context.Context, tx pgx.Tx) error {
 	}
 	// Lock only the authorized target's primary key until commit.
 	// The physical FK additionally protects consistency against other writers.
-	relation := pgx.Identifier{"record_data", r.target.relation}.Sanitize()
-	key := pgx.Identifier{r.target.primary}.Sanitize()
+	return lockCustomRecordKey(ctx, tx, r.target, *r.field.value)
+}
+
+func lockCustomRecordKey(ctx context.Context, tx pgx.Tx, route customRoute, id string) error {
+	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
+	key := pgx.Identifier{route.primary}.Sanitize()
 	var exists int
-	err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid FOR KEY SHARE", *r.field.value).Scan(&exists)
+	err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid FOR KEY SHARE", id).Scan(&exists)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return records.ErrNotFound
 	}

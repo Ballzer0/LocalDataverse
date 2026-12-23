@@ -5,6 +5,9 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
 
 func validBridgeNames(bridge, left, right string) bool {
@@ -25,4 +28,88 @@ func validateManyToManyBridge(ctx context.Context, tx pgx.Tx, lookup lookupRoute
 		return err
 	}
 	return validateReferenceForeignKey(ctx, tx, bridge, lookupRoute{column: lookup.bridgeTarget}, target)
+}
+
+// The relationship opt-in authorizes changing only the private edge, never
+// an endpoint row. Both endpoint tables must be readable, writable and
+// appendable at global scope; additionally require Append To on the source.
+// Apply the same conservative rule for removal until differential tests
+// establish the exact Dataverse privilege matrix.
+func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Principal, sourceSet string, source customRoute, sourceID string, lookup lookupRoute, targetID string, remove bool) error {
+	scope := security.Record{OrganizationOwned: true}
+	for _, set := range []string{sourceSet, lookup.targetSet} {
+		for _, operation := range []string{"write", "append"} {
+			if !security.Can(p, set, operation, scope) {
+				return records.ErrForbidden
+			}
+		}
+	}
+	if !security.Can(p, sourceSet, "appendto", scope) {
+		return records.ErrForbidden
+	}
+	target, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "read")
+	if err != nil {
+		return err
+	}
+	if err := validateCustomPrimary(ctx, tx, source); err != nil {
+		return err
+	}
+	if err := validateCustomPrimary(ctx, tx, target); err != nil {
+		return err
+	}
+	if err := validateManyToManyBridge(ctx, tx, lookup, source, target); err != nil {
+		return err
+	}
+	if err := validateWritableBridge(ctx, tx, lookup); err != nil {
+		return err
+	}
+	if err := lockCustomRecordKey(ctx, tx, source, sourceID); err != nil {
+		return err
+	}
+	if err := lockCustomRecordKey(ctx, tx, target, targetID); err != nil {
+		return err
+	}
+	relation := pgx.Identifier{"record_data", lookup.bridge}.Sanitize()
+	left, right := pgx.Identifier{lookup.bridgeSource}.Sanitize(), pgx.Identifier{lookup.bridgeTarget}.Sanitize()
+	if remove {
+		tag, err := tx.Exec(ctx, "DELETE FROM "+relation+" WHERE "+left+"=$1::uuid AND "+right+"=$2::uuid", sourceID, targetID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return records.ErrNotFound
+		}
+		return nil
+	}
+	_, err = tx.Exec(ctx, "INSERT INTO "+relation+" ("+left+","+right+") VALUES ($1::uuid,$2::uuid) ON CONFLICT ("+left+","+right+") DO NOTHING", sourceID, targetID)
+	return err
+}
+
+// An opted-in writable bridge must be a pure edge table with non-null
+// endpoints and an immediate, validated unique pair. A read-only bridge
+// may have duplicate edges; mutation must never silently normalize them.
+func validateWritableBridge(ctx context.Context, tx pgx.Tx, lookup lookupRoute) error {
+	var valid bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attname=$2
+        JOIN pg_catalog.pg_attribute b ON b.attrelid=c.oid AND b.attname=$3
+        JOIN pg_catalog.pg_constraint k ON k.conrelid=c.oid
+        WHERE n.nspname='record_data' AND c.relname=$1 AND c.relkind='r'
+        AND a.attnotnull AND b.attnotnull
+        AND k.contype IN ('p','u') AND k.convalidated AND NOT k.condeferrable
+        AND (k.conkey=ARRAY[a.attnum,b.attnum] OR k.conkey=ARRAY[b.attnum,a.attnum])
+        AND (SELECT count(*) FROM pg_catalog.pg_attribute x
+            WHERE x.attrelid=c.oid AND x.attnum>0 AND NOT x.attisdropped)=2
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint fk
+            WHERE fk.contype='f' AND fk.confrelid=c.oid)
+    )`, lookup.bridge, lookup.bridgeSource, lookup.bridgeTarget).Scan(&valid)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return fmt.Errorf("writable many-to-many bridge requires a private two-column table with an immediate unique pair and no incoming foreign keys")
+	}
+	return nil
 }
