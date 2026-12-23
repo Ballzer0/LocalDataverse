@@ -22,6 +22,7 @@
   <NavigationProperty Name="Attributes" Type="Collection(Microsoft.Dynamics.CRM.AttributeMetadata)" ContainsTarget="true"/>
   <NavigationProperty Name="OneToManyRelationships" Type="Collection(Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata)" ContainsTarget="true"/>
   <NavigationProperty Name="ManyToOneRelationships" Type="Collection(Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata)" ContainsTarget="true"/>
+  <NavigationProperty Name="ManyToManyRelationships" Type="Collection(Microsoft.Dynamics.CRM.ManyToManyRelationshipMetadata)" ContainsTarget="true"/>
 </EntityType>
 <EntityType Name="RelationshipMetadataBase" BaseType="Microsoft.Dynamics.CRM.MetadataBase" Abstract="true">
   <Property Name="SchemaName" Type="Edm.String"/>
@@ -33,6 +34,15 @@
   <Property Name="ReferencingAttribute" Type="Edm.String"/>
   <Property Name="ReferencedEntityNavigationPropertyName" Type="Edm.String"/>
   <Property Name="ReferencingEntityNavigationPropertyName" Type="Edm.String"/>
+</EntityType>
+<EntityType Name="ManyToManyRelationshipMetadata" BaseType="Microsoft.Dynamics.CRM.RelationshipMetadataBase">
+  <Property Name="Entity1LogicalName" Type="Edm.String"/>
+  <Property Name="Entity2LogicalName" Type="Edm.String"/>
+  <Property Name="Entity1IntersectAttribute" Type="Edm.String"/>
+  <Property Name="Entity2IntersectAttribute" Type="Edm.String"/>
+  <Property Name="Entity1NavigationPropertyName" Type="Edm.String"/>
+  <Property Name="Entity2NavigationPropertyName" Type="Edm.String"/>
+  <Property Name="IntersectEntityName" Type="Edm.String"/>
 </EntityType>
 <EntityType Name="AttributeMetadata" BaseType="Microsoft.Dynamics.CRM.MetadataBase">
   <Property Name="LogicalName" Type="Edm.String"/>

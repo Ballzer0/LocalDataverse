@@ -473,7 +473,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", relationshipRoot+"?$select=ReferencedEntity", "reader", "", 400)
 	request("GET", relationshipRoot+"(LogicalName='account')", "reader", "", 400)
 	request("GET", relationshipRoot+"(28596acc-1c8f-441f-b1e6-c90233888738)", "reader", "", 404)
-	request("GET", relationshipRoot+"/"+crmTypeNamespace+"ManyToManyRelationshipMetadata", "reader", "", 404)
+	request("GET", relationshipRoot+"/"+crmTypeNamespace+"ManyToManyRelationshipMetadata", "reader", "", 200)
 	request("GET", relationshipRoot, "unknown", "", 403)
 	request("DELETE", relationshipRoot+"("+relationshipID+")", "admin", "", 405)
 	request("GET", relationshipRoot+"("+relationshipID+")", "reader", "", 200)
@@ -511,7 +511,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	for _, invalid := range []string{
 		"OneToManyRelationships,OneToManyRelationships", "Attributes,,ManyToOneRelationships",
-		"ManyToManyRelationships", "ManyToOneRelationships()", "ManyToOneRelationships($select=SchemaName",
+		"ManyToManyRelationships()", "ManyToOneRelationships()", "ManyToOneRelationships($select=SchemaName",
 		"ManyToOneRelationships($select=SchemaName))", "ManyToOneRelationships($select=NotSupported)",
 		"ManyToOneRelationships($expand=Attributes)", "ManyToOneRelationships($filter=LogicalName eq 'parent')",
 		"Attributes($select=LogicalName,$select=SchemaName),ManyToOneRelationships",
@@ -520,6 +520,136 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	requestExpand(meta, "OneToManyRelationships", "reader", 400)
 	requestExpand(childMeta, mixed, "unknown", 403)
+
+	// N:N definitions are migration-owned metadata, not a record-route grant.
+	const manyID = "28596acc-1c8f-441f-b1e6-c90233888910"
+	const selfID = "28596acc-1c8f-441f-b1e6-c90233888911"
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_many_to_many_relationships
+		SELECT $1::uuid,'Account_TestCatalogMany', $2::uuid,$3::uuid,'accountid','testid','relatedTestCatalogs','relatedAccounts','account_testcatalog'
+		UNION ALL
+		SELECT $4::uuid,'SelfTest',id,id,'leftid','rightid','leftContacts','rightContacts','self_test'
+		FROM catalog_tables WHERE logical_name='testcatalog3'`, manyID, tableID, customID, selfID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_many_to_many_relationships WHERE id=ANY($1::uuid[])`, []string{manyID, selfID}); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, invalid := range []string{
+		`INSERT INTO catalog_many_to_many_relationships VALUES (gen_random_uuid(),'BadEndpoint',gen_random_uuid(),$1,'id1','id2','left','right','bad_endpoint')`,
+		`INSERT INTO catalog_many_to_many_relationships VALUES (gen_random_uuid(),'BadSelf',$1,$1,'id1','id2','same','same','bad_self')`,
+		`INSERT INTO catalog_many_to_many_relationships VALUES (gen_random_uuid(),'BadIntersect',$1,$1,'same','same','left','right','bad_intersect')`,
+	} {
+		if _, err := fixtures.Exec(ctx, invalid, customID); err == nil {
+			t.Fatalf("invalid N:N definition accepted: %s", invalid)
+		}
+	}
+	manyRoot := relationshipRoot + "/" + manyToManyRelationshipCast
+	manyPaths := []string{keyed + "/" + manyToManySet, childMeta + "/" + manyToManySet}
+	assertMany := func(got map[string]string) {
+		t.Helper()
+		for name, want := range map[string]string{"MetadataId": manyID, "SchemaName": "Account_TestCatalogMany", "Entity1LogicalName": "account", "Entity2LogicalName": "testcatalog1", "Entity1IntersectAttribute": "accountid", "Entity2IntersectAttribute": "testid", "Entity1NavigationPropertyName": "relatedTestCatalogs", "Entity2NavigationPropertyName": "relatedAccounts", "IntersectEntityName": "account_testcatalog"} {
+			if got[name] != want {
+				t.Fatalf("N:N metadata property %s=%q, want %q", name, got[name], want)
+			}
+		}
+		if _, ok := got["ReferencedEntity"]; ok {
+			t.Fatal("N:N cast leaked 1:N properties")
+		}
+	}
+	for _, u := range manyPaths {
+		_, raw = request("GET", u, "reader", "", 200)
+		var listing struct{ Value []map[string]string }
+		if err := json.Unmarshal([]byte(raw), &listing); err != nil || len(listing.Value) != 1 {
+			t.Fatalf("N:N list %s", raw)
+		}
+		assertMany(listing.Value[0])
+		_, raw = request("GET", u+"("+manyID+")", "reader", "", 200)
+		var row map[string]string
+		if err := json.Unmarshal([]byte(raw), &row); err != nil {
+			t.Fatal(err)
+		}
+		assertMany(row)
+		_, raw = request("GET", u+"?$select=SchemaName&$filter="+url.QueryEscape("Entity2LogicalName eq 'testcatalog1'"), "reader", "", 200)
+		if !strings.Contains(raw, manyID) || strings.Contains(raw, "IntersectEntityName") {
+			t.Fatalf("N:N projection: %s", raw)
+		}
+		request("GET", u+"("+relationshipID+")", "reader", "", 404)
+		request("GET", u+"?$filter="+url.QueryEscape("ReferencedEntity eq 'account'"), "reader", "", 400)
+		request("GET", u+"?$select=ReferencedAttribute", "reader", "", 400)
+		for _, method := range []string{"POST", "PATCH", "PUT", "DELETE"} {
+			request(method, u+"("+manyID+")", "admin", "{}", 405)
+		}
+		request("GET", u, "unknown", "", 403)
+	}
+	_, raw = request("GET", meta+"(LogicalName='testcatalog3')/"+manyToManySet, "reader", "", 200)
+	var selfList struct{ Value []map[string]string }
+	if err := json.Unmarshal([]byte(raw), &selfList); err != nil || len(selfList.Value) != 1 || selfList.Value[0]["MetadataId"] != selfID || selfList.Value[0]["Entity1NavigationPropertyName"] == selfList.Value[0]["Entity2NavigationPropertyName"] {
+		t.Fatalf("self relationship duplicated or malformed: %s", raw)
+	}
+	request("GET", meta+"(LogicalName='testcatalog2')/"+manyToManySet+"("+manyID+")", "reader", "", 404)
+	request("GET", relationshipRoot+"("+manyID+")/"+oneToManyRelationshipCast, "reader", "", 404)
+	request("GET", relationshipRoot+"("+relationshipID+")/"+manyToManyRelationshipCast, "reader", "", 404)
+	_, raw = request("GET", relationshipRoot+"?$select=SchemaName", "reader", "", 200)
+	if !strings.Contains(raw, manyID) || !strings.Contains(raw, relationshipID) || !strings.Contains(raw, selfID) || strings.Contains(raw, "Entity1LogicalName") {
+		t.Fatalf("base relationship collection: %s", raw)
+	}
+	_, raw = request("GET", relationshipRoot+"("+manyID+")", "reader", "", 200)
+	if !strings.Contains(raw, manyID) || strings.Contains(raw, "IntersectEntityName") {
+		t.Fatalf("base relationship keyed: %s", raw)
+	}
+	_, raw = request("GET", relationshipRoot+"("+manyID+")/"+manyToManyRelationshipCast, "reader", "", 200)
+	var rootMany map[string]string
+	if err := json.Unmarshal([]byte(raw), &rootMany); err != nil {
+		t.Fatal(err)
+	}
+	assertMany(rootMany)
+	for _, filter := range []string{"SchemaName eq 'Account_TestCatalogMany'", "Entity1LogicalName eq 'account'", "Entity2LogicalName eq 'testcatalog1'"} {
+		_, raw = request("GET", manyRoot+"?$filter="+url.QueryEscape(filter), "reader", "", 200)
+		var result struct{ Value []map[string]string }
+		if err := json.Unmarshal([]byte(raw), &result); err != nil || len(result.Value) != 1 {
+			t.Fatalf("N:N root filter ignored: %s", raw)
+		}
+		assertMany(result.Value[0])
+	}
+	request("GET", relationshipRoot+"?$filter="+url.QueryEscape("Entity1LogicalName eq 'account'"), "reader", "", 400)
+	request("GET", castRoot+"?$select=IntersectEntityName", "reader", "", 400)
+	_, raw = request("GET", castRoot, "reader", "", 200)
+	if strings.Contains(raw, manyID) || !strings.Contains(raw, relationshipID) {
+		t.Fatalf("1:N root cast included N:N: %s", raw)
+	}
+	raw = requestExpand(childMeta, "ManyToManyRelationships($select=SchemaName,Entity2LogicalName;$filter=Entity1LogicalName eq 'account'),ManyToOneRelationships", "reader", 200)
+	if !strings.Contains(raw, manyID) || !strings.Contains(raw, relationshipID) || strings.Contains(raw, "IntersectEntityName") {
+		t.Fatalf("N:N expansion mismatch: %s", raw)
+	}
+	raw = requestExpand(meta+"(LogicalName='testcatalog2')", "ManyToManyRelationships", "reader", 200)
+	if !strings.Contains(raw, `"ManyToManyRelationships":[]`) {
+		t.Fatalf("missing empty expansion: %s", raw)
+	}
+	// Metadata-only: no record relation is advertised or available.
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	if !strings.Contains(raw, `Name="ManyToManyRelationships" Type="Collection(Microsoft.Dynamics.CRM.ManyToManyRelationshipMetadata)"`) ||
+		!strings.Contains(raw, `Name="IntersectEntityName" Type="Edm.String"`) || strings.Contains(raw, `Name="relatedTestCatalogs"`) {
+		t.Fatalf("invalid N:N CSDL")
+	}
+	request("GET", base+"testcatalogs1", "reader", "", 404)
+	request("GET", base+"account_testcatalog", "admin", "", 404)
+	// A cross-kind identity collision is an operator configuration error.
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET schema_name='Account_TestCatalogParent' WHERE id=$1`, manyID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", manyPaths[0], "reader", "", 500)
+	request("GET", relationshipRoot+"("+relationshipID+")", "reader", "", 500)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET schema_name='Account_TestCatalogMany',id=$2 WHERE id=$1`, manyID, relationshipID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", relationshipRoot+"("+relationshipID+")/"+manyToManyRelationshipCast, "reader", "", 500)
+	request("GET", relationshipRoot+"("+relationshipID+")/"+oneToManyRelationshipCast, "reader", "", 500)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET id=$2 WHERE id=$1`, relationshipID, manyID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", manyPaths[0], "reader", "", 200)
 
 	const choiceID = "28596acc-1c8f-441f-b1e6-c90233888662"
 	if _, err := fixtures.Exec(ctx, `WITH attrs AS (

@@ -12,35 +12,62 @@ import (
 const (
 	relationshipDefinitionsSet = "RelationshipDefinitions"
 	oneToManyRelationshipCast  = crmTypeNamespace + "OneToManyRelationshipMetadata"
+	manyToManyRelationshipCast = crmTypeNamespace + "ManyToManyRelationshipMetadata"
 	oneToManySet               = "OneToManyRelationships"
 	manyToOneSet               = "ManyToOneRelationships"
+	manyToManySet              = "ManyToManyRelationships"
 )
 
 var schemaNameFilter = regexp.MustCompile("^SchemaName +eq +'([A-Za-z][A-Za-z0-9_]{0,127})'$")
 
 var relationshipEntityFilter = regexp.MustCompile("^(ReferencedEntity|ReferencingEntity) +eq +'([a-z][a-z0-9_]{0,127})'$")
 
-func relationshipProperties(r catalog.Relationship, typed bool) map[string]any {
-	if !typed {
-		return map[string]any{"MetadataId": r.ID, "SchemaName": r.SchemaName}
+var manyRelationshipEntityFilter = regexp.MustCompile("^(Entity1LogicalName|Entity2LogicalName) +eq +'([a-z][a-z0-9_]{0,127})'$")
+
+func relationshipProperties(r catalog.Relationship, cast string) map[string]any {
+	out := map[string]any{"MetadataId": r.ID, "SchemaName": r.SchemaName}
+	switch cast {
+	case oneToManyRelationshipCast:
+		out["ReferencedEntity"], out["ReferencedAttribute"] = r.Entity1, r.Attribute1
+		out["ReferencingEntity"], out["ReferencingAttribute"] = r.Entity2, r.Attribute2
+		out["ReferencedEntityNavigationPropertyName"], out["ReferencingEntityNavigationPropertyName"] = r.Navigation1, r.Navigation2
+	case manyToManyRelationshipCast:
+		out["Entity1LogicalName"], out["Entity2LogicalName"] = r.Entity1, r.Entity2
+		out["Entity1IntersectAttribute"], out["Entity2IntersectAttribute"] = r.Attribute1, r.Attribute2
+		out["Entity1NavigationPropertyName"], out["Entity2NavigationPropertyName"] = r.Navigation1, r.Navigation2
+		out["IntersectEntityName"] = r.IntersectEntity
 	}
-	return map[string]any{
-		"MetadataId": r.ID, "SchemaName": r.SchemaName,
-		"ReferencedEntity": r.ReferencedEntity, "ReferencedAttribute": r.ReferencedAttribute,
-		"ReferencingEntity": r.ReferencingEntity, "ReferencingAttribute": r.ReferencingAttribute,
-		"ReferencedEntityNavigationPropertyName":  r.ReferencedNavigation,
-		"ReferencingEntityNavigationPropertyName": r.ReferencingNavigation,
+	return out
+}
+
+func relationshipCast(direction catalog.RelationshipDirection) string {
+	if direction == catalog.ManyToMany {
+		return manyToManyRelationshipCast
+	}
+	return oneToManyRelationshipCast
+}
+
+func relationshipKind(cast string) catalog.RelationshipKind {
+	switch cast {
+	case oneToManyRelationshipCast:
+		return catalog.OneToManyKind
+	case manyToManyRelationshipCast:
+		return catalog.ManyToManyKind
+	default:
+		return ""
 	}
 }
 
-// Match only the two contained relationship collections; other metadata
-// routes, such as Attributes, continue through their existing dispatch.
+// Match only contained relationship collections; other metadata routes,
+// such as Attributes, continue through their existing dispatch.
 func relationshipSegment(segment string) (string, catalog.RelationshipDirection) {
 	switch {
 	case segment == oneToManySet || strings.HasPrefix(segment, oneToManySet+"("):
 		return oneToManySet, catalog.OneToMany
 	case segment == manyToOneSet || strings.HasPrefix(segment, manyToOneSet+"("):
 		return manyToOneSet, catalog.ManyToOne
+	case segment == manyToManySet || strings.HasPrefix(segment, manyToManySet+"("):
+		return manyToManySet, catalog.ManyToMany
 	default:
 		return "", 0
 	}
@@ -60,7 +87,7 @@ func (s *server) serveRelationshipMetadata(w http.ResponseWriter, r *http.Reques
 		problem(w, 400, "Invalid relationship metadata query.")
 		return
 	}
-	query, ok := parseMetadataQuery(r.URL.RawQuery, scope, oneToManyRelationshipCast)
+	query, ok := parseMetadataQuery(r.URL.RawQuery, scope, relationshipCast(direction))
 	if !ok {
 		problem(w, 400, "Unsupported or invalid relationship metadata query.")
 		return
@@ -81,7 +108,7 @@ func (s *server) serveRelationshipMetadata(w http.ResponseWriter, r *http.Reques
 	}
 	tableID := tables[0].ID
 	s.replyRelationships(w, r, reader, catalog.RelationshipQuery{TableID: tableID, Direction: direction, ID: id},
-		query, "$metadata#"+entityDefinitionsSet+"("+tableID+")/"+name, true)
+		query, "$metadata#"+entityDefinitionsSet+"("+tableID+")/"+name)
 }
 
 func (s *server) serveRelationshipDefinitions(w http.ResponseWriter, r *http.Request, path string) {
@@ -98,7 +125,7 @@ func (s *server) serveRelationshipDefinitions(w http.ResponseWriter, r *http.Req
 	var cast string
 	contextURL := "$metadata#" + relationshipDefinitionsSet
 	if len(parts) > 1 {
-		if len(parts) != 2 || parts[1] != oneToManyRelationshipCast {
+		if len(parts) != 2 || (parts[1] != oneToManyRelationshipCast && parts[1] != manyToManyRelationshipCast) {
 			problem(w, 404, "Relationship metadata type not found.")
 			return
 		}
@@ -123,12 +150,12 @@ func (s *server) serveRelationshipDefinitions(w http.ResponseWriter, r *http.Req
 		problem(w, 501, "Relationship catalog unavailable.")
 		return
 	}
-	s.replyRelationships(w, r, reader, catalog.RelationshipQuery{ID: id}, query, contextURL, cast != "")
+	s.replyRelationships(w, r, reader, catalog.RelationshipQuery{ID: id}, query, contextURL)
 }
 
 func (s *server) replyRelationships(w http.ResponseWriter, r *http.Request, reader catalog.RelationshipReader,
-	q catalog.RelationshipQuery, query metadataQuery, contextURL string, typed bool) {
-	out, err := relationshipRows(r.Context(), reader, q, query, typed)
+	q catalog.RelationshipQuery, query metadataQuery, contextURL string) {
+	out, err := relationshipRows(r.Context(), reader, q, query)
 	if err != nil {
 		operationProblem(w, err)
 		return
@@ -136,15 +163,15 @@ func (s *server) replyRelationships(w http.ResponseWriter, r *http.Request, read
 	replyMetadata(w, contextURL, q.ID != "", out)
 }
 
-func relationshipRows(ctx context.Context, reader catalog.RelationshipReader, q catalog.RelationshipQuery, query metadataQuery, typed bool) ([]map[string]any, error) {
-	q.SchemaName, q.ReferencedEntity, q.ReferencingEntity = query.schemaName, query.referencedEntity, query.referencingEntity
+func relationshipRows(ctx context.Context, reader catalog.RelationshipReader, q catalog.RelationshipQuery, query metadataQuery) ([]map[string]any, error) {
+	q.SchemaName, q.Entity1, q.Entity2, q.Kind = query.schemaName, query.relationshipEntity1, query.relationshipEntity2, relationshipKind(query.cast)
 	defs, err := reader.Relationships(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]map[string]any, 0, len(defs))
 	for _, def := range defs {
-		out = append(out, metadataProjection(relationshipProperties(def, typed), query.selected))
+		out = append(out, metadataProjection(relationshipProperties(def, query.cast), query.selected))
 	}
 	return out, nil
 }

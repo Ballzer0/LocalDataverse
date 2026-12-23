@@ -29,16 +29,16 @@ const (
 )
 
 type metadataQuery struct {
-	selected                            map[string]bool
-	cast                                string
-	language                            int
-	logicalName                         string
-	schemaName                          string
-	referencedEntity, referencingEntity string
-	attributeType                       string
-	optimisticConcurrency               *bool
-	tableExpands                        []tableExpand
-	choiceExpands                       map[string]bool // true requests only Options and the key
+	selected                                 map[string]bool
+	cast                                     string
+	language                                 int
+	logicalName                              string
+	schemaName                               string
+	relationshipEntity1, relationshipEntity2 string
+	attributeType                            string
+	optimisticConcurrency                    *bool
+	tableExpands                             []tableExpand
+	choiceExpands                            map[string]bool // true requests only Options and the key
 }
 
 // Decode only the outer query string. The inner Attribute options have already
@@ -56,7 +56,7 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 	isAttribute := scope == attributeCollection || scope == keyedAttribute || scope == expandedAttributes
 	sample := tableProperties(catalog.Table{}, 0)
 	if isRelationship {
-		sample = relationshipProperties(catalog.Relationship{}, cast != "")
+		sample = relationshipProperties(catalog.Relationship{}, cast)
 	} else if isAttribute {
 		sample = attributeProperties(catalog.Attribute{}, 0, cast)
 	} else if scope == globalChoices {
@@ -107,11 +107,17 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				}
 				if m := schemaNameFilter.FindStringSubmatch(value); m != nil {
 					out.schemaName = m[1]
-				} else if m := relationshipEntityFilter.FindStringSubmatch(value); cast != "" && m != nil {
+				} else if m := relationshipEntityFilter.FindStringSubmatch(value); cast == oneToManyRelationshipCast && m != nil {
 					if m[1] == "ReferencedEntity" {
-						out.referencedEntity = m[2]
+						out.relationshipEntity1 = m[2]
 					} else {
-						out.referencingEntity = m[2]
+						out.relationshipEntity2 = m[2]
+					}
+				} else if m := manyRelationshipEntityFilter.FindStringSubmatch(value); cast == manyToManyRelationshipCast && m != nil {
+					if m[1] == "Entity1LogicalName" {
+						out.relationshipEntity1 = m[2]
+					} else {
+						out.relationshipEntity2 = m[2]
 					}
 				} else {
 					return metadataQuery{}, false

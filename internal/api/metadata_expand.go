@@ -18,7 +18,7 @@ func parseTableExpands(value string) ([]tableExpand, bool) {
 	if len(value) > 8192 {
 		return nil, false
 	}
-	out := make([]tableExpand, 0, 3)
+	out := make([]tableExpand, 0, 4)
 	seen := map[string]bool{}
 	add := func(part string) bool {
 		name, inner, nested := strings.Cut(strings.TrimSpace(part), "(")
@@ -29,6 +29,8 @@ func parseTableExpands(value string) ([]tableExpand, bool) {
 			scope = expandedAttributes
 		case oneToManySet, manyToOneSet:
 			scope, cast = relationshipCollection, oneToManyRelationshipCast
+		case manyToManySet:
+			scope, cast = relationshipCollection, manyToManyRelationshipCast
 		default:
 			return false
 		}
@@ -36,7 +38,7 @@ func parseTableExpands(value string) ([]tableExpand, bool) {
 			return false
 		}
 		seen[name] = true
-		var query metadataQuery
+		query := metadataQuery{cast: cast}
 		if nested {
 			inner, ok := strings.CutSuffix(inner, ")")
 			if !ok || inner == "" {
@@ -93,7 +95,7 @@ func (s *server) addTableExpansions(w http.ResponseWriter, r *http.Request, row 
 				return false
 			}
 			_, direction := relationshipSegment(expansion.name)
-			rows, err = relationshipRows(r.Context(), reader, catalog.RelationshipQuery{TableID: tableID, Direction: direction}, nested, true)
+			rows, err = relationshipRows(r.Context(), reader, catalog.RelationshipQuery{TableID: tableID, Direction: direction}, nested)
 		}
 		if err != nil {
 			operationProblem(w, err)

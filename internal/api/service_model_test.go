@@ -68,6 +68,9 @@ func TestMetadataServiceModel(t *testing.T) {
 		"PicklistAttributeMetadata":         attributeProperties(catalog.Attribute{}, 0, picklistAttributeCast),
 		"OptionSetMetadata":                 choiceProperties(&catalog.ChoiceSet{}, 0, true),
 		"LookupAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, lookupAttributeCast),
+		"RelationshipMetadataBase":          relationshipProperties(catalog.Relationship{}, ""),
+		"OneToManyRelationshipMetadata":     relationshipProperties(catalog.Relationship{}, oneToManyRelationshipCast),
+		"ManyToManyRelationshipMetadata":    relationshipProperties(catalog.Relationship{}, manyToManyRelationshipCast),
 	}
 	// Resolve inherited fields explicitly; derived casts must match the served model.
 	typeProperties := map[string]map[string]bool{}
@@ -85,6 +88,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		typeProperties[typ.Name] = props
 	}
 	modelsChecked, navChecked := 0, false
+	manyNavChecked := false
 	choiceNavChecked, globalNavChecked := false, false
 	for _, typ := range doc.Schema.Types {
 		if typ.Name == "EnumAttributeMetadata" && typ.Base == crmTypeNamespace+"AttributeMetadata" {
@@ -115,6 +119,12 @@ func TestMetadataServiceModel(t *testing.T) {
 				names[name] = true
 			}
 		}
+		if typ.Name == "OneToManyRelationshipMetadata" || typ.Name == "ManyToManyRelationshipMetadata" {
+			expectedBase = crmTypeNamespace + "RelationshipMetadataBase"
+			for name := range typeProperties["RelationshipMetadataBase"] {
+				names[name] = true
+			}
+		}
 		if typ.Base != expectedBase {
 			t.Errorf("%s base type = %q, want %q", typ.Name, typ.Base, expectedBase)
 		}
@@ -131,13 +141,16 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 		}
 		for _, property := range typ.Navigation {
+			if typ.Name == "EntityMetadata" && property.Name == manyToManySet && property.Type == "Collection("+manyToManyRelationshipCast+")" {
+				manyNavChecked = true
+			}
 			if typ.Name == "EntityMetadata" && property.Name == "Attributes" &&
 				property.Type == "Collection(Microsoft.Dynamics.CRM.AttributeMetadata)" {
 				navChecked = true
 			}
 		}
 	}
-	if modelsChecked != len(samples) || !navChecked || !choiceNavChecked || !globalNavChecked {
+	if modelsChecked != len(samples) || !navChecked || !manyNavChecked || !choiceNavChecked || !globalNavChecked {
 		t.Fatal("CSDL does not declare the implemented navigation and all metadata types")
 	}
 }
