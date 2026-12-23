@@ -3689,6 +3689,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refValue(&replacementParent)
 	refWrite("DELETE", sourceRef, "reader", "", 204)
 	refValue(nil)
+	request("GET", bindingAlias+"/parentAccount", "reader", "", 204)
+	request("GET", bindingAlias+"/parentAccount?$select=nonexistent", "reader", "", 400)
 	refWrite("PUT", sourceRef, "reader", aliasRefBody(originalTargetAlias), 204)
 	refValue(&originalParent)
 	requestWithHeaders("DELETE", sourceRef, "reader", "", 501, http.Header{"If-Match": {"*"}})
@@ -4139,6 +4141,95 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	patch(customRecordPath, "admin", `{"manyParents@odata.bind":"`+targetKey(replacementParent)+`"}`, 404)
 	request("POST", base+"fixture_intersect", "admin", `{"child_id":"`+newChildID+`","parent_id":"`+navRecordID+`"}`, 404)
 	countEdges(3)
+
+	// Alternate source navigation uses the same target projection and
+	// relationship predicate. Paging follows canonical GUID paths, not
+	// a mutable integration alias, and each page rechecks permissions.
+	aliasLookup := bindingAlias + "/parentAccount"
+	aliasReverse := base + manyParentAlias + "/fixtureChildren"
+	missingAliasReverse := base + missingTargetAlias + "/fixtureChildren"
+	aliasManyParents := bindingAlias + "/manyParents"
+	_, guidLookupResult := request("GET", navigationPath+"?$select=title,private", "reader", "", 200)
+	_, aliasLookupResult := request("GET", aliasLookup+"?$select=title,private", "reader", "", 200)
+	if guidLookupResult != aliasLookupResult || strings.Contains(aliasLookupResult, "Protected target data") {
+		t.Fatalf("alternate lookup projection: %s", aliasLookupResult)
+	}
+	request("GET", bindingAliasMissing+"/parentAccount", "reader", "", 404)
+	request("GET", aliasLookup+"/$count", "reader", "", 400)
+	request("GET", aliasLookup+"?$orderby=title", "reader", "", 400)
+	request("GET", aliasLookup+"?$select=missing", "reader", "", 400)
+	request("PATCH", aliasLookup, "admin", `{}`, 405)
+	request("GET", missingAliasReverse, "reader", "", 404)
+	request("GET", missingAliasReverse+"/$count", "reader", "", 404)
+	request("GET", base+"navigation_parents(integration_region='north')/fixtureChildren", "reader", "", 400)
+	for _, collection := range []struct{ guid, alias string }{
+		{reversePath, aliasReverse}, {manyParents, aliasManyParents}, {manyChildren, aliasManyChildren},
+	} {
+		_, guidCount := request("GET", collection.guid+"/$count", "reader", "", 200)
+		_, aliasCount := request("GET", collection.alias+"/$count", "reader", "", 200)
+		if guidCount != aliasCount {
+			t.Fatalf("alternate navigation count %s: %s != %s", collection.alias, guidCount, aliasCount)
+		}
+		q := "?$select=id,title&$orderby=title%20asc&$count=true"
+		_, guidPage := request("GET", collection.guid+q, "reader", "", 200, "odata.maxpagesize=1")
+		_, aliasPage := request("GET", collection.alias+q, "reader", "", 200, "odata.maxpagesize=1")
+		if guidPage != aliasPage {
+			t.Fatalf("alternate page differs: %s vs %s", guidPage, aliasPage)
+		}
+		_, canonical := readPage(aliasPage)
+		if !strings.HasPrefix(canonical, collection.guid+"?") {
+			t.Fatalf("alternate continuation not canonical: %s", aliasPage)
+		}
+		request("GET", canonical, "reader", "", 200)
+		request("GET", strings.Replace(canonical, collection.guid, collection.alias, 1), "reader", "", 400)
+	}
+	_, guidCount := request("GET", reversePath+"/$count?$filter="+url.QueryEscape("id eq "+routeRowID), "reader", "", 200)
+	_, aliasCount := request("GET", aliasReverse+"/$count?$filter="+url.QueryEscape("id eq "+routeRowID), "reader", "", 200)
+	if guidCount != "1" || aliasCount != guidCount {
+		t.Fatalf("alternate filtered count: %s vs %s", aliasCount, guidCount)
+	}
+	request("GET", aliasManyParents+"?$filter="+url.QueryEscape("private eq 'Protected target data'"), "reader", "", 403)
+	request("GET", aliasManyParents+"?$orderby=private", "reader", "", 403)
+	_, aliasFirst := request("GET", aliasReverse+"?$select=id", "reader", "", 200, "odata.maxpagesize=1")
+	_, aliasNext := readPage(aliasFirst)
+	_, expectedNext := request("GET", aliasNext, "reader", "", 200)
+	for _, revoked := range []string{"fixture_records", "navigation_parents"} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, role, revoked); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{aliasLookup, bindingAliasMissing + "/parentAccount", aliasReverse, missingAliasReverse + "/$count", aliasManyParents, aliasManyChildren, aliasNext} {
+			request("GET", path, "reader", "", 403)
+		}
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,'read','global')`, role, revoked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{aliasLookup, bindingAliasMissing + "/parentAccount", aliasReverse, missingAliasReverse + "/$count", aliasNext} {
+		request("GET", path, "reader", "", 403)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	// Rename then reuse the source alias. The continuation must still
+	// enumerate the original parent, while a new alias query does not.
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.navigation_parents SET integration_code='renamed-many' WHERE id=$1`, navRecordID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", aliasReverse, "reader", "", 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.navigation_parents SET integration_code='many#parent' WHERE id=$1`, emptyParentID); err != nil {
+		t.Fatal(err)
+	}
+	_, freshAlias := request("GET", aliasReverse+"/$count", "reader", "", 200)
+	if freshAlias != "0" {
+		t.Fatalf("alias reassignment unexpectedly retained old collection: %s", freshAlias)
+	}
+	_, actualNext := request("GET", aliasNext, "reader", "", 200)
+	if actualNext != expectedNext {
+		t.Fatalf("alias reassignment changed continuation: %s != %s", actualNext, expectedNext)
+	}
 
 	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=$1`, bindAliasID); err != nil {
 		t.Fatal(err)

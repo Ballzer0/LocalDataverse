@@ -50,3 +50,16 @@ func alternateKeyPredicate(rest string) (records.AlternateKey, bool) {
 	}
 	return key, len(key) > 0
 }
+
+// parseCustomRecordAddress accepts an already decoded direct custom key.
+// Legacy Accounts are routed separately and cannot be used here.
+func parseCustomRecordAddress(path string) (records.RecordReference, bool) {
+	if key := customKeyedPath.FindStringSubmatch(path); key != nil && key[1] != entity && guid.MatchString(key[2]) {
+		return records.RecordReference{EntitySet: key[1], ID: strings.ToLower(key[2])}, true
+	}
+	set, key, ok := alternateKeyPath(path)
+	if !ok || set == entity {
+		return records.RecordReference{}, false
+	}
+	return records.RecordReference{EntitySet: set, Alternate: key}, true
+}

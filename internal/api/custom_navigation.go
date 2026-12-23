@@ -95,7 +95,7 @@ func parseRecordExpansions(value string) ([]customExpansion, bool) {
 	return out, true
 }
 
-func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p security.Principal, set, id, name string, count bool) {
+func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p security.Principal, source records.RecordReference, name string, count bool) {
 	if r.Method != http.MethodGet {
 		unsupported(w, http.MethodGet)
 		return
@@ -108,7 +108,7 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 	var page records.PageRequest
 	var query customReadQuery
 	var preferred, collectionOnly bool
-	scope := set + "(" + id + ")/" + name
+	scope := source.EntitySet + "(" + source.ID + ")/" + name
 	if count {
 		page, ok = parseCountRequest(w, r)
 		if !ok {
@@ -121,7 +121,13 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 			problem(w, 400, "Invalid record navigation query.")
 			return
 		}
-		page, preferred, ok = customListRequest(r, query, set, scope)
+		// First pages can use aliases; next links always address the
+		// resolved GUID so a later alias reassignment cannot switch sources.
+		if source.Alternate != nil && query.cursor != "" {
+			problem(w, 400, "Follow the canonical GUID continuation link.")
+			return
+		}
+		page, preferred, ok = customListRequest(r, query, source.EntitySet, scope)
 		if !ok {
 			problem(w, 400, "Invalid navigation continuation token or page size.")
 			return
@@ -129,7 +135,7 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 		_, onlySelect := parseCustomReadOptions(r.URL.RawQuery, true)
 		collectionOnly = !onlySelect || preferred
 	}
-	related, err := navigator.CustomRelatedRecord(r.Context(), p, set, id, name, query.selected, page, collectionOnly)
+	related, err := navigator.CustomRelatedRecord(r.Context(), p, source, name, query.selected, page, collectionOnly)
 	switch {
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")
@@ -150,7 +156,12 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 		}
 		writeCustomCount(w, related.Collection.Count)
 	case related.Collection != nil:
-		jsonReply(w, 200, customListPayload(w, *related.Collection, related.EntitySet, set, scope, query, page.PageSize, preferred))
+		if !guid.MatchString(related.SourceID) {
+			problem(w, 500, "Invalid record navigation identity.")
+			return
+		}
+		scope = source.EntitySet + "(" + related.SourceID + ")/" + name
+		jsonReply(w, 200, customListPayload(w, *related.Collection, related.EntitySet, source.EntitySet, scope, query, page.PageSize, preferred))
 	case related.Record == nil:
 		w.WriteHeader(http.StatusNoContent)
 	default:

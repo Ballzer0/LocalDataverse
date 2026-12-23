@@ -115,21 +115,24 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 	return rows.Err()
 }
 
-func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, entitySet, id, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
+func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, address records.RecordReference, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
 	var out records.RelatedRecord
-	if id == "" {
-		return out, records.ErrNotFound
+	if address.EntitySet == "" || !validReferenceIdentity(address) {
+		return out, records.ErrInvalidUpdate
+	}
+	if address.Alternate != nil && pageRequest.After != "" {
+		return out, records.ErrInvalidContinuation
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return out, err
 	}
 	defer tx.Rollback(ctx)
-	source, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
+	source, err := loadCustomRoute(ctx, tx, p, address.EntitySet, "read")
 	if err != nil {
 		return out, err
 	}
-	out, err = readRelatedRecord(ctx, tx, p, source, entitySet, id, navigation, selected, pageRequest, collectionOnly)
+	out, err = readRelatedRecord(ctx, tx, p, source, address, navigation, selected, pageRequest, collectionOnly)
 	if err != nil {
 		return records.RelatedRecord{}, err
 	}
@@ -168,7 +171,7 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 		}
 		page := pageRequest
 		page.Top, page.Filter, page.Order = expand.Top, expand.Filter, expand.Order
-		value, err := readRelatedRecord(ctx, tx, p, source, entitySet, id, expand.Name, expand.Selected, page, page.Top >= 0 || page.Filter != nil || page.Order != nil)
+		value, err := readRelatedRecord(ctx, tx, p, source, records.RecordReference{EntitySet: entitySet, ID: id}, expand.Name, expand.Selected, page, page.Top >= 0 || page.Filter != nil || page.Order != nil)
 		if err != nil {
 			return out, err
 		}
@@ -183,13 +186,13 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 // The direct navigation and expansion paths resolve the same relationship,
 // grants, and target projection. Expansion passes the parent's transaction so
 // neither member of the response can come from a different record snapshot.
-func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, entitySet, id, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
+func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, address records.RecordReference, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
 	var out records.RelatedRecord
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
 		return out, err
 	}
-	lookupSet := entitySet
+	lookupSet := address.EntitySet
 	if !lookup.reverse && collectionOnly {
 		return out, records.ErrInvalidNavigationQuery
 	}
@@ -221,6 +224,25 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 			return out, err
 		}
 	}
+	id := address.ID
+	if address.Alternate != nil {
+		// The source and related record are read from one repeatable-read
+		// snapshot, after both table grants and lookup access are checked.
+		alternate, err := resolveAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
+		if err != nil {
+			return out, err
+		}
+		matched, err := readCustomRouteByKey(ctx, tx, p, source, address.EntitySet, "", &alternate, map[string]bool{source.primary: true}, records.PageRequest{}, nil)
+		if err != nil {
+			return out, err
+		}
+		key := matched.Rows[0].Values[source.primary]
+		if key == nil || !validCustomGUID(*key) {
+			return out, fmt.Errorf("invalid alternate record identity")
+		}
+		id = *key
+	}
+	out.SourceID = id
 	rel := pgx.Identifier{"record_data", source.relation}.Sanitize()
 	if lookup.reverse {
 		if !validCustomPage(pageRequest) {
@@ -242,7 +264,7 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 		if err != nil {
 			return out, err
 		}
-		return records.RelatedRecord{EntitySet: lookup.targetSet, Collection: &page}, nil
+		return records.RelatedRecord{SourceID: id, EntitySet: lookup.targetSet, Collection: &page}, nil
 	}
 	column := pgx.Identifier{lookup.column}.Sanitize()
 	key := pgx.Identifier{source.primary}.Sanitize()

@@ -10,13 +10,16 @@ import (
 var ErrInvalidNavigationQuery = errors.New("invalid record navigation query")
 
 type RelatedRecord struct {
+	// SourceID binds a continuation to the resolved primary identity, not
+	// to a potentially reassigned alternate key.
+	SourceID   string
 	Collection *RecordPage
 	EntitySet  string
 	Record     *Record // nil for an authorized null lookup
 }
 
 type CustomNavigator interface {
-	CustomRelatedRecord(ctx context.Context, p security.Principal, entitySet, id, navigation string, selected map[string]bool, page PageRequest, collectionOnly bool) (RelatedRecord, error)
+	CustomRelatedRecord(ctx context.Context, p security.Principal, source RecordReference, navigation string, selected map[string]bool, page PageRequest, collectionOnly bool) (RelatedRecord, error)
 }
 
 const MaxRecordExpansions = 8

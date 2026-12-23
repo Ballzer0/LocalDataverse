@@ -44,8 +44,8 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	}
 	if prefix, tail, ok := strings.Cut(path, "/"); ok {
 		nav, count := strings.CutSuffix(tail, "/$count")
-		if key := customKeyedPath.FindStringSubmatch(prefix); key != nil && guid.MatchString(key[2]) && customNavigationName.MatchString(nav) {
-			s.serveCustomNavigation(w, r, p, key[1], strings.ToLower(key[2]), nav, count)
+		if source, valid := parseCustomRecordAddress(prefix); valid && customNavigationName.MatchString(nav) {
+			s.serveCustomNavigation(w, r, p, source, nav, count)
 			return
 		}
 	}

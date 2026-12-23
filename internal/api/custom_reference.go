@@ -22,16 +22,9 @@ func customReferencePath(path string) (source records.RecordReference, nav strin
 	if !found {
 		return
 	}
-	if key := customKeyedPath.FindStringSubmatch(prefix); key != nil && guid.MatchString(key[2]) {
-		source = records.RecordReference{EntitySet: key[1], ID: strings.ToLower(key[2])}
-	} else {
-		set, key, valid := alternateKeyPath(prefix)
-		if !valid {
-			return
-		}
-		source = records.RecordReference{EntitySet: set, Alternate: key}
-	}
-	if source.EntitySet == entity {
+	var valid bool
+	source, valid = parseCustomRecordAddress(prefix)
+	if !valid {
 		return
 	}
 	if name, predicate, keyed := strings.Cut(nav, "("); keyed {
