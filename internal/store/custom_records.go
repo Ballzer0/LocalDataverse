@@ -311,16 +311,27 @@ func versionConfigurationSQL(relationExpr string) string {
 }
 
 func (s *Store) DeleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, version *string) error {
+	return s.retryCustomDelete(ctx, p, entitySet, id, nil, version)
+}
+
+func (s *Store) DeleteCustomRecordByAlternateKey(ctx context.Context, p security.Principal, entitySet string, key records.AlternateKey, version *string) error {
+	if len(key) == 0 {
+		return records.ErrInvalidAlternateKey
+	}
+	return s.retryCustomDelete(ctx, p, entitySet, "", key, version)
+}
+
+func (s *Store) retryCustomDelete(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, version *string) error {
 	for attempt := 0; ; attempt++ {
-		err := s.deleteCustomRecord(ctx, p, entitySet, id, version)
-		if version == nil || attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
+		err := s.deleteCustomRecord(ctx, p, entitySet, id, alternate, version)
+		if (version == nil && alternate == nil) || attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
 			return err
 		}
 	}
 }
 
-func (s *Store) deleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, version *string) error {
-	if id == "" {
+func (s *Store) deleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, version *string) error {
+	if id == "" && alternate == nil {
 		return records.ErrNotFound
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
@@ -334,6 +345,12 @@ func (s *Store) deleteCustomRecord(ctx context.Context, p security.Principal, en
 	}
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return err
+	}
+	if alternate != nil {
+		id, err = lockAlternateRecord(ctx, tx, p, route, entitySet, alternate, version)
+		if err != nil {
+			return err
+		}
 	}
 	if err := requireCustomVersion(ctx, tx, route, id, version); err != nil {
 		return err

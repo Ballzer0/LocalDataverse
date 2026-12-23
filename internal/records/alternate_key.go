@@ -34,3 +34,10 @@ func ValidAlternateKeyValue(value string) bool {
 type CustomAlternateReader interface {
 	CustomRecordByAlternateKey(context.Context, security.Principal, string, AlternateKey, map[string]bool) (Record, error)
 }
+
+// Update and delete resolve the alternate key within the mutation transaction.
+// Update-only never inserts and returns the persisted primary GUID.
+type CustomAlternateWriter interface {
+	UpdateCustomRecordByAlternateKey(context.Context, security.Principal, string, AlternateKey, RecordUpdate, *string) (string, error)
+	DeleteCustomRecordByAlternateKey(context.Context, security.Principal, string, AlternateKey, *string) error
+}

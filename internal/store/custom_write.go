@@ -20,57 +20,85 @@ import (
 var _ records.CustomUpdater = (*Store)(nil)
 
 func (s *Store) UpdateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate, version *string) error {
+	_, err := s.retryCustomUpdate(ctx, p, entitySet, id, nil, changes, version)
+	return err
+}
+
+func (s *Store) UpdateCustomRecordByAlternateKey(ctx context.Context, p security.Principal, entitySet string, key records.AlternateKey, changes records.RecordUpdate, version *string) (string, error) {
+	if len(key) == 0 {
+		return "", records.ErrInvalidAlternateKey
+	}
+	return s.retryCustomUpdate(ctx, p, entitySet, "", key, changes, version)
+}
+
+func (s *Store) retryCustomUpdate(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string) (string, error) {
 	for attempt := 0; ; attempt++ {
-		err := s.updateCustomRecord(ctx, p, entitySet, id, changes, version)
+		key, err := s.updateCustomRecord(ctx, p, entitySet, id, alternate, changes, version)
 		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
-			return err
+			return key, err
 		}
 	}
 }
 
-func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate, version *string) error {
-	if id == "" {
-		return records.ErrNotFound
+func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string) (string, error) {
+	if id == "" && alternate == nil {
+		return "", records.ErrNotFound
 	}
-	if !validCustomGUID(id) || len(changes.References) > records.MaxReferenceChanges || len(changes.Fields)+len(changes.References) == 0 {
-		return records.ErrInvalidUpdate
+	if (alternate == nil && !validCustomGUID(id)) || len(changes.References) > records.MaxReferenceChanges || len(changes.Fields)+len(changes.References) == 0 {
+		return "", records.ErrInvalidUpdate
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback(ctx)
 	route, err := loadCustomRoute(ctx, tx, p, entitySet, "write")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
-		return err
+		return "", err
 	}
 	changes, err = resolveNullReferences(ctx, tx, route, changes)
 	if err != nil {
-		return err
+		return "", err
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields)
 	if err != nil {
-		return err
+		return "", err
 	}
 	fields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "write", fields, changes)
 	if err != nil {
-		return err
+		return "", err
+	}
+	if alternate != nil {
+		// Do not let a payload rename the key used to address the row.
+		// Ordinary GUID writes may still edit alternate key columns.
+		for name := range alternate {
+			if _, present := changes.Fields[name]; present {
+				return "", records.ErrInvalidUpdate
+			}
+		}
+		id, err = lockAlternateRecord(ctx, tx, p, route, entitySet, alternate, version)
+		if err != nil {
+			return "", err
+		}
 	}
 	if err := requireCustomVersion(ctx, tx, route, id, version); err != nil {
-		return err
+		return "", err
 	}
 	for _, ref := range references {
 		if err := ref.lockTarget(ctx, tx); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
-		return err
+		return "", err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 func prepareCustomChanges(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, fields []customWriteField, changes records.RecordUpdate) ([]customWriteField, []preparedReference, error) {
@@ -112,7 +140,7 @@ func updateCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, id st
 	column := pgx.Identifier{route.primary}.Sanitize()
 	tag, err := tx.Exec(ctx, "UPDATE "+relation+" SET "+strings.Join(assignments, ",")+" WHERE "+column+"=$1::uuid", args...)
 	if err != nil {
-		return customWriteError(err)
+		return customCreateError(err)
 	}
 
 	switch tag.RowsAffected() {

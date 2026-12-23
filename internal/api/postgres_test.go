@@ -982,8 +982,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", altPath+"?$top=1", "reader", "", 400)
 	request("GET", altPath+"?$expand=Keys", "reader", "", 400)
 	request("GET", altPath+"?$select=internal_note", "reader", "", 400)
-	request("PATCH", altPath, "admin", `{"title":"forbidden"}`, 405)
-	request("DELETE", altPath, "admin", "", 405)
+	request("PATCH", altPath, "admin", `{"title":"forbidden"}`, 501)
+	request("DELETE", altPath, "admin", "", 404)
+	requestWithHeaders("PATCH", altPath, "admin", `{"key_code":"forbidden"}`, 404, http.Header{"If-Match": {"*"}})
 	// Escaped quotes and commas remain literal bound values, never SQL.
 	escapedTitle := "D'Angelo, (nord)"
 	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET title=$1 WHERE id=$2`, escapedTitle, routeRowID); err != nil {
@@ -1030,6 +1031,149 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Update-only and DELETE share the GUID mutation route and field
+	// gates. Missing aliases must not leak existence to denied callers.
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=true,allow_delete=true WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name IN ('title','private','key_code')`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	altPatch := func(path, token, body, tag string, want int) http.Header {
+		t.Helper()
+		h, bodyOut := requestWithHeaders("PATCH", path, token, body, want, http.Header{"If-Match": {tag}, "If-None-Match": {"null"}})
+		if want == 204 && (h.Get("OData-EntityId") != base+"fixture_records("+routeRowID+")" || bodyOut != "") {
+			t.Fatalf("alternate PATCH response: %v %s", h, bodyOut)
+		}
+		return h
+	}
+	altPatch(altPath, "reader", `{"key_code":"updated"}`, "*", 403)
+	altPatch(missingAlt, "reader", `{"key_code":"updated"}`, "*", 403)
+	request("DELETE", altPath, "reader", "", 403)
+	request("DELETE", missingAlt, "reader", "", 403)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES($1,'fixture_records','write','global'),($1,'fixture_records','delete','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"read", "write", "delete"} {
+		if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity='fixture_records' AND operation=$2`, role, op); err != nil {
+			t.Fatal(err)
+		}
+		if op != "delete" {
+			altPatch(altPath, "reader", `{"key_code":"updated"}`, "*", 403)
+			altPatch(missingAlt, "reader", `{"key_code":"updated"}`, "*", 403)
+		}
+		if op != "write" {
+			request("DELETE", altPath, "reader", "", 403)
+			request("DELETE", missingAlt, "reader", "", 403)
+		}
+		if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity='fixture_records' AND operation=$2`, role, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	altPatch(altPath, "reader", `{"key_code":"updated","private":"forbidden"}`, "*", 403)
+	altPatch(missingAlt, "reader", `{"private":"forbidden"}`, "*", 403)
+	altPatch(altPath, "admin", `{"title":"wrong"}`, "*", 400)
+	altPatch(compositePath, "admin", `{"key_code":"wrong"}`, "*", 400)
+	altPatch(altPath, "admin", `{"id":"`+routeRowID+`"}`, "*", 400)
+	altPatch(missingAlt, "reader", `{"key_code":"must not create"}`, "*", 404)
+	request("DELETE", missingAlt, "reader", "", 404)
+	requestWithHeaders("PATCH", missingAlt, "admin", `{"key_code":"must not create"}`, 501, http.Header{"If-None-Match": {"*"}})
+	request("PATCH", missingAlt, "admin", `{"key_code":"must not create"}`, 501)
+	var rowsBefore int
+	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_records`).Scan(&rowsBefore); err != nil || rowsBefore != 1 {
+		t.Fatalf("unexpected rows: %d %v", rowsBefore, err)
+	}
+	_, raw = request("GET", compositePath, "admin", "", 200)
+	if !strings.Contains(raw, "Protected content") {
+		t.Fatal("failed mutation changed private field")
+	}
+	// Stale tags cannot update or delete the current alias.
+	altPatch(altPath, "reader", `{"key_code":"stale"}`, versionTag, 412)
+	requestWithHeaders("DELETE", altPath, "reader", "", 412, http.Header{"If-Match": {versionTag}})
+	liveHeader, _ := request("GET", altPath, "reader", "", 200)
+	liveTag := liveHeader.Get("ETag")
+	altPatch(altPath, "reader", `{"key_code":"new-code"}`, liveTag, 204)
+	request("GET", compositePath, "reader", "", 404)
+	newComposite := base + "fixture_records(key_code='new-code',title='Route%20fixture')"
+	_, raw = request("GET", newComposite, "reader", "", 200)
+	if !strings.Contains(raw, routeRowID) {
+		t.Fatal("alternate PATCH changed GUID")
+	}
+	// Two conditional PATCHes against the same resolved row must not
+	// both succeed. The second transaction retries and sees stale ETag.
+	liveHeader, _ = request("GET", altPath, "reader", "", 200)
+	liveTag = liveHeader.Get("ETag")
+	altStart := make(chan struct{})
+	altResults := make(chan int, 2)
+	for _, value := range []string{"code1", "code2"} {
+		go func() {
+			<-altStart
+			req, err := http.NewRequestWithContext(ctx, "PATCH", srv.URL+altPath, strings.NewReader(`{"key_code":"`+value+`"}`))
+			if err != nil {
+				altResults <- 0
+				return
+			}
+			req.Header.Set("Authorization", "Bearer reader")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("If-Match", liveTag)
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				altResults <- 0
+				return
+			}
+			res.Body.Close()
+			altResults <- res.StatusCode
+		}()
+	}
+	close(altStart)
+	firstAltStatus, secondAltStatus := <-altResults, <-altResults
+	if !((firstAltStatus == 204 && secondAltStatus == 412) || (firstAltStatus == 412 && secondAltStatus == 204)) {
+		t.Fatalf("concurrent alternate update: %d %d", firstAltStatus, secondAltStatus)
+	}
+	altPatch(altPath, "reader", `{"key_code":"code"}`, "*", 204)
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ADD CONSTRAINT fixture_code_unique UNIQUE(key_code)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.fixture_records(id,title,key_code) VALUES('28596acc-1c8f-441f-b1e6-c90233888827','conflict-row','conflict-code')`); err != nil {
+		t.Fatal(err)
+	}
+	altPatch(altPath, "reader", `{"key_code":"conflict-code"}`, "*", 409)
+	request("GET", compositePath, "reader", "", 200)
+	if _, err := fixtures.Exec(ctx, `DELETE FROM record_data.fixture_records WHERE id='28596acc-1c8f-441f-b1e6-c90233888827';ALTER TABLE record_data.fixture_records DROP CONSTRAINT fixture_code_unique`); err != nil {
+		t.Fatal(err)
+	}
+	// Targeted alternate-key DELETE must never delete another row; check
+	// both unconditional and concrete-token paths using two disposable IDs.
+	for i, deleteName := range []string{"delete-one", "delete-two"} {
+		deleteID := []string{"28596acc-1c8f-441f-b1e6-c90233888824", "28596acc-1c8f-441f-b1e6-c90233888825"}[i]
+		if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.fixture_records(id,title,key_code) VALUES($1,$2,'delete-code')`, deleteID, deleteName); err != nil {
+			t.Fatal(err)
+		}
+		deleteAlias := base + "fixture_records(key_code='delete-code',title='" + deleteName + "')"
+		request("DELETE", deleteAlias+"?$select=title", "reader", "", 400)
+		request("DELETE", deleteAlias+"0", "reader", "", 400)
+		if i == 0 {
+			request("DELETE", deleteAlias, "reader", "", 204)
+		} else {
+			dh, _ := request("GET", deleteAlias, "reader", "", 200)
+			requestWithHeaders("DELETE", deleteAlias, "reader", "", 412, http.Header{"If-Match": {versionTag}})
+			requestWithHeaders("DELETE", deleteAlias, "reader", "", 204, http.Header{"If-Match": {dh.Get("ETag")}})
+		}
+		request("GET", base+"fixture_records("+deleteID+")", "reader", "", 404)
+		request("GET", altPath, "reader", "", 200)
+		request("DELETE", deleteAlias, "reader", "", 404)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=false,allow_delete=false WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET allow_custom_update=false WHERE table_id=$1`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('write','delete')`, role); err != nil {
+		t.Fatal(err)
+	}
+	altPatch(altPath, "admin", `{"key_code":"blocked"}`, "*", 404)
+	request("DELETE", altPath, "admin", "", 404)
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role); err != nil {
 		t.Fatal(err)
 	}
@@ -2765,6 +2909,35 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 		return state
 	}
+	// A separate migration-defined alias addresses the existing source.
+	// Test scalar+lookup mutations through the alternate-key route as
+	// well as the original GUID path, using the same transaction gates.
+	const bindAliasID = "28596acc-1c8f-441f-b1e6-c90233888826"
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ADD COLUMN integration_alias text UNIQUE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET integration_alias='binding-source' WHERE id=$1`, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)
+        VALUES(gen_random_uuid(),$1,'integration_alias','IntegrationAlias','String')`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot)
+        VALUES($1,$2,'binding_source','BindingSource',1)`, bindAliasID, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=$1`, bindAliasID); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,1 FROM catalog_attributes
+        WHERE table_id=$2 AND logical_name='integration_alias'`, bindAliasID, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	bindingAlias := customCollection + "(integration_alias='binding-source')"
+	bindingAliasMissing := customCollection + "(integration_alias='missing')"
 	initialBinding := bindingRead()
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=$1`, alternateRelID); err != nil {
 		t.Fatal(err)
@@ -2774,6 +2947,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	// reference, nor may a missing first target reveal existence before
 	// all other lookup permissions are checked.
 	bind("reader", newBinding, 403)
+	requestWithHeaders("PATCH", bindingAlias, "reader", newBinding, 403, bindHeaders)
+	requestWithHeaders("PATCH", bindingAliasMissing, "reader", newBinding, 403, bindHeaders)
 	if bindingRead() != initialBinding {
 		t.Fatal("denied binding changed record")
 	}
@@ -2808,7 +2983,15 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if bindingRead() != initialBinding {
 		t.Fatal("failed bindings changed fields, relationship or version")
 	}
-	bind("reader", newBinding, 204)
+	requestWithHeaders("PATCH", bindingAliasMissing, "reader", newBinding, 404, bindHeaders)
+	requestWithHeaders("PATCH", bindingAlias, "reader", `{`+binding("alternateAccount", targetKey(replacementParent))+`,`+binding("parentAccount", targetKey(missingTarget))+`,"title":"Missing target"}`, 404, bindHeaders)
+	if bindingRead() != initialBinding {
+		t.Fatal("failed alternate source binding mutated data")
+	}
+	aliasHeader, _ := requestWithHeaders("PATCH", bindingAlias, "reader", newBinding, 204, bindHeaders)
+	if aliasHeader.Get("OData-EntityId") != customRecordPath {
+		t.Fatal("incorrect alternate binding response identity")
+	}
 	afterBinding := bindingRead()
 	if afterBinding.parent != replacementParent || afterBinding.alternate != replacementParent ||
 		afterBinding.title != "Atomic binding" || afterBinding.version == initialBinding.version {
@@ -2817,7 +3000,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	// Concrete If-Match protects the entire mutation, and all accepted
 	// binding URL forms are resolved to local table identities.
 	restoreTarget := `{` + binding("parentAccount", srv.URL+base+targetKey(originalParent)) + `,` + binding("alternateAccount", base+targetKey(originalParent)) + `}`
-	requestWithHeaders("PATCH", customRecordPath, "admin", restoreTarget, 412, http.Header{"If-Match": {weakRecordETag(initialBinding.version)}})
+	requestWithHeaders("PATCH", bindingAlias, "admin", restoreTarget, 412, http.Header{"If-Match": {weakRecordETag(initialBinding.version)}})
 	if bindingRead() != afterBinding {
 		t.Fatal("stale conditional binding changed source")
 	}
@@ -2826,6 +3009,15 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if finalBinding.parent != originalParent || finalBinding.alternate != originalParent ||
 		finalBinding.title != afterBinding.title || finalBinding.version == afterBinding.version {
 		t.Fatalf("conditional binding failed: %+v", finalBinding)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=$1`, bindAliasID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name='integration_alias'`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP COLUMN integration_alias`); err != nil {
+		t.Fatal(err)
 	}
 	// Both Microsoft-documented clearing forms share the lookup grants
 	// and the source ETag, including when mixed with structural updates.

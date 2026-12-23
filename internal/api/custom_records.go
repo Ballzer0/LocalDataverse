@@ -63,21 +63,25 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 			}
 			return
 		}
-		if r.Method != http.MethodGet {
-			unsupported(w, "GET")
+		if r.Method == http.MethodPost {
+			unsupported(w, "GET, PATCH, DELETE")
 			return
 		}
 		entitySet, alternate = set, key
 	}
 	if r.Method == http.MethodDelete {
-		s.deleteCustomRecord(w, r, p, entitySet, id)
+		s.deleteCustomRecord(w, r, p, entitySet, id, alternate)
 		return
 	}
 	if r.Method == http.MethodPatch {
+		if alternate != nil && !(wildcardCondition(r, "If-Match") || concreteVersion(r) != nil) {
+			problem(w, 501, "Alternate-key upsert is not implemented; use If-Match for update-only PATCH.")
+			return
+		}
 		if wildcardCondition(r, "If-None-Match") {
 			s.createCustomRecord(w, r, p, entitySet, id)
 		} else {
-			s.updateCustomRecord(w, r, p, entitySet, id)
+			s.updateCustomRecord(w, r, p, entitySet, id, alternate)
 		}
 		return
 	}
@@ -447,9 +451,10 @@ func customPagePreference(headers []string) (int, bool, bool) {
 	return size, found, true
 }
 
-func (s *server) deleteCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string) {
+func (s *server) deleteCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string, alternate records.AlternateKey) {
 	deleter, ok := s.records.(records.CustomDeleter)
-	if id == "" || !ok {
+	alternateWriter, canAlternate := s.records.(records.CustomAlternateWriter)
+	if (alternate == nil && (id == "" || !ok)) || (alternate != nil && !canAlternate) {
 		problem(w, 404, "Resource not found.")
 		return
 	}
@@ -457,7 +462,13 @@ func (s *server) deleteCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 400, "Delete takes no query options or request body.")
 		return
 	}
-	if err := deleter.DeleteCustomRecord(r.Context(), p, entitySet, id, concreteVersion(r)); err != nil {
+	var err error
+	if alternate != nil {
+		err = alternateWriter.DeleteCustomRecordByAlternateKey(r.Context(), p, entitySet, alternate, concreteVersion(r))
+	} else {
+		err = deleter.DeleteCustomRecord(r.Context(), p, entitySet, id, concreteVersion(r))
+	}
+	if err != nil {
 		operationProblem(w, err)
 		return
 	}
@@ -491,7 +502,12 @@ func isCustomWriteCondition(r *http.Request, path, header string) bool {
 	}
 	key := customKeyedPath.FindStringSubmatch(path)
 	if key == nil || key[1] == entity || !guid.MatchString(key[2]) {
-		return false
+		set, _, ok := alternateKeyPath(path)
+		if !ok || set == entity || (r.Method != http.MethodPatch && r.Method != http.MethodDelete) {
+			return false
+		}
+		return (concreteVersion(r) != nil || wildcardCondition(r, "If-Match")) &&
+			(len(r.Header.Values("If-None-Match")) == 0 || nullCondition(r))
 	}
 	if ((r.Method == http.MethodPatch || r.Method == http.MethodDelete) && concreteVersion(r) != nil ||
 		(r.Method == http.MethodPatch && wildcardCondition(r, "If-Match"))) && (len(r.Header.Values("If-None-Match")) == 0 || nullCondition(r)) {
@@ -542,12 +558,13 @@ func nullCondition(r *http.Request) bool {
 	return len(v) == 1 && strings.TrimSpace(v[0]) == "null"
 }
 
-func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string) {
+func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string, alternate records.AlternateKey) {
 	updater, ok := s.records.(records.CustomUpdater)
 	upserter, canUpsert := s.records.(records.CustomUpserter)
 	version := concreteVersion(r)
 	updateOnly := wildcardCondition(r, "If-Match") || version != nil
-	if id == "" || (updateOnly && !ok) || (!updateOnly && !canUpsert) {
+	alternateWriter, canAlternate := s.records.(records.CustomAlternateWriter)
+	if (alternate != nil && (!updateOnly || !canAlternate)) || (alternate == nil && (id == "" || (updateOnly && !ok) || (!updateOnly && !canUpsert))) {
 		problem(w, 404, "Resource not found.")
 		return
 	}
@@ -565,7 +582,13 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		return
 	}
 	if updateOnly {
-		if err := updater.UpdateCustomRecord(r.Context(), p, entitySet, id, changes, version); err != nil {
+		var err error
+		if alternate != nil {
+			id, err = alternateWriter.UpdateCustomRecordByAlternateKey(r.Context(), p, entitySet, alternate, changes, version)
+		} else {
+			err = updater.UpdateCustomRecord(r.Context(), p, entitySet, id, changes, version)
+		}
+		if err != nil {
 			operationProblem(w, err)
 			return
 		}

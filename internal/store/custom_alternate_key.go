@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 )
 
 var _ records.CustomAlternateReader = (*Store)(nil)
+var _ records.CustomAlternateWriter = (*Store)(nil)
 
 // A read resolves the key definition and the record in the same snapshot.
 // There is no GUID-resolution endpoint or separate authorization path.
@@ -120,4 +122,38 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	}
 	out.predicate = strings.Join(terms, " AND ")
 	return out, nil
+}
+
+// The enclosing update/delete has already authorized the mutation, all
+// supplied fields and references. Require independent Read access because
+// resolving an alternate key reveals its primary GUID. Lock the addressed
+// row in the same transaction; serialization retries re-resolve the key.
+func lockAlternateRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey, version *string) (string, error) {
+	if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
+		return "", records.ErrForbidden
+	}
+	resolved, err := resolveAlternateKey(ctx, tx, p, route, entitySet, key)
+	if err != nil {
+		return "", err
+	}
+	if version != nil && !route.versioned {
+		return "", records.ErrVersionUnsupported
+	}
+	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
+	primary := pgx.Identifier{route.primary}.Sanitize()
+	rows, err := tx.Query(ctx, "SELECT "+primary+"::text FROM "+relation+" WHERE "+resolved.predicate+" LIMIT 2 FOR UPDATE", resolved.args...)
+	if err != nil {
+		return "", err
+	}
+	id, err := pgx.CollectExactlyOneRow(rows, pgx.RowTo[string])
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", records.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if !validCustomGUID(id) {
+		return "", fmt.Errorf("invalid alternate record identity")
+	}
+	return id, nil
 }
