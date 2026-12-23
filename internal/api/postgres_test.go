@@ -2933,6 +2933,158 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("POST", reverseRef, "reader", childRefBody, 204)
 	refValue(&originalParent)
 
+	// N:N record navigation is independent from metadata discovery. The
+	// operator's private bridge has two validated UUID foreign keys and is
+	// never exposed as a public record source by the relationship.
+	const navManyID = "28596acc-1c8f-441f-b1e6-c90233888915"
+	if _, err := fixtures.Exec(ctx, `CREATE TABLE record_data.fixture_intersect(
+		child_id uuid NOT NULL REFERENCES record_data.fixture_records(id),
+		parent_id uuid NOT NULL REFERENCES record_data.navigation_parents(id))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO record_data.fixture_intersect VALUES ($1,$2),($1,$3),($4,$2),($1,$2)`, routeRowID, navRecordID, emptyParentID, sortKeyPrefix+"3"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_many_to_many_relationships VALUES ($1,'Fixture_NavigationMany',$2,$3,'child_id','parent_id','manyParents','manyChildren','fixture_intersect',false)`, navManyID, routeTableID, navTableID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_many_to_many_relationships WHERE id=$1`, navManyID); err != nil {
+			t.Error(err)
+		}
+		if _, err := fixtures.Exec(ctx, `DROP TABLE record_data.fixture_intersect`); err != nil {
+			t.Error(err)
+		}
+	})
+	manyParents := customRecordPath + "/manyParents"
+	manyChildren := base + targetKey(navRecordID) + "/manyChildren"
+	manyOtherChildren := base + targetKey(emptyParentID) + "/manyChildren"
+	manyExpand := customRecordPath + "?$expand=" + url.QueryEscape("manyParents($select=title,private;$orderby=title asc)")
+	request("GET", manyParents, "admin", "", 404)
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	if strings.Contains(raw, `Name="manyParents"`) {
+		t.Fatal("disabled N:N advertised")
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET allow_record_navigation=true WHERE id=$1`, navManyID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	for _, want := range []string{`Name="manyParents" Type="Collection(Microsoft.Dynamics.CRM.navigation_parent)"`, `Path="manyParents" Target="navigation_parents"`, `Name="manyChildren" Type="Collection(Microsoft.Dynamics.CRM.testcatalogroute)"`, `Path="manyChildren" Target="fixture_records"`} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("N:N CSDL missing %s", want)
+		}
+	}
+	if strings.Contains(raw, `Name="fixture_intersect"`) {
+		t.Fatal("private bridge advertised")
+	}
+	request("GET", base+"fixture_intersect", "admin", "", 404)
+	request("GET", manyParents, "unknown", "", 403)
+	_, raw = request("GET", manyParents+"?$select=title,private&$orderby=id%20asc", "reader", "", 200)
+	parents, _ := readPage(raw)
+	if len(parents) != 2 || strings.Contains(raw, "Protected target data") {
+		t.Fatalf("N:N duplicates or field data: %s", raw)
+	}
+	_, raw = request("GET", manyParents+"?$select=private", "admin", "", 200)
+	if !strings.Contains(raw, "Protected target data") {
+		t.Fatal("admin projection missing")
+	}
+	_, raw = request("GET", manyChildren+"?$select=id", "reader", "", 200)
+	children, _ := readPage(raw)
+	if len(children) != 2 {
+		t.Fatalf("N:N reverse result %s", raw)
+	}
+	_, raw = request("GET", manyOtherChildren+"?$select=id", "reader", "", 200)
+	children, _ = readPage(raw)
+	if len(children) != 1 || children[0]["id"] != routeRowID {
+		t.Fatalf("N:N association scope: %s", raw)
+	}
+	_, raw = request("GET", manyChildren+"/$count", "reader", "", 200)
+	if raw != "2" {
+		t.Fatalf("N:N count: %s", raw)
+	}
+	_, raw = request("GET", manyChildren+"/$count?$filter="+url.QueryEscape("id eq "+routeRowID), "reader", "", 200)
+	if raw != "1" {
+		t.Fatalf("N:N filtered count: %s", raw)
+	}
+	request("GET", manyParents+"?$filter="+url.QueryEscape("private eq 'Protected target data'"), "reader", "", 403)
+	request("GET", manyParents+"?$orderby=private", "reader", "", 403)
+	_, raw = request("GET", manyExpand, "reader", "", 200, "odata.maxpagesize=1")
+	var manyExpanded struct {
+		Parents []map[string]any `json:"manyParents"`
+		Next    string           `json:"manyParents@odata.nextLink"`
+	}
+	if err := json.Unmarshal([]byte(raw), &manyExpanded); err != nil || len(manyExpanded.Parents) != 1 || !strings.HasPrefix(manyExpanded.Next, manyParents+"?") || strings.Contains(raw, "Protected target data") {
+		t.Fatalf("N:N expansion: %s", raw)
+	}
+	_, raw = request("GET", manyExpanded.Next, "reader", "", 200)
+	parents, manyNext := readPage(raw)
+	if len(parents) != 1 || parents[0]["id"] == manyExpanded.Parents[0]["id"] || manyNext != "" {
+		t.Fatalf("N:N continuation failed: %s", raw)
+	}
+	request("GET", strings.Replace(manyExpanded.Next, routeRowID, sortKeyPrefix+"3", 1), "reader", "", 400)
+	_, raw = request("GET", customCollection+"("+sortKeyPrefix+"2)/manyParents", "reader", "", 200)
+	parents, _ = readPage(raw)
+	if len(parents) != 0 {
+		t.Fatalf("N:N empty association: %s", raw)
+	}
+	request("GET", strings.Replace(manyParents, routeRowID, missingTarget, 1), "reader", "", 404)
+	for _, entity := range []string{"fixture_records", "navigation_parents"} {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, role, entity); err != nil {
+			t.Fatal(err)
+		}
+		request("GET", manyParents, "reader", "", 403)
+		request("GET", manyChildren, "reader", "", 403)
+		request("GET", manyExpanded.Next, "reader", "", 403)
+		request("GET", manyExpand, "reader", "", 403)
+		request("GET", strings.Replace(manyParents, routeRowID, missingTarget, 1), "reader", "", 403)
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,'read','global')`, role, entity); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A colliding navigation (including across relationship kinds) is not
+	// an alias for whichever relationship happens to be read first.
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET entity1_navigation='parentAccount' WHERE id=$1`, navManyID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", navigationPath, "admin", "", 404)
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	if strings.Contains(raw, `Name="parentAccount"`) {
+		t.Fatal("ambiguous navigation advertised")
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET entity1_navigation='manyParents' WHERE id=$1`, navManyID); err != nil {
+		t.Fatal(err)
+	}
+	// A relation that is already registered as a direct record route must
+	// not be reinterpreted as a private bridge.
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET intersect_entity_name='fixture_records' WHERE id=$1`, navManyID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", manyParents, "admin", "", 404)
+	_, raw = request("GET", base+"$metadata", "reader", "", 200)
+	if strings.Contains(raw, `Name="manyParents"`) {
+		t.Fatal("direct record relation advertised as bridge")
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_many_to_many_relationships SET intersect_entity_name='fixture_intersect' WHERE id=$1`, navManyID); err != nil {
+		t.Fatal(err)
+	}
+	// A catalog name cannot substitute for either validated FK.
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_intersect DROP CONSTRAINT fixture_intersect_parent_id_fkey`); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", manyParents, "admin", "", 500)
+	request("GET", manyChildren, "admin", "", 500)
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_intersect ADD FOREIGN KEY(parent_id) REFERENCES record_data.navigation_parents(id)`); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", manyParents+"/$ref", "admin", refBody(replacementParent), 404)
+	request("DELETE", manyParents+"("+replacementParent+")/$ref", "admin", "", 404)
+	patch(customRecordPath, "admin", `{"manyParents@odata.bind":"`+targetKey(replacementParent)+`"}`, 404)
+	var edgeCount int
+	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_intersect`).Scan(&edgeCount); err != nil || edgeCount != 4 {
+		t.Fatalf("read-only bridge changed: %d %v", edgeCount, err)
+	}
+	request("GET", manyParents, "reader", "", 200)
+
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {
 		t.Fatal(err)
 	}

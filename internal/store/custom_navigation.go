@@ -16,7 +16,9 @@ var _ records.CustomExpander = (*Store)(nil)
 
 type lookupRoute struct {
 	column, targetSet, forwardNavigation                   string
+	bridge, bridgeSource, bridgeTarget                     string
 	secured, reverse, writable, creatable, reverseWritable bool
+	many                                                   bool
 }
 
 // The route and its CSDL declaration share these eligibility rules. The
@@ -30,10 +32,21 @@ const lookupMappings = `WITH ordinary AS (
 	  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
 ), directions AS (
 	SELECT table_id AS source_id,referenced_table_id AS target_id,logical_name,is_secured,
-		referencing_navigation AS navigation,false AS reverse,allow_reference_write AS writable,allow_reference_create AS creatable,false AS reverse_writable,referencing_navigation AS forward_navigation FROM ordinary WHERE allow_record_navigation
+		referencing_navigation AS navigation,false AS reverse,allow_reference_write AS writable,allow_reference_create AS creatable,false AS reverse_writable,referencing_navigation AS forward_navigation,
+		false AS many,'' AS bridge,'' AS bridge_source,'' AS bridge_target FROM ordinary WHERE allow_record_navigation
 	UNION ALL
-	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation
+	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation,false,'','',''
 		FROM ordinary WHERE allow_reverse_navigation
+	UNION ALL
+	SELECT entity1_table_id,entity2_table_id,'',false,entity1_navigation,true,false,false,false,'',true,
+		intersect_entity_name,entity1_intersect_attribute,entity2_intersect_attribute
+		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
+		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
+	UNION ALL
+	SELECT entity2_table_id,entity1_table_id,'',false,entity2_navigation,true,false,false,false,'',true,
+		intersect_entity_name,entity2_intersect_attribute,entity1_intersect_attribute
+		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
+		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
 ), candidates AS (
 	SELECT d.*,t.entity_set_name AS target_set,count(*) OVER (PARTITION BY d.source_id,d.navigation) AS matches
 	FROM directions d JOIN catalog_tables t ON t.id=d.target_id
@@ -43,13 +56,13 @@ const lookupMappings = `WITH ordinary AS (
 `
 
 func loadLookupRoute(ctx context.Context, tx pgx.Tx, tableID, navigation string) (lookupRoute, error) {
-	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse,writable,creatable,reverse_writable,forward_navigation
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse,writable,creatable,reverse_writable,forward_navigation,many,bridge,bridge_source,bridge_target
 		FROM candidates WHERE source_id=$1::uuid AND navigation=$2 AND matches=1`, tableID, navigation)
 	if err != nil {
 		return lookupRoute{}, err
 	}
 	result, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (l lookupRoute, e error) {
-		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse, &l.writable, &l.creatable, &l.reverseWritable, &l.forwardNavigation)
+		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse, &l.writable, &l.creatable, &l.reverseWritable, &l.forwardNavigation, &l.many, &l.bridge, &l.bridgeSource, &l.bridgeTarget)
 		return
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -58,7 +71,8 @@ func loadLookupRoute(ctx context.Context, tx pgx.Tx, tableID, navigation string)
 	if err != nil {
 		return lookupRoute{}, err
 	}
-	if !recordIdentifier.MatchString(result.column) || !recordIdentifier.MatchString(result.targetSet) {
+	if !recordIdentifier.MatchString(result.targetSet) || (!result.many && !recordIdentifier.MatchString(result.column)) ||
+		(result.many && !validBridgeNames(result.bridge, result.bridgeSource, result.bridgeTarget)) {
 		return lookupRoute{}, fmt.Errorf("invalid record navigation mapping")
 	}
 	return result, nil
@@ -69,7 +83,7 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 	for i := range sets {
 		bySet[sets[i].EntitySet] = &sets[i]
 	}
-	rows, err := tx.Query(ctx, lookupMappings+`SELECT s.entity_set_name,c.navigation,c.target_set,c.logical_name,c.reverse
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT s.entity_set_name,c.navigation,c.target_set,c.logical_name,c.reverse,c.many,c.bridge,c.bridge_source,c.bridge_target
 		FROM candidates c JOIN catalog_tables s ON s.id=c.source_id
 		WHERE c.matches=1 ORDER BY c.navigation COLLATE "C"`)
 	if err != nil {
@@ -77,20 +91,21 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var source, name, target, column string
-		var reverse bool
-		if err := rows.Scan(&source, &name, &target, &column, &reverse); err != nil {
+		var source, name, target, column, bridge, bridgeSource, bridgeTarget string
+		var reverse, many bool
+		if err := rows.Scan(&source, &name, &target, &column, &reverse, &many, &bridge, &bridgeSource, &bridgeTarget); err != nil {
 			return err
 		}
 		src, dst := bySet[source], bySet[target]
-		if src == nil || dst == nil || !recordIdentifier.MatchString(column) {
+		if src == nil || dst == nil || (!many && !recordIdentifier.MatchString(column)) ||
+			(many && !validBridgeNames(bridge, bridgeSource, bridgeTarget)) {
 			continue
 		}
 		lookupOwner := src
 		if reverse {
 			lookupOwner = dst
 		}
-		if column == lookupOwner.PrimaryKey {
+		if !many && column == lookupOwner.PrimaryKey {
 			continue
 		}
 		src.Navigation = append(src.Navigation, records.ReadNavigation{
@@ -181,7 +196,7 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 	if lookup.reverse {
 		lookupSet = lookup.targetSet
 	}
-	if !security.CanField(p, lookupSet, lookup.column, "read", lookup.secured) {
+	if !lookup.many && !security.CanField(p, lookupSet, lookup.column, "read", lookup.secured) {
 		return out, records.ErrForbidden
 	}
 	target, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "read")
@@ -198,8 +213,13 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 	if lookup.reverse {
 		lookupOwner = target
 	}
-	if lookup.column == lookupOwner.primary {
+	if !lookup.many && lookup.column == lookupOwner.primary {
 		return out, fmt.Errorf("invalid record navigation lookup key")
+	}
+	if lookup.many {
+		if err := validateManyToManyBridge(ctx, tx, lookup, source, target); err != nil {
+			return out, err
+		}
 	}
 	rel := pgx.Identifier{"record_data", source.relation}.Sanitize()
 	if lookup.reverse {
@@ -214,7 +234,11 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 		if !exists {
 			return out, records.ErrNotFound
 		}
-		page, err := readCustomRoute(ctx, tx, p, target, lookup.targetSet, "", selected, pageRequest, &relatedConstraint{lookup.column, id})
+		constraint := &relatedConstraint{column: lookup.column, parentID: id}
+		if lookup.many {
+			constraint.bridge, constraint.bridgeSource, constraint.bridgeTarget = lookup.bridge, lookup.bridgeSource, lookup.bridgeTarget
+		}
+		page, err := readCustomRoute(ctx, tx, p, target, lookup.targetSet, "", selected, pageRequest, constraint)
 		if err != nil {
 			return out, err
 		}

@@ -40,7 +40,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 	if err != nil {
 		return err
 	}
-	if !lookup.reverse || !lookup.reverseWritable {
+	if lookup.many || !lookup.reverse || !lookup.reverseWritable {
 		return records.ErrNotFound
 	}
 	if target.EntitySet != "" && target.EntitySet != lookup.targetSet {

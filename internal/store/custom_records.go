@@ -50,7 +50,22 @@ func validCustomPage(request records.PageRequest) bool {
 
 // relatedConstraint is constructed only after resolving and authorizing the
 // relationship, never from a request's filter or column names.
-type relatedConstraint struct{ column, parentID string }
+type relatedConstraint struct {
+	column, parentID                   string
+	bridge, bridgeSource, bridgeTarget string
+}
+
+func (c relatedConstraint) predicate(primary string, param int) string {
+	bound := fmt.Sprintf("$%d::uuid", param)
+	if c.bridge == "" {
+		return pgx.Identifier{customRecordSource, c.column}.Sanitize() + "=" + bound
+	}
+	// EXISTS scopes the authorized target rows without exposing intersect
+	// data or duplicating records even if a bridge has duplicate edges.
+	return "EXISTS(SELECT 1 FROM " + pgx.Identifier{"record_data", c.bridge}.Sanitize() +
+		" AS bridge_row WHERE " + pgx.Identifier{"bridge_row", c.bridgeSource}.Sanitize() + "=" + bound +
+		" AND " + pgx.Identifier{"bridge_row", c.bridgeTarget}.Sanitize() + "=" + pgx.Identifier{customRecordSource, primary}.Sanitize() + ")"
+}
 
 func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, request records.PageRequest) (records.RecordPage, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -137,7 +152,7 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 				where = " WHERE (" + strings.TrimPrefix(where, " WHERE ") + ")"
 			}
 			args = append(args, related.parentID)
-			where += op + customRecordSource + "." + pgx.Identifier{related.column}.Sanitize() + fmt.Sprintf("=$%d::uuid", len(args))
+			where += op + related.predicate(primary, len(args))
 		}
 		order, orderErr := authorizeCustomOrder(p, entitySet, primary, columns, request.Order)
 		if orderErr != nil {

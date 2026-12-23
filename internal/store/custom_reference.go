@@ -90,7 +90,7 @@ func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal
 	default:
 		return out, records.ErrInvalidUpdate
 	}
-	if lookup.reverse {
+	if lookup.many || lookup.reverse {
 		return out, records.ErrNotFound
 	}
 	for _, operation := range operations {
