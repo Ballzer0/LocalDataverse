@@ -14,7 +14,9 @@ import (
 var _ records.CustomCollectionReferenceWriter = (*Store)(nil)
 
 func (s *Store) ChangeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target records.RecordReference, remove bool) error {
-	if !validCustomGUID(id) || target.Alternate != nil || !validCustomGUID(target.ID) || (!remove && target.EntitySet == "") {
+	if !validCustomGUID(id) ||
+		target.Alternate == nil && (!validCustomGUID(target.ID) || !remove && target.EntitySet == "") ||
+		target.Alternate != nil && (target.ID != "" || target.EntitySet == "" || len(target.Alternate) == 0 || len(target.Alternate) > records.MaxAlternateKeyFields) {
 		return records.ErrInvalidUpdate
 	}
 	for attempt := 0; ; attempt++ {
@@ -47,7 +49,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		return records.ErrInvalidUpdate
 	}
 	if lookup.many {
-		if err := changeManyToManyReference(ctx, tx, p, entitySet, parent, id, lookup, target.ID, remove); err != nil {
+		if err := changeManyToManyReference(ctx, tx, p, entitySet, parent, id, lookup, target, remove); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
@@ -69,9 +71,25 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 	if ref.target != parent || ref.field.column != (pgx.Identifier{lookup.column}).Sanitize() {
 		return fmt.Errorf("inconsistent reverse reference mapping")
 	}
+	// Validate any alternate target before inspecting either endpoint.
+	var alternate *resolvedAlternateKey
+	if target.Alternate != nil {
+		resolved, err := resolveAlternateKey(ctx, tx, p, child, lookup.targetSet, target.Alternate)
+		if err != nil {
+			return err
+		}
+		alternate = &resolved
+	}
 	field, err := ref.lockTarget(ctx, tx)
 	if err != nil {
 		return err
+	}
+	targetID := target.ID
+	if alternate != nil {
+		targetID, err = lockResolvedAlternateRecord(ctx, tx, child, *alternate)
+		if err != nil {
+			return err
+		}
 	}
 	if remove {
 		// Never detach a child from a different parent. Lock the matching
@@ -79,7 +97,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		relation := pgx.Identifier{"record_data", child.relation}.Sanitize()
 		key := pgx.Identifier{child.primary}.Sanitize()
 		var exists int
-		err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid AND "+field.column+"=$2::uuid FOR UPDATE", target.ID, id).Scan(&exists)
+		err := tx.QueryRow(ctx, "SELECT 1 FROM "+relation+" WHERE "+key+"=$1::uuid AND "+field.column+"=$2::uuid FOR UPDATE", targetID, id).Scan(&exists)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return records.ErrNotFound
 		}
@@ -88,7 +106,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		}
 		field.value = nil
 	}
-	if err := updateCustomFields(ctx, tx, child, target.ID, []customWriteField{field}); err != nil {
+	if err := updateCustomFields(ctx, tx, child, targetID, []customWriteField{field}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

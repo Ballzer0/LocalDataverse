@@ -148,9 +148,24 @@ func lockAlternateRecord(ctx context.Context, tx pgx.Tx, p security.Principal, r
 }
 
 func lockResolvedAlternateRecord(ctx context.Context, tx pgx.Tx, route customRoute, resolved resolvedAlternateKey) (string, error) {
+	return lockResolvedAlternateRecordMode(ctx, tx, route, resolved, false)
+}
+
+// Edge-only mutations do not write the endpoint. A share lock prevents
+// concurrent renames and deletion while remaining compatible with other
+// endpoint reader locks, including the opposite direction of an association.
+func lockResolvedAlternateRecordShared(ctx context.Context, tx pgx.Tx, route customRoute, resolved resolvedAlternateKey) (string, error) {
+	return lockResolvedAlternateRecordMode(ctx, tx, route, resolved, true)
+}
+
+func lockResolvedAlternateRecordMode(ctx context.Context, tx pgx.Tx, route customRoute, resolved resolvedAlternateKey, shared bool) (string, error) {
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	primary := pgx.Identifier{route.primary}.Sanitize()
-	rows, err := tx.Query(ctx, "SELECT "+primary+"::text FROM "+relation+" WHERE "+resolved.predicate+" LIMIT 2 FOR UPDATE", resolved.args...)
+	lock := " FOR UPDATE"
+	if shared {
+		lock = " FOR SHARE"
+	}
+	rows, err := tx.Query(ctx, "SELECT "+primary+"::text FROM "+relation+" WHERE "+resolved.predicate+" LIMIT 2"+lock, resolved.args...)
 	if err != nil {
 		return "", err
 	}

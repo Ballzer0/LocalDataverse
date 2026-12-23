@@ -93,17 +93,13 @@ func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p 
 			collection = true
 			target = parseLocalReference(r, query["$id"][0])
 			if target == nil {
-				problem(w, 400, "Expected an absolute same-service $id GUID reference.")
+				problem(w, 400, "Expected an absolute same-service $id record reference.")
 				return
 			}
 		}
 	}
 	var err error
 	if collection {
-		if target.Alternate != nil {
-			problem(w, 501, "Alternate-key collection reference targets are not implemented.")
-			return
-		}
 		writer, ok := s.records.(records.CustomCollectionReferenceWriter)
 		if !ok {
 			problem(w, 404, "Resource not found.")

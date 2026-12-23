@@ -35,7 +35,7 @@ func validateManyToManyBridge(ctx context.Context, tx pgx.Tx, lookup lookupRoute
 // appendable at global scope; additionally require Append To on the source.
 // Apply the same conservative rule for removal until differential tests
 // establish the exact Dataverse privilege matrix.
-func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Principal, sourceSet string, source customRoute, sourceID string, lookup lookupRoute, targetID string, remove bool) error {
+func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Principal, sourceSet string, source customRoute, sourceID string, lookup lookupRoute, reference records.RecordReference, remove bool) error {
 	scope := security.Record{OrganizationOwned: true}
 	for _, set := range []string{sourceSet, lookup.targetSet} {
 		for _, operation := range []string{"write", "append"} {
@@ -63,10 +63,28 @@ func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Princi
 	if err := validateWritableBridge(ctx, tx, lookup); err != nil {
 		return err
 	}
+	// Validate the alternate identity before checking either endpoint's
+	// existence. The edge stores only primary GUIDs.
+	var alternate *resolvedAlternateKey
+	if reference.Alternate != nil {
+		resolved, err := resolveAlternateKey(ctx, tx, p, target, lookup.targetSet, reference.Alternate)
+		if err != nil {
+			return err
+		}
+		alternate = &resolved
+	}
 	if err := lockCustomRecordKey(ctx, tx, source, sourceID); err != nil {
 		return err
 	}
-	if err := lockCustomRecordKey(ctx, tx, target, targetID); err != nil {
+	targetID := reference.ID
+	if alternate != nil {
+		// This changes only an edge, so shared locking is enough to
+		// prevent key renames without deadlocking opposite directions.
+		targetID, err = lockResolvedAlternateRecordShared(ctx, tx, target, *alternate)
+		if err != nil {
+			return err
+		}
+	} else if err := lockCustomRecordKey(ctx, tx, target, targetID); err != nil {
 		return err
 	}
 	relation := pgx.Identifier{"record_data", lookup.bridge}.Sanitize()

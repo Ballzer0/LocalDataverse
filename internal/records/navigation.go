@@ -52,7 +52,8 @@ type CustomReferenceWriter interface {
 }
 
 // CustomCollectionReferenceWriter mutates the child lookup on an authorized
-// reverse collection. Remove only detaches a child currently in that collection.
+// reverse collection or private many-to-many edge. Remove only detaches a
+// record currently in that collection.
 // An empty target EntitySet denotes a GUID key relative to the collection.
 type CustomCollectionReferenceWriter interface {
 	ChangeCustomCollectionReference(ctx context.Context, p security.Principal, entitySet, id, navigation string, target RecordReference, remove bool) error
