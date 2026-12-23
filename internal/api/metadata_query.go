@@ -26,6 +26,8 @@ const (
 	globalChoices
 	relationshipCollection
 	keyedRelationship
+	entityKeyCollection
+	keyedEntityKey
 )
 
 type metadataQuery struct {
@@ -53,10 +55,13 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 		return out, true
 	}
 	isRelationship := scope == relationshipCollection || scope == keyedRelationship
+	isEntityKey := scope == entityKeyCollection || scope == keyedEntityKey
 	isAttribute := scope == attributeCollection || scope == keyedAttribute || scope == expandedAttributes
 	sample := tableProperties(catalog.Table{}, 0)
 	if isRelationship {
 		sample = relationshipProperties(catalog.Relationship{}, cast)
+	} else if isEntityKey {
+		sample = entityKeyProperties(catalog.EntityKey{}, 0)
 	} else if isAttribute {
 		sample = attributeProperties(catalog.Attribute{}, 0, cast)
 	} else if scope == globalChoices {
@@ -124,10 +129,12 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				}
 				continue
 			}
-			if scope == keyedTable || scope == keyedAttribute || scope == globalChoices {
+			if scope == keyedTable || scope == keyedAttribute || scope == globalChoices || scope == keyedEntityKey {
 				return metadataQuery{}, false
 			}
-			if m := logicalNameFilter.FindStringSubmatch(value); m != nil {
+			if m := schemaNameFilter.FindStringSubmatch(value); isEntityKey && m != nil {
+				out.schemaName = m[1]
+			} else if m := logicalNameFilter.FindStringSubmatch(value); m != nil {
 				out.logicalName = m[1]
 			} else if m := attributeTypeFilter.FindStringSubmatch(value); isAttribute && m != nil {
 				out.attributeType = m[1]
@@ -145,11 +152,14 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				}
 				continue
 			}
-			if scope != keyedTable {
+			if scope != keyedTable && scope != tableCollection {
 				return metadataQuery{}, false
 			}
 			out.tableExpands, ok = parseTableExpands(value)
 			if !ok {
+				return metadataQuery{}, false
+			}
+			if scope == tableCollection && (len(out.tableExpands) != 1 || out.tableExpands[0].name != entityKeysSet) {
 				return metadataQuery{}, false
 			}
 		default:

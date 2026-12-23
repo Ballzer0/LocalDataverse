@@ -19,11 +19,23 @@
   <Property Name="IsOptimisticConcurrencyEnabled" Type="Edm.Boolean"/>
   <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
   <Property Name="Description" Type="Microsoft.Dynamics.CRM.Label"/>
+  <NavigationProperty Name="Keys" Type="Collection(Microsoft.Dynamics.CRM.EntityKeyMetadata)" ContainsTarget="true"/>
   <NavigationProperty Name="Attributes" Type="Collection(Microsoft.Dynamics.CRM.AttributeMetadata)" ContainsTarget="true"/>
   <NavigationProperty Name="OneToManyRelationships" Type="Collection(Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata)" ContainsTarget="true"/>
   <NavigationProperty Name="ManyToOneRelationships" Type="Collection(Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata)" ContainsTarget="true"/>
   <NavigationProperty Name="ManyToManyRelationships" Type="Collection(Microsoft.Dynamics.CRM.ManyToManyRelationshipMetadata)" ContainsTarget="true"/>
 </EntityType>
+<EntityType Name="EntityKeyMetadata" BaseType="Microsoft.Dynamics.CRM.MetadataBase">
+  <Property Name="LogicalName" Type="Edm.String"/>
+  <Property Name="SchemaName" Type="Edm.String"/>
+  <Property Name="EntityLogicalName" Type="Edm.String"/>
+  <Property Name="KeyAttributes" Type="Collection(Edm.String)" Nullable="false"/>
+  <Property Name="EntityKeyIndexStatus" Type="Microsoft.Dynamics.CRM.EntityKeyIndexStatus"/>
+  <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
+</EntityType>
+<EnumType Name="EntityKeyIndexStatus">
+  <Member Name="Pending" Value="0"/><Member Name="InProgress" Value="1"/><Member Name="Active" Value="2"/><Member Name="Failed" Value="3"/>
+</EnumType>
 <EntityType Name="RelationshipMetadataBase" BaseType="Microsoft.Dynamics.CRM.MetadataBase" Abstract="true">
   <Property Name="SchemaName" Type="Edm.String"/>
 </EntityType>

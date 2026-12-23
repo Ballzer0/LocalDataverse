@@ -124,6 +124,10 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		return
 	}
 	if len(parts) == 2 && key != "" {
+		if parts[1] == entityKeysSet || strings.HasPrefix(parts[1], entityKeysSet+"(") {
+			s.serveEntityKeys(w, r, key, parts[1])
+			return
+		}
 		if name, direction := relationshipSegment(parts[1]); name != "" {
 			s.serveRelationshipMetadata(w, r, key, parts[1], name, direction)
 			return
@@ -177,6 +181,10 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 	}
 	contextURL := "$metadata#" + entityDefinitionsSet
 	if len(parts) == 1 {
+		keyRows, ok := s.expandedEntityKeys(w, r, tables, query)
+		if !ok {
+			return
+		}
 		out := make([]map[string]any, 0, len(tables))
 		for _, t := range tables {
 			if query.optimisticConcurrency != nil && t.OptimisticConcurrency != *query.optimisticConcurrency {
@@ -185,6 +193,9 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 			row := metadataProjection(tableProperties(t, query.language), query.selected)
 			if !s.addTableExpansions(w, r, row, t.ID, query) {
 				return
+			}
+			if keyRows != nil {
+				row[entityKeysSet] = keyRows[t.ID]
 			}
 			out = append(out, row)
 		}

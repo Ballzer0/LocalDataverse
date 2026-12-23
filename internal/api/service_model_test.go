@@ -61,6 +61,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		}
 	}
 	samples := map[string]map[string]any{
+		"EntityKeyMetadata":                 entityKeyProperties(catalog.EntityKey{}, 0),
 		"EntityMetadata":                    tableProperties(catalog.Table{}, 0),
 		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, 0, ""),
 		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),
@@ -88,7 +89,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		typeProperties[typ.Name] = props
 	}
 	modelsChecked, navChecked := 0, false
-	manyNavChecked := false
+	manyNavChecked, keyNavChecked := false, false
 	choiceNavChecked, globalNavChecked := false, false
 	for _, typ := range doc.Schema.Types {
 		if typ.Name == "EnumAttributeMetadata" && typ.Base == crmTypeNamespace+"AttributeMetadata" {
@@ -141,6 +142,9 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 		}
 		for _, property := range typ.Navigation {
+			if typ.Name == "EntityMetadata" && property.Name == entityKeysSet && property.Type == "Collection(Microsoft.Dynamics.CRM.EntityKeyMetadata)" {
+				keyNavChecked = true
+			}
 			if typ.Name == "EntityMetadata" && property.Name == manyToManySet && property.Type == "Collection("+manyToManyRelationshipCast+")" {
 				manyNavChecked = true
 			}
@@ -150,7 +154,7 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 		}
 	}
-	if modelsChecked != len(samples) || !navChecked || !manyNavChecked || !choiceNavChecked || !globalNavChecked {
+	if modelsChecked != len(samples) || !navChecked || !manyNavChecked || !keyNavChecked || !choiceNavChecked || !globalNavChecked {
 		t.Fatal("CSDL does not declare the implemented navigation and all metadata types")
 	}
 }

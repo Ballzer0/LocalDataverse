@@ -25,6 +25,8 @@ func parseTableExpands(value string) ([]tableExpand, bool) {
 		var scope metadataScope
 		var cast string
 		switch name {
+		case entityKeysSet:
+			scope = entityKeyCollection
 		case "Attributes":
 			scope = expandedAttributes
 		case oneToManySet, manyToOneSet:
@@ -82,6 +84,9 @@ func parseTableExpands(value string) ([]tableExpand, bool) {
 
 func (s *server) addTableExpansions(w http.ResponseWriter, r *http.Request, row map[string]any, tableID string, query metadataQuery) bool {
 	for _, expansion := range query.tableExpands {
+		if expansion.name == entityKeysSet {
+			continue
+		} // prefetched in one query
 		nested := expansion.query
 		var rows []map[string]any
 		var err error

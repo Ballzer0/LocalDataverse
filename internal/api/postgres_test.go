@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
@@ -265,7 +267,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if strings.Contains(raw, "accountid") || !strings.Contains(raw, "secret") {
 		t.Fatalf("incorrect attribute type filter: %s", raw)
 	}
-	for _, invalid := range []string{"Attributes($select=LogicalName;$select=SchemaName)", "Attributes($expand=Attributes)", "Attributes()", "Keys"} {
+	for _, invalid := range []string{"Attributes($select=LogicalName;$select=SchemaName)", "Attributes($expand=Attributes)", "Attributes()", "Keys()"} {
 		request("GET", keyed+"?$expand="+url.QueryEscape(invalid), "reader", "", 400)
 	}
 	request("GET", keyed+"?$filter="+eqName, "reader", "", 400)
@@ -831,6 +833,146 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Alternate key discovery is independent of any record permission.
+	// Composite member order is catalog order, not physical index order.
+	const singleKeyID = "28596acc-1c8f-441f-b1e6-c90233888820"
+	const compositeKeyID = "28596acc-1c8f-441f-b1e6-c90233888821"
+	const pendingKeyID = "28596acc-1c8f-441f-b1e6-c90233888822"
+	keyPath := meta + "(" + routeTableID + ")/Keys"
+	cleanupKeys := func() {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{singleKeyID, compositeKeyID, pendingKeyID}); err != nil {
+			t.Error(err)
+		}
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name='key_code'`, routeTableID); err != nil {
+			t.Error(err)
+		}
+		if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP CONSTRAINT IF EXISTS fixture_title_key, DROP COLUMN IF EXISTS key_code`); err != nil {
+			t.Error(err)
+		}
+	}
+	// The table and attributes are removed by earlier cleanup callbacks.
+	keyCleanupDone := false
+	t.Cleanup(func() {
+		if !keyCleanupDone {
+			cleanupKeys()
+		}
+	})
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records ADD COLUMN key_code text DEFAULT 'code';
+        ALTER TABLE record_data.fixture_records ADD CONSTRAINT fixture_title_key UNIQUE(title);
+        ALTER TABLE record_data.fixture_records ADD UNIQUE(key_code,title)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)
+        VALUES(gen_random_uuid(),$1,'key_code','KeyCode','String')`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot,display_name)
+        VALUES($1,$4,'fixture_title','FixtureTitle',1,'[{"Label":"Title key","LanguageCode":1033},{"Label":"Tittelnøkkel","LanguageCode":1044}]'),
+        ($2,$4,'fixture_composite','FixtureComposite',2,'[]'),($3,$5,'account_name','AccountName',1,'[]')`, singleKeyID, compositeKeyID, pendingKeyID, routeTableID, tableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_entity_key_attributes(key_id,table_id,attribute_id,position)
+        SELECT $1::uuid,table_id,id,1 FROM catalog_attributes WHERE table_id=$4 AND logical_name='title'
+        UNION ALL SELECT $2::uuid,table_id,id,CASE logical_name WHEN 'title' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id=$4 AND logical_name IN ('title','key_code')
+        UNION ALL SELECT $3::uuid,table_id,id,1 FROM catalog_attributes WHERE table_id=$5 AND logical_name='name'`, singleKeyID, compositeKeyID, pendingKeyID, routeTableID, tableID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", keyPath, "reader", "", 200)
+	var keys struct {
+		Value []struct {
+			MetadataId, LogicalName, SchemaName, EntityLogicalName, EntityKeyIndexStatus string
+			KeyAttributes                                                                []string
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil || len(keys.Value) != 2 {
+		t.Fatalf("key discovery: %s, %v", raw, err)
+	}
+	if k := keys.Value[0]; k.MetadataId != compositeKeyID || k.SchemaName != "FixtureComposite" || k.EntityLogicalName != "testcatalogroute" || k.EntityKeyIndexStatus != "Active" || strings.Join(k.KeyAttributes, ",") != "title,key_code" {
+		t.Fatalf("composite key: %+v", k)
+	}
+	_, raw = request("GET", keyPath+"("+singleKeyID+")?$select=DisplayName,KeyAttributes&LabelLanguages=1044", "reader", "", 200)
+	if !strings.Contains(raw, `"KeyAttributes":["title"]`) || !strings.Contains(raw, "Tittelnøkkel") || strings.Contains(raw, `"SchemaName":`) || !strings.Contains(raw, singleKeyID) {
+		t.Fatalf("projected key: %s", raw)
+	}
+	_, raw = request("GET", meta+"(LogicalName='testcatalogroute')/Keys?$filter="+url.QueryEscape("SchemaName eq 'FixtureComposite'"), "reader", "", 200)
+	if !strings.Contains(raw, compositeKeyID) || strings.Contains(raw, singleKeyID) {
+		t.Fatalf("key filter: %s", raw)
+	}
+	_, raw = request("GET", keyPath+"?$filter="+url.QueryEscape("LogicalName eq 'fixture_title'"), "reader", "", 200)
+	if !strings.Contains(raw, singleKeyID) || strings.Contains(raw, compositeKeyID) {
+		t.Fatalf("logical key filter: %s", raw)
+	}
+	_, raw = request("GET", meta+"("+tableID+")/Keys("+pendingKeyID+")", "reader", "", 200)
+	if !strings.Contains(raw, `"EntityKeyIndexStatus":"Pending"`) {
+		t.Fatalf("catalog-only key status: %s", raw)
+	}
+	request("GET", keyPath+"("+pendingKeyID+")", "reader", "", 404)
+	request("GET", keyPath+"(LogicalName='fixture_title')", "reader", "", 400)
+	request("GET", keyPath+"?$select=NotAProperty", "reader", "", 400)
+	request("GET", keyPath+"?$expand=Attributes", "reader", "", 400)
+	request("POST", keyPath, "admin", `{"SchemaName":"Forbidden"}`, 405)
+	request("DELETE", keyPath+"("+singleKeyID+")", "admin", "", 405)
+	request("GET", keyPath, "unknown", "", 403)
+	_, raw = request("GET", meta+"?$select=SchemaName&$expand="+url.QueryEscape("Keys($select=KeyAttributes)"), "reader", "", 200)
+	var expandedKeys struct {
+		Value []struct {
+			MetadataId, SchemaName string
+			Keys                   []map[string]any
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &expandedKeys); err != nil || len(expandedKeys.Value) < 121 {
+		t.Fatalf("schema-wide Keys expansion: %v %d", err, len(expandedKeys.Value))
+	}
+	keyTables := 0
+	for _, row := range expandedKeys.Value {
+		if row.Keys == nil {
+			t.Fatal("unexpanded key collection")
+		}
+		if row.MetadataId == routeTableID {
+			if len(row.Keys) != 2 || len(row.Keys[0]) != 2 || row.Keys[0]["MetadataId"] != compositeKeyID {
+				t.Fatalf("expanded projection: %+v", row)
+			}
+			keyTables++
+		}
+	}
+	if keyTables != 1 {
+		t.Fatal("missing key table")
+	}
+	_, raw = request("GET", meta+"("+routeTableID+")?$expand="+url.QueryEscape("Keys($select=KeyAttributes),Attributes($select=LogicalName)"), "reader", "", 200)
+	if !strings.Contains(raw, `"Keys":[`) || !strings.Contains(raw, `"Attributes":[`) {
+		t.Fatalf("mixed expand: %s", raw)
+	}
+	request("GET", meta+"?$filter="+url.QueryEscape("LogicalName eq 'no_such_table'")+"&$expand=Keys", "reader", "", 200)
+	request("GET", base+"fixture_records("+routeRowID+")", "reader", "", 403)
+	// Wrong table members, duplicates and invalid positions are rejected
+	// by the migration's relational constraints.
+	for i, invalid := range []string{
+		`INSERT INTO catalog_entity_key_attributes SELECT $1,$2,id,2 FROM catalog_attributes WHERE table_id=$3 AND logical_name='name'`,
+		`INSERT INTO catalog_entity_key_attributes SELECT $1,$2,id,2 FROM catalog_attributes WHERE table_id=$2 AND logical_name='title' AND $3::uuid IS NOT NULL`,
+		`INSERT INTO catalog_entity_key_attributes SELECT $1,$2,id,17 FROM catalog_attributes WHERE table_id=$2 AND logical_name='key_code' AND $3::uuid IS NOT NULL`,
+	} {
+		_, err := fixtures.Exec(ctx, invalid, singleKeyID, routeTableID, tableID)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != []string{"23503", "23505", "23514"}[i] {
+			t.Fatalf("invalid key member did not fail its constraint: %v", err)
+		}
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP CONSTRAINT fixture_title_key`); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", keyPath+"("+singleKeyID+")", "reader", "", 200)
+	if !strings.Contains(raw, `"EntityKeyIndexStatus":"Failed"`) {
+		t.Fatalf("missing unique constraint advertised Active: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='title'`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", keyPath, "reader", "", 500)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='title'`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	cleanupKeys()
+	keyCleanupDone = true
 	_, raw = request("GET", meta+"(LogicalName='testcatalogroute')?$select=EntitySetName,LogicalCollectionName", "reader", "", 200)
 	var route struct {
 		MetadataID                           string `json:"MetadataId"`
