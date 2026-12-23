@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/catalog"
@@ -15,6 +16,7 @@ import (
 var _ records.CustomAlternateReader = (*Store)(nil)
 var _ records.CustomAlternateWriter = (*Store)(nil)
 var _ records.CustomAlternateConditionalCreator = (*Store)(nil)
+var _ records.CustomAlternateUpserter = (*Store)(nil)
 
 // A read resolves the key definition and the record in the same snapshot.
 // There is no GUID-resolution endpoint or separate authorization path.
@@ -163,4 +165,34 @@ func lockResolvedAlternateRecord(ctx context.Context, tx pgx.Tx, route customRou
 		return "", fmt.Errorf("invalid alternate record identity")
 	}
 	return id, nil
+}
+
+// Materialize URL members for the create branch without modifying the
+// caller's object. The update branch must never assign the addressing key.
+func alternateCreateValues(values map[string]*string, key records.AlternateKey) (map[string]*string, error) {
+	merged := maps.Clone(values)
+	if merged == nil {
+		merged = make(map[string]*string, len(key))
+	}
+	for name, value := range key {
+		if existing, present := merged[name]; present && (existing == nil || *existing != value) {
+			return nil, records.ErrInvalidUpdate
+		}
+		val := value
+		merged[name] = &val
+	}
+	return merged, nil
+}
+
+// A migration-owned trigger must not change the address or identity of the
+// row just inserted or updated through an alternate key.
+func requireAlternateIdentity(ctx context.Context, tx pgx.Tx, route customRoute, resolved resolvedAlternateKey, expectedID string) error {
+	actual, err := lockResolvedAlternateRecord(ctx, tx, route, resolved)
+	if err != nil && !errors.Is(err, records.ErrNotFound) {
+		return err
+	}
+	if actual != expectedID {
+		return fmt.Errorf("alternate mutation did not preserve requested identity")
+	}
+	return nil
 }

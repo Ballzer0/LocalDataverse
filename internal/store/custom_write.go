@@ -290,31 +290,49 @@ func customSerializationFailure(err error) bool {
 }
 
 func (s *Store) UpsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate) (string, error) {
-	if !validCustomGUID(id) || len(changes.Fields)+len(changes.References) == 0 || len(changes.References) > records.MaxReferenceChanges {
+	if !validCustomGUID(id) {
+		return "", records.ErrInvalidUpdate
+	}
+	return s.retryCustomUpsert(ctx, p, entitySet, strings.ToLower(id), nil, changes)
+}
+
+func (s *Store) UpsertCustomRecordByAlternateKey(ctx context.Context, p security.Principal, entitySet string, key records.AlternateKey, changes records.RecordUpdate) (string, error) {
+	if len(key) == 0 || len(key) > records.MaxAlternateKeyFields {
+		return "", records.ErrInvalidAlternateKey
+	}
+	return s.retryCustomUpsert(ctx, p, entitySet, "", key, changes)
+}
+
+func (s *Store) retryCustomUpsert(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
+	if len(changes.Fields)+len(changes.References) == 0 || len(changes.References) > records.MaxReferenceChanges {
 		return "", records.ErrInvalidUpdate
 	}
 	for attempt := 0; ; attempt++ {
-		key, err := s.upsertCustomRecord(ctx, p, entitySet, strings.ToLower(id), changes)
+		key, err := s.upsertCustomRecord(ctx, p, entitySet, id, alternate, changes)
 		conflict := errors.Is(err, records.ErrRecordExists)
-		if !customSerializationFailure(err) && !conflict {
+		// A concurrent insert can conflict with another index before the
+		// alternate-key arbiter. Retry the complete authorized transaction.
+		overlapping := alternate != nil && errors.Is(err, records.ErrCreateConflict)
+		if !customSerializationFailure(err) && !conflict && !overlapping {
 			return key, err
 		}
 		if attempt == 2 || ctx.Err() != nil {
+			if overlapping {
+				return "", err
+			}
 			return "", fmt.Errorf("custom upsert contention: retry budget exhausted")
 		}
 	}
 }
 
-func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, changes records.RecordUpdate) (string, error) {
+func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback(ctx)
 
-	// Until branch-specific Dataverse access has been differential-tested,
-	// require both migration opt-ins and both grants before even probing
-	// existence. A caller cannot use a denied operation as an existence oracle.
+	// Require both migration opt-ins and grants before probing existence.
 	route, err := loadCustomRoute(ctx, tx, p, entitySet, "create")
 	if err != nil {
 		return "", err
@@ -329,18 +347,45 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
 	}
-	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", changes.Fields)
+	createValues, updateValues := changes.Fields, changes.Fields
+	if alternate != nil {
+		if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
+			return "", records.ErrForbidden
+		}
+		createValues, err = alternateCreateValues(changes.Fields, alternate)
+		if err != nil {
+			return "", err
+		}
+		updateValues = maps.Clone(changes.Fields)
+		for name := range alternate {
+			delete(updateValues, name)
+		}
+		if len(updateValues)+len(changes.References) == 0 {
+			return "", records.ErrInvalidUpdate
+		}
+	}
+	createFields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", createValues)
 	if err != nil {
 		return "", err
 	}
-	// The same catalog columns and supplied values apply on either branch;
-	// independently check the write opt-ins and privilege for every field.
-	if _, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields); err != nil {
-		return "", err
-	}
-	fields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "upsert", fields, changes)
+	updateFields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", updateValues)
 	if err != nil {
 		return "", err
+	}
+	// The body fields require both grants. URL members are immutable
+	// addressing inputs on update, but require create grants on insert.
+	scalarCount := len(createFields)
+	createFields, references, err := prepareCustomChanges(ctx, tx, p, route, entitySet, "upsert", createFields, changes)
+	if err != nil {
+		return "", err
+	}
+	updateFields = append(updateFields, createFields[scalarCount:]...)
+	var resolved resolvedAlternateKey
+	if alternate != nil {
+		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
+		if err != nil {
+			return "", err
+		}
 	}
 	for _, ref := range references {
 		if err := ref.lockTarget(ctx, tx); err != nil {
@@ -351,22 +396,38 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	column := pgx.Identifier{route.primary}.Sanitize()
 	var exists bool
-	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM "+relation+" WHERE "+column+"=$1::uuid)", id).Scan(&exists); err != nil {
+	suppliedID := &id
+	conflictColumns := []string{column}
+	if alternate != nil {
+		id, err = lockResolvedAlternateRecord(ctx, tx, route, resolved)
+		if err != nil && !errors.Is(err, records.ErrNotFound) {
+			return "", err
+		}
+		exists = err == nil
+		suppliedID = nil
+		conflictColumns = resolved.columns
+	} else if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM "+relation+" WHERE "+column+"=$1::uuid)", id).Scan(&exists); err != nil {
 		return "", err
 	}
 	if exists {
-		if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
+		if err := updateCustomFields(ctx, tx, route, id, updateFields); err != nil {
 			return "", err
 		}
 	} else {
-		// A real INSERT (rather than ON CONFLICT DO UPDATE) avoids forcing
-		// insert defaults and constraints onto a record already being updated.
-		created, err := insertCustomFields(ctx, tx, route, &id, []string{column}, fields)
+		// A real INSERT avoids forcing insert defaults and constraints onto
+		// an existing row. Alternate-key inserts generate their primary ID.
+		created, err := insertCustomFields(ctx, tx, route, suppliedID, conflictColumns, createFields)
 		if err != nil {
 			return "", err
 		}
-		if created != id {
+		if alternate == nil && created != id {
 			return "", fmt.Errorf("upsert changed the requested primary key")
+		}
+		id = created
+	}
+	if alternate != nil {
+		if err := requireAlternateIdentity(ctx, tx, route, resolved, id); err != nil {
+			return "", err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -410,16 +471,9 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 		if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
 			return "", records.ErrForbidden
 		}
-		values = maps.Clone(values)
-		if values == nil {
-			values = make(map[string]*string, len(alternate))
-		}
-		for name, value := range alternate {
-			if existing, present := values[name]; present && (existing == nil || *existing != value) {
-				return "", records.ErrInvalidUpdate
-			}
-			val := value
-			values[name] = &val
+		values, err = alternateCreateValues(values, alternate)
+		if err != nil {
+			return "", err
 		}
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
@@ -454,13 +508,8 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 		return "", err
 	}
 	if alternate != nil {
-		// A migration-owned trigger must not rewrite the addressing key.
-		actual, err := lockResolvedAlternateRecord(ctx, tx, route, resolved)
-		if err != nil && !errors.Is(err, records.ErrNotFound) {
+		if err := requireAlternateIdentity(ctx, tx, route, resolved, created); err != nil {
 			return "", err
-		}
-		if actual != created {
-			return "", fmt.Errorf("alternate insert did not preserve requested identity")
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

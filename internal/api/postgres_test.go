@@ -982,7 +982,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", altPath+"?$top=1", "reader", "", 400)
 	request("GET", altPath+"?$expand=Keys", "reader", "", 400)
 	request("GET", altPath+"?$select=internal_note", "reader", "", 400)
-	request("PATCH", altPath, "admin", `{"title":"forbidden"}`, 501)
+	request("PATCH", altPath, "admin", `{"title":"forbidden"}`, 404)
 	request("DELETE", altPath, "admin", "", 404)
 	requestWithHeaders("PATCH", altPath, "admin", `{"key_code":"forbidden"}`, 404, http.Header{"If-Match": {"*"}})
 	// Escaped quotes and commas remain literal bound values, never SQL.
@@ -1078,7 +1078,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	altPatch(missingAlt, "reader", `{"key_code":"must not create"}`, "*", 404)
 	request("DELETE", missingAlt, "reader", "", 404)
 	requestWithHeaders("PATCH", missingAlt, "admin", `{"key_code":"must not create"}`, 404, http.Header{"If-None-Match": {"*"}})
-	request("PATCH", missingAlt, "admin", `{"key_code":"must not create"}`, 501)
+	request("PATCH", missingAlt, "admin", `{"key_code":"must not create"}`, 404)
 	var rowsBefore int
 	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_records`).Scan(&rowsBefore); err != nil || rowsBefore != 1 {
 		t.Fatalf("unexpected rows: %d %v", rowsBefore, err)
@@ -1245,12 +1245,158 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatalf("unexpected rows after conditional inserts: %d %v", rowsBefore, err)
 	}
 	request("GET", compositePath, "reader", "", 200)
+	// Unconditional alternate upsert needs both branch grants, plus
+	// Read for identity resolution. URL members are not update fields.
+	altUpsert := func(path, token, body string, want int, headers http.Header) string {
+		t.Helper()
+		h, data := requestWithHeaders("PATCH", path, token, body, want, headers)
+		if want != 204 {
+			if h.Get("OData-EntityId") != "" {
+				t.Fatal("failed alternate upsert advertised an identity")
+			}
+			return ""
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(h.Get("OData-EntityId"), base+"fixture_records("), ")")
+		if !guid.MatchString(id) || data != "" {
+			t.Fatalf("invalid alternate upsert response: %v %s", h, data)
+		}
+		return id
+	}
+	upsertAlias := base + "fixture_records(title='upsert-created')"
+	altUpsert(altPath, "reader", `{"key_code":"denied"}`, 403, nil)
+	altUpsert(upsertAlias, "reader", `{"key_code":"denied"}`, 403, nil)
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES($1,'fixture_records','write','global')`, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"read", "create", "write"} {
+		if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity='fixture_records' AND operation=$2`, role, op); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{altPath, upsertAlias} {
+			altUpsert(path, "reader", `{"key_code":"denied"}`, 403, nil)
+		}
+		if _, err := fixtures.Exec(ctx, `UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity='fixture_records' AND operation=$2`, role, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, flag := range []string{"allow_create", "allow_update"} {
+		if _, err := fixtures.Exec(ctx, "UPDATE catalog_record_routes SET "+flag+"=false WHERE table_id=$1", routeTableID); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{altPath, upsertAlias} {
+			altUpsert(path, "admin", `{"key_code":"disabled"}`, 404, nil)
+		}
+		if _, err := fixtures.Exec(ctx, "UPDATE catalog_record_routes SET "+flag+"=true WHERE table_id=$1", routeTableID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, flag := range []string{"allow_custom_create", "allow_custom_update"} {
+		if _, err := fixtures.Exec(ctx, "UPDATE catalog_attributes SET "+flag+"=false WHERE table_id=$1 AND logical_name='key_code'", routeTableID); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{altPath, upsertAlias} {
+			altUpsert(path, "admin", `{"key_code":"disabled"}`, 400, nil)
+		}
+		if _, err := fixtures.Exec(ctx, "UPDATE catalog_attributes SET "+flag+"=true WHERE table_id=$1 AND logical_name='key_code'", routeTableID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both field grants remain independent even when the record exists.
+	for _, granted := range []string{"create", "write"} {
+		if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES($1,'fixture_records','private',$2)`, role, granted); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{altPath, upsertAlias} {
+			altUpsert(path, "reader", `{"private":"denied"}`, 403, nil)
+		}
+		if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private' AND operation=$2`, role, granted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	altUpsert(upsertAlias, "reader", `{"title":"different","key_code":"bad"}`, 400, nil)
+	altUpsert(upsertAlias, "reader", `{"title":null,"key_code":"bad"}`, 400, nil)
+	altUpsert(upsertAlias, "reader", `{"title":"upsert-created"}`, 400, nil)
+	altUpsert(upsertAlias, "reader", `{"id":"`+routeRowID+`","key_code":"bad"}`, 400, nil)
+	altUpsert(base+"fixture_records(key_code='unknown')", "reader", `{"title":"bad"}`, 400, nil)
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET allow_custom_create=false WHERE table_id=$1 AND logical_name='title'`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{altPath, upsertAlias} {
+		altUpsert(path, "reader", `{"key_code":"disabled"}`, 400, nil)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET allow_custom_create=true,allow_custom_update=false WHERE table_id=$1 AND logical_name='title'`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", upsertAlias, "admin", "", 404)
+	reqID := altUpsert(upsertAlias, "reader", `{"key_code":"inserted"}`, 204, nil)
+	hd, raw := request("GET", upsertAlias, "reader", "", 200)
+	if !strings.Contains(raw, reqID) || !strings.Contains(raw, `"key_code":"inserted"`) {
+		t.Fatalf("alternate upsert insert: %s", raw)
+	}
+	secondID := altUpsert(upsertAlias, "reader", `{"title":"upsert-created","key_code":"updated"}`, 204, http.Header{"If-None-Match": {"null"}})
+	hu, raw := request("GET", upsertAlias, "reader", "", 200)
+	if secondID != reqID || hd.Get("ETag") == hu.Get("ETag") || !strings.Contains(raw, `"title":"upsert-created"`) || !strings.Contains(raw, `"key_code":"updated"`) {
+		t.Fatalf("alternate upsert update: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='title'`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	newCompositeAlias := base + "fixture_records(key_code='pair-upsert',title='pair-title')"
+	pairID := altUpsert(newCompositeAlias, "admin", `{"private":"new pair"}`, 204, nil)
+	if altUpsert(newCompositeAlias, "admin", `{"private":"updated pair"}`, 204, nil) != pairID {
+		t.Fatal("composite upsert changed identity")
+	}
+	_, raw = request("GET", newCompositeAlias, "admin", "", 200)
+	if !strings.Contains(raw, `"private":"updated pair"`) {
+		t.Fatalf("composite upsert: %s", raw)
+	}
+	altUpsert(base+"fixture_records(key_code='other',title='pair-title')", "admin", `{"private":"conflict"}`, 409, nil)
+	// Competing requests must return the same generated GUID and update
+	// one record, even with overlapping unique constraints on title.
+	racingAlias := base + "fixture_records(title='upsert-race')"
+	altUpsertStart := make(chan struct{})
+	altUpsertResults := make(chan string, 2)
+	for _, val := range []string{"race-one", "race-two"} {
+		go func() {
+			<-altUpsertStart
+			req, err := http.NewRequestWithContext(ctx, "PATCH", srv.URL+racingAlias, strings.NewReader(`{"key_code":"`+val+`"}`))
+			if err != nil {
+				altUpsertResults <- ""
+				return
+			}
+			req.Header.Set("Authorization", "Bearer reader")
+			req.Header.Set("Content-Type", "application/json")
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				altUpsertResults <- ""
+				return
+			}
+			res.Body.Close()
+			if res.StatusCode != 204 {
+				altUpsertResults <- strconv.Itoa(res.StatusCode)
+				return
+			}
+			altUpsertResults <- res.Header.Get("OData-EntityId")
+		}()
+	}
+	close(altUpsertStart)
+	u1, u2 := <-altUpsertResults, <-altUpsertResults
+	if u1 != u2 || !strings.HasPrefix(u1, base+"fixture_records(") {
+		t.Fatalf("concurrent alternate upserts: %s / %s", u1, u2)
+	}
+	_, raw = request("GET", racingAlias, "reader", "", 200)
+	if !strings.Contains(raw, `"key_code":"race-one"`) && !strings.Contains(raw, `"key_code":"race-two"`) {
+		t.Fatalf("concurrent alternate upsert body: %s", raw)
+	}
+	if err := fixtures.QueryRow(ctx, `SELECT count(*) FROM record_data.fixture_records`).Scan(&rowsBefore); err != nil || rowsBefore != 7 {
+		t.Fatalf("unexpected upsert row count: %d %v", rowsBefore, err)
+	}
+	request("GET", compositePath, "reader", "", 200)
 	for _, q := range []struct{ sql, arg string }{
 		{`DELETE FROM record_data.fixture_records WHERE id<>$1`, routeRowID},
 		{`UPDATE catalog_record_routes SET allow_create=false WHERE table_id=$1`, routeTableID},
 		{`UPDATE catalog_attributes SET allow_custom_create=false WHERE table_id=$1`, routeTableID},
 		{`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='create'`, role},
-		{`INSERT INTO role_grants VALUES($1,'fixture_records','write','global')`, role},
 	} {
 		if _, err := fixtures.Exec(ctx, q.sql, q.arg); err != nil {
 			t.Fatal(err)
@@ -3310,15 +3456,6 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=$1`, bindAliasID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name='integration_alias'`, routeTableID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP COLUMN integration_alias`); err != nil {
-		t.Fatal(err)
-	}
 	// Unconditional binding upserts require both relationship and table
 	// operation opt-ins and both field permissions before either row lookup.
 	beforeUpsertBinding := bindingRead()
@@ -3326,6 +3463,8 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Helper()
 		upsert(customRecordPath, token, body, want, nil)
 		upsert(boundURL, token, body, want, http.Header{"If-None-Match": {"null"}})
+		altUpsert(bindingAlias, token, body, want, nil)
+		altUpsert(bindingAliasMissing, token, body, want, http.Header{"If-None-Match": {"null"}})
 	}
 	for _, flag := range []string{"allow_reference_create", "allow_reference_write"} {
 		if _, err := fixtures.Exec(ctx, "UPDATE catalog_one_to_many_relationships SET "+flag+"=false WHERE id=$1", navRelationshipID); err != nil {
@@ -3393,6 +3532,22 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("DELETE", boundURL, "admin", "", 204)
 
+	// A migration-defined alternate alias uses the same reference policy
+	// on both insert and update branches, preserving GUID and atomicity.
+	request("GET", bindingAliasMissing, "admin", "", 404)
+	aliasCreatedID := altUpsert(bindingAliasMissing, "reader", newBinding, 204, nil)
+	aliasBefore := boundState(aliasCreatedID)
+	if aliasBefore.title != "Atomic binding" || aliasBefore.parent != replacementParent || aliasBefore.alternate != replacementParent || aliasBefore.version == "" {
+		t.Fatalf("alternate binding insert: %+v", aliasBefore)
+	}
+	if altUpsert(bindingAliasMissing, "reader", restoreTarget, 204, http.Header{"If-None-Match": {"null"}}) != aliasCreatedID {
+		t.Fatal("alternate binding upsert changed identity")
+	}
+	aliasAfter := boundState(aliasCreatedID)
+	if aliasAfter.title != aliasBefore.title || aliasAfter.parent != originalParent || aliasAfter.alternate != originalParent || aliasAfter.version == aliasBefore.version {
+		t.Fatalf("alternate binding update: %+v", aliasAfter)
+	}
+	request("DELETE", customCollection+"("+aliasCreatedID+")", "admin", "", 204)
 	// Competing upserts of the same absent key must commit complete
 	// reference/scalar tuples, never a mixture of the two requests.
 	bindingStart := make(chan struct{})
@@ -3429,6 +3584,15 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("DELETE", conditionalBoundURL, "admin", "", 204)
 
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=$1`, bindAliasID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name='integration_alias'`, routeTableID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP COLUMN integration_alias`); err != nil {
+		t.Fatal(err)
+	}
 	// Reverse collection mutations are explicitly enabled separately and
 	// resolve to the same child foreign-key mutation as the forward path.
 	childRefBody := `{"@odata.id":"` + srv.URL + customRecordPath + `"}`

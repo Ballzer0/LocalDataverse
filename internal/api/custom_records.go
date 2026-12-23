@@ -74,10 +74,6 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		return
 	}
 	if r.Method == http.MethodPatch {
-		if alternate != nil && !(wildcardCondition(r, "If-Match") || concreteVersion(r) != nil || wildcardCondition(r, "If-None-Match")) {
-			problem(w, 501, "Alternate-key upsert is not implemented; use a conditional PATCH.")
-			return
-		}
 		if wildcardCondition(r, "If-None-Match") {
 			s.createCustomRecord(w, r, p, entitySet, id, alternate)
 		} else {
@@ -506,7 +502,7 @@ func isCustomWriteCondition(r *http.Request, path, header string) bool {
 		if !ok || set == entity || (r.Method != http.MethodPatch && r.Method != http.MethodDelete) {
 			return false
 		}
-		if r.Method == http.MethodPatch && header == "If-None-Match" && wildcardCondition(r, header) && len(r.Header.Values("If-Match")) == 0 {
+		if r.Method == http.MethodPatch && header == "If-None-Match" && (wildcardCondition(r, header) || nullCondition(r)) && len(r.Header.Values("If-Match")) == 0 {
 			return true
 		}
 		return (concreteVersion(r) != nil || wildcardCondition(r, "If-Match")) &&
@@ -567,7 +563,8 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 	version := concreteVersion(r)
 	updateOnly := wildcardCondition(r, "If-Match") || version != nil
 	alternateWriter, canAlternate := s.records.(records.CustomAlternateWriter)
-	if (alternate != nil && (!updateOnly || !canAlternate)) || (alternate == nil && (id == "" || (updateOnly && !ok) || (!updateOnly && !canUpsert))) {
+	alternateUpserter, canAlternateUpsert := s.records.(records.CustomAlternateUpserter)
+	if (alternate != nil && ((updateOnly && !canAlternate) || (!updateOnly && !canAlternateUpsert))) || (alternate == nil && (id == "" || (updateOnly && !ok) || (!updateOnly && !canUpsert))) {
 		problem(w, 404, "Resource not found.")
 		return
 	}
@@ -597,7 +594,13 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		}
 		w.Header().Set("OData-EntityId", base+entitySet+"("+id+")")
 	} else {
-		key, err := upserter.UpsertCustomRecord(r.Context(), p, entitySet, id, changes)
+		var key string
+		var err error
+		if alternate != nil {
+			key, err = alternateUpserter.UpsertCustomRecordByAlternateKey(r.Context(), p, entitySet, alternate, changes)
+		} else {
+			key, err = upserter.UpsertCustomRecord(r.Context(), p, entitySet, id, changes)
+		}
 		if err != nil {
 			operationProblem(w, err)
 			return

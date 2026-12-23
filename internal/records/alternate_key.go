@@ -47,3 +47,9 @@ type CustomAlternateWriter interface {
 type CustomAlternateConditionalCreator interface {
 	CreateCustomRecordByAlternateKeyIfAbsent(context.Context, security.Principal, string, AlternateKey, RecordUpdate) (string, error)
 }
+
+// CustomAlternateUpserter performs atomic insert or update against a
+// migration-defined alternate key, returning the persisted primary GUID.
+type CustomAlternateUpserter interface {
+	UpsertCustomRecordByAlternateKey(context.Context, security.Principal, string, AlternateKey, RecordUpdate) (string, error)
+}
