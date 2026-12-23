@@ -74,19 +74,19 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		return
 	}
 	if r.Method == http.MethodPatch {
-		if alternate != nil && !(wildcardCondition(r, "If-Match") || concreteVersion(r) != nil) {
-			problem(w, 501, "Alternate-key upsert is not implemented; use If-Match for update-only PATCH.")
+		if alternate != nil && !(wildcardCondition(r, "If-Match") || concreteVersion(r) != nil || wildcardCondition(r, "If-None-Match")) {
+			problem(w, 501, "Alternate-key upsert is not implemented; use a conditional PATCH.")
 			return
 		}
 		if wildcardCondition(r, "If-None-Match") {
-			s.createCustomRecord(w, r, p, entitySet, id)
+			s.createCustomRecord(w, r, p, entitySet, id, alternate)
 		} else {
 			s.updateCustomRecord(w, r, p, entitySet, id, alternate)
 		}
 		return
 	}
 	if r.Method == http.MethodPost {
-		s.createCustomRecord(w, r, p, entitySet, id)
+		s.createCustomRecord(w, r, p, entitySet, id, alternate)
 		return
 	}
 	reader, ok := s.records.(records.CustomReader)
@@ -506,6 +506,9 @@ func isCustomWriteCondition(r *http.Request, path, header string) bool {
 		if !ok || set == entity || (r.Method != http.MethodPatch && r.Method != http.MethodDelete) {
 			return false
 		}
+		if r.Method == http.MethodPatch && header == "If-None-Match" && wildcardCondition(r, header) && len(r.Header.Values("If-Match")) == 0 {
+			return true
+		}
 		return (concreteVersion(r) != nil || wildcardCondition(r, "If-Match")) &&
 			(len(r.Header.Values("If-None-Match")) == 0 || nullCondition(r))
 	}
@@ -684,11 +687,12 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 	return out, (allowEmpty || len(out) > 0) && errors.Is(err, io.EOF)
 }
 
-func (s *server) createCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string) {
+func (s *server) createCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string, alternate records.AlternateKey) {
 	creator, ok := s.records.(records.CustomCreator)
 	conditional, canCreateIfAbsent := s.records.(records.CustomConditionalCreator)
+	alternateCreator, canAlternateCreate := s.records.(records.CustomAlternateConditionalCreator)
 	keyed := r.Method == http.MethodPatch
-	if (keyed && (id == "" || !canCreateIfAbsent)) || (!keyed && (id != "" || !ok)) {
+	if (alternate != nil && (!keyed || !canAlternateCreate)) || (alternate == nil && ((keyed && (id == "" || !canCreateIfAbsent)) || (!keyed && (id != "" || !ok)))) {
 		problem(w, 404, "Resource not found.")
 		return
 	}
@@ -707,7 +711,9 @@ func (s *server) createCustomRecord(w http.ResponseWriter, r *http.Request, p se
 	}
 	var newID string
 	var err error
-	if keyed {
+	if alternate != nil {
+		newID, err = alternateCreator.CreateCustomRecordByAlternateKeyIfAbsent(r.Context(), p, entitySet, alternate, changes)
+	} else if keyed {
 		newID, err = conditional.CreateCustomRecordIfAbsent(r.Context(), p, entitySet, id, changes)
 	} else {
 		newID, err = creator.CreateCustomRecord(r.Context(), p, entitySet, changes)

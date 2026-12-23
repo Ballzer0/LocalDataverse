@@ -41,3 +41,9 @@ type CustomAlternateWriter interface {
 	UpdateCustomRecordByAlternateKey(context.Context, security.Principal, string, AlternateKey, RecordUpdate, *string) (string, error)
 	DeleteCustomRecordByAlternateKey(context.Context, security.Principal, string, AlternateKey, *string) error
 }
+
+// CustomAlternateConditionalCreator inserts only when the exact catalog key
+// is absent. It returns the persisted primary GUID.
+type CustomAlternateConditionalCreator interface {
+	CreateCustomRecordByAlternateKeyIfAbsent(context.Context, security.Principal, string, AlternateKey, RecordUpdate) (string, error)
+}

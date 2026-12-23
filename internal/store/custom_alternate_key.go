@@ -14,6 +14,7 @@ import (
 
 var _ records.CustomAlternateReader = (*Store)(nil)
 var _ records.CustomAlternateWriter = (*Store)(nil)
+var _ records.CustomAlternateConditionalCreator = (*Store)(nil)
 
 // A read resolves the key definition and the record in the same snapshot.
 // There is no GUID-resolution endpoint or separate authorization path.
@@ -44,6 +45,7 @@ func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Princ
 type resolvedAlternateKey struct {
 	predicate string
 	args      []any
+	columns   []string
 }
 
 func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
@@ -118,7 +120,8 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	terms := make([]string, 0, len(matched.Attributes))
 	for _, name := range matched.Attributes {
 		out.args = append(out.args, key[name])
-		terms = append(terms, pgx.Identifier{name}.Sanitize()+fmt.Sprintf("=$%d::text", len(out.args)))
+		out.columns = append(out.columns, pgx.Identifier{name}.Sanitize())
+		terms = append(terms, out.columns[len(out.columns)-1]+fmt.Sprintf("=$%d::text", len(out.args)))
 	}
 	out.predicate = strings.Join(terms, " AND ")
 	return out, nil
@@ -139,6 +142,10 @@ func lockAlternateRecord(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	if version != nil && !route.versioned {
 		return "", records.ErrVersionUnsupported
 	}
+	return lockResolvedAlternateRecord(ctx, tx, route, resolved)
+}
+
+func lockResolvedAlternateRecord(ctx context.Context, tx pgx.Tx, route customRoute, resolved resolvedAlternateKey) (string, error) {
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	primary := pgx.Identifier{route.primary}.Sanitize()
 	rows, err := tx.Query(ctx, "SELECT "+primary+"::text FROM "+relation+" WHERE "+resolved.predicate+" LIMIT 2 FOR UPDATE", resolved.args...)

@@ -252,22 +252,33 @@ var (
 )
 
 func (s *Store) CreateCustomRecord(ctx context.Context, p security.Principal, entitySet string, changes records.RecordUpdate) (string, error) {
-	return s.retryCustomInsert(ctx, p, entitySet, "", changes)
+	return s.retryCustomInsert(ctx, p, entitySet, "", nil, changes)
 }
 
 func (s *Store) CreateCustomRecordIfAbsent(ctx context.Context, p security.Principal, entitySet, key string, changes records.RecordUpdate) (string, error) {
 	if !validCustomGUID(key) {
 		return "", records.ErrInvalidUpdate
 	}
-	return s.retryCustomInsert(ctx, p, entitySet, key, changes)
+	return s.retryCustomInsert(ctx, p, entitySet, key, nil, changes)
 }
 
-func (s *Store) retryCustomInsert(ctx context.Context, p security.Principal, entitySet, key string, changes records.RecordUpdate) (string, error) {
+func (s *Store) CreateCustomRecordByAlternateKeyIfAbsent(ctx context.Context, p security.Principal, entitySet string, key records.AlternateKey, changes records.RecordUpdate) (string, error) {
+	if len(key) == 0 || len(key) > records.MaxAlternateKeyFields {
+		return "", records.ErrInvalidAlternateKey
+	}
+	return s.retryCustomInsert(ctx, p, entitySet, "", key, changes)
+}
+
+func (s *Store) retryCustomInsert(ctx context.Context, p security.Principal, entitySet, key string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
 	// A concurrent INSERT can invalidate a repeatable-read snapshot. Retry
 	// the whole transaction so the route and field checks run again too.
 	for attempt := 0; ; attempt++ {
-		id, err := s.insertCustomRecord(ctx, p, entitySet, key, changes)
-		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
+		id, err := s.insertCustomRecord(ctx, p, entitySet, key, alternate, changes)
+		// An overlapping unique constraint can win the race before the
+		// chosen ON CONFLICT arbiter. Recheck the requested alias from a
+		// fresh authorized snapshot; unrelated conflicts still return 409.
+		retry := customSerializationFailure(err) || (alternate != nil && errors.Is(err, records.ErrCreateConflict))
+		if attempt == 2 || ctx.Err() != nil || !retry {
 			return id, err
 		}
 	}
@@ -350,7 +361,7 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 	} else {
 		// A real INSERT (rather than ON CONFLICT DO UPDATE) avoids forcing
 		// insert defaults and constraints onto a record already being updated.
-		created, err := insertCustomFields(ctx, tx, route, &id, true, fields)
+		created, err := insertCustomFields(ctx, tx, route, &id, []string{column}, fields)
 		if err != nil {
 			return "", err
 		}
@@ -364,7 +375,7 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 	return id, nil
 }
 
-func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, entitySet, urlKey string, changes records.RecordUpdate) (string, error) {
+func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, entitySet, urlKey string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
 	values := changes.Fields
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
@@ -382,14 +393,34 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 	// never an ordinary writable field. Leave the caller's map untouched.
 	suppliedID, explicitID := values[route.primary]
 	if explicitID {
-		if urlKey != "" || suppliedID == nil || !validCustomGUID(*suppliedID) {
+		if urlKey != "" || alternate != nil || suppliedID == nil || !validCustomGUID(*suppliedID) {
 			return "", records.ErrInvalidUpdate
 		}
 		values = maps.Clone(values)
 		delete(values, route.primary)
 	}
+	var conflictColumns []string
 	if urlKey != "" {
 		suppliedID = &urlKey
+		conflictColumns = []string{pgx.Identifier{route.primary}.Sanitize()}
+	}
+	if alternate != nil {
+		// The URL members are real create inputs, not implicit grants.
+		// Reject conflicting body values so a created row matches its URL.
+		if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
+			return "", records.ErrForbidden
+		}
+		values = maps.Clone(values)
+		if values == nil {
+			values = make(map[string]*string, len(alternate))
+		}
+		for name, value := range alternate {
+			if existing, present := values[name]; present && (existing == nil || *existing != value) {
+				return "", records.ErrInvalidUpdate
+			}
+			val := value
+			values[name] = &val
+		}
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
 	if err != nil {
@@ -404,9 +435,33 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 			return "", err
 		}
 	}
-	created, err := insertCustomFields(ctx, tx, route, suppliedID, urlKey != "", fields)
+	var resolved resolvedAlternateKey
+	if alternate != nil {
+		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
+		if err != nil {
+			return "", err
+		}
+		// Authorize all fields and references before probing existence.
+		if _, err = lockResolvedAlternateRecord(ctx, tx, route, resolved); err == nil {
+			return "", records.ErrRecordExists
+		} else if !errors.Is(err, records.ErrNotFound) {
+			return "", err
+		}
+		conflictColumns = resolved.columns
+	}
+	created, err := insertCustomFields(ctx, tx, route, suppliedID, conflictColumns, fields)
 	if err != nil {
 		return "", err
+	}
+	if alternate != nil {
+		// A migration-owned trigger must not rewrite the addressing key.
+		actual, err := lockResolvedAlternateRecord(ctx, tx, route, resolved)
+		if err != nil && !errors.Is(err, records.ErrNotFound) {
+			return "", err
+		}
+		if actual != created {
+			return "", fmt.Errorf("alternate insert did not preserve requested identity")
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", customCreateError(err)
@@ -416,7 +471,7 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 
 // insertCustomFields is shared by POST, create-only PATCH and upsert.
 // An explicit conditional insert never updates the conflicting row.
-func insertCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, suppliedID *string, rejectExisting bool, fields []customWriteField) (string, error) {
+func insertCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, suppliedID *string, conflictColumns []string, fields []customWriteField) (string, error) {
 	key := pgx.Identifier{route.primary}.Sanitize()
 	columns, params := []string{key}, []string{"gen_random_uuid()"}
 	args := make([]any, 0, len(fields)+1)
@@ -431,13 +486,13 @@ func insertCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, suppl
 	}
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	query := "INSERT INTO " + relation + " (" + strings.Join(columns, ",") + ") VALUES (" + strings.Join(params, ",") + ")"
-	if rejectExisting {
-		query += " ON CONFLICT (" + key + ") DO NOTHING"
+	if len(conflictColumns) > 0 {
+		query += " ON CONFLICT (" + strings.Join(conflictColumns, ",") + ") DO NOTHING"
 	}
 	query += " RETURNING " + key + "::text"
 	var id string
 	if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
-		if rejectExisting && errors.Is(err, pgx.ErrNoRows) {
+		if len(conflictColumns) > 0 && errors.Is(err, pgx.ErrNoRows) {
 			return "", records.ErrRecordExists
 		}
 		return "", customCreateError(err)
