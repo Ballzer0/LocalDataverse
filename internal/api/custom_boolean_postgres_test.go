@@ -16,6 +16,7 @@ import (
 // is operator-owned; the public API must never change it.
 func testCustomBooleanReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	request func(string, string, string, string, int, ...string) (http.Header, string),
+	requestWithHeaders func(string, string, string, string, int, http.Header, ...string) (http.Header, string),
 	base, collection, tableID, firstID, role string) {
 	t.Helper()
 	exec := func(sql string, args ...any) {
@@ -134,7 +135,7 @@ func testCustomBooleanReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	}
 	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_flag'`, role)
 	request("GET", page.Next, "reader", "", 403, "odata.maxpagesize=1")
-	// Even the administrator cannot opt a Boolean into the existing text write path.
+	// The administrator still requires migration-owned field opt-ins.
 	exec(`UPDATE catalog_record_routes SET allow_update=true,allow_create=true WHERE table_id=$1`, tableID)
 	for _, body := range []string{`{"active":false}`, `{"active":"false"}`, `{"active":null}`} {
 		request("PATCH", collection+"("+firstID+")", "admin", body, 400)
@@ -144,6 +145,7 @@ func testCustomBooleanReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	if row := read(firstID, "admin"); row["active"] != true {
 		t.Fatalf("write changed value: %#v", row)
 	}
+	testCustomBooleanWrites(t, ctx, db, requestWithHeaders, base, collection, tableID, firstID, role)
 	// The reader must not coerce misleading catalog declarations from text.
 	exec(`ALTER TABLE record_data.fixture_records ALTER COLUMN active TYPE text USING active::text`)
 	request("GET", collection+"("+firstID+")?$select=active", "admin", "", 500)

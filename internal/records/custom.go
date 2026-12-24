@@ -45,7 +45,7 @@ type CustomUpdater interface {
 // RecordUpdate contains structural field values and parsed lookup changes for a mutation.
 // A nil reference clears that lookup. The transport never supplies SQL names.
 type RecordUpdate struct {
-	Fields     map[string]*string
+	Fields     map[string]Scalar
 	References map[string]*RecordReference
 }
 
@@ -128,8 +128,9 @@ type ReadSet struct {
 }
 
 type ReadProperty struct {
-	Name string
-	Kind string
+	Name     string
+	Kind     string
+	ReadOnly bool
 }
 
 type ReadNavigation struct {

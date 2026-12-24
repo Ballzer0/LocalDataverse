@@ -87,16 +87,19 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 	return page, nil
 }
 
-func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,
-        a.attribute_type <> 'Boolean' OR EXISTS (
+// The expression expects the trusted catalog attribute alias a.
+const booleanPhysicalColumnSQL = `a.attribute_type <> 'Boolean' OR EXISTS (
             SELECT 1 FROM catalog_record_routes r
             JOIN pg_catalog.pg_namespace n ON n.nspname='record_data'
             JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=r.relation_name
             JOIN pg_catalog.pg_attribute col ON col.attrelid=c.oid
             WHERE r.table_id=a.table_id AND col.attname=a.logical_name
                 AND col.atttypid='pg_catalog.bool'::regtype AND col.attnum>0 AND NOT col.attisdropped
-        )
+        )`
+
+func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,
+        `+booleanPhysicalColumnSQL+`
         FROM catalog_attributes a WHERE a.table_id=$1::uuid ORDER BY a.logical_name`, tableID)
 	if err != nil {
 		return nil, err
@@ -469,7 +472,8 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 	}
 	defer tx.Rollback(ctx)
 	rows, err := tx.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,r.allow_update,r.allow_create,
-		COALESCE(a.logical_name,''),COALESCE(a.attribute_type,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false)
+		COALESCE(a.logical_name,''),COALESCE(a.attribute_type,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
+        COALESCE((r.allow_create AND a.allow_custom_create) OR (r.allow_update AND a.allow_custom_update),false)
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
 		WHERE t.ownership='OrganizationOwned'
@@ -490,7 +494,8 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		var set, logical, key string
 		var deletable, updatable, insertable bool
 		var column customColumn
-		if err := rows.Scan(&set, &logical, &key, &deletable, &updatable, &insertable, &column.name, &column.kind, &column.secured, &column.primary); err != nil {
+		var writable bool
+		if err := rows.Scan(&set, &logical, &key, &deletable, &updatable, &insertable, &column.name, &column.kind, &column.secured, &column.primary, &writable); err != nil {
 			return nil, err
 		}
 		if current.EntitySet != set {
@@ -499,7 +504,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 			validKey = false
 		}
 		if supportedCustomColumn(column) {
-			current.Properties = append(current.Properties, records.ReadProperty{Name: column.name, Kind: column.kind})
+			current.Properties = append(current.Properties, records.ReadProperty{Name: column.name, Kind: column.kind, ReadOnly: !writable})
 		}
 		if column.name == key {
 			validKey = column.validPrimary()

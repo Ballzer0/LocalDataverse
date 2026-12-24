@@ -143,7 +143,7 @@ func updateCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, id st
 	args := []any{id}
 	assignments := make([]string, 0, len(fields))
 	for _, f := range fields {
-		args = append(args, f.value)
+		args = append(args, f.value.Value())
 		assignments = append(assignments, f.column+fmt.Sprintf("=$%d", len(args))+f.cast)
 	}
 
@@ -182,26 +182,27 @@ func validateCustomPrimary(ctx context.Context, tx pgx.Tx, route customRoute) er
 
 type customWriteField struct {
 	column, cast string
-	value        *string
+	value        records.Scalar
 }
 
 // Both write paths allow only explicitly enabled catalog fields and enforce
 // the matching field privilege before assembling SQL from catalog identifiers.
-func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, changes map[string]*string) ([]customWriteField, error) {
+func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, changes map[string]records.Scalar) ([]customWriteField, error) {
 
 	type writableColumn struct {
 		customColumn
-		maxLength *int
+		maxLength           *int
+		physicalTypeMatches bool
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id,string_max_length
-		FROM catalog_attributes WHERE table_id=$1::uuid AND logical_name=ANY($2::text[])
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,`+booleanPhysicalColumnSQL+`
+        FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
 	if err != nil {
 		return nil, err
 	}
 	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c writableColumn, e error) {
-		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength)
+		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.physicalTypeMatches)
 		return
 	})
 	if err != nil {
@@ -214,7 +215,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	out := make([]customWriteField, 0, len(changes))
 	for _, field := range fields {
 		c, ok := byName[field]
-		if !ok || c.primary || c.name == route.primary || !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier") {
+		if !ok || c.primary || c.name == route.primary || !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier" && c.kind != "Boolean") {
 			return nil, records.ErrInvalidUpdate
 		}
 		if !security.CanField(p, entitySet, c.name, op, c.secured) {
@@ -222,14 +223,26 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		}
 		value := changes[field]
 		cast := "::text"
-		if c.kind == "Uniqueidentifier" {
-			cast = "::uuid"
-			if value != nil && !validCustomGUID(*value) {
+		text, isText := value.Text()
+		switch c.kind {
+		case "Boolean":
+			if !c.physicalTypeMatches {
+				return nil, fmt.Errorf("custom Boolean attribute requires a physical boolean column")
+			}
+			if _, isBoolean := value.Boolean(); !value.IsNull() && !isBoolean {
 				return nil, records.ErrInvalidUpdate
 			}
-		} else if value != nil && (!utf8.ValidString(*value) || strings.ContainsRune(*value, 0) ||
-			(c.maxLength != nil && utf8.RuneCountInString(*value) > *c.maxLength)) {
-			return nil, records.ErrInvalidUpdate
+			cast = "::boolean"
+		case "Uniqueidentifier":
+			cast = "::uuid"
+			if !value.IsNull() && (!isText || !validCustomGUID(text)) {
+				return nil, records.ErrInvalidUpdate
+			}
+		case "String":
+			if !value.IsNull() && (!isText || !utf8.ValidString(text) || strings.ContainsRune(text, 0) ||
+				(c.maxLength != nil && utf8.RuneCountInString(text) > *c.maxLength)) {
+				return nil, records.ErrInvalidUpdate
+			}
 		}
 		out = append(out, customWriteField{pgx.Identifier{c.name}.Sanitize(), cast, value})
 	}
@@ -462,11 +475,13 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 	}
 	// The validated, unsecured primary key is an identity input on POST,
 	// never an ordinary writable field. Leave the caller's map untouched.
-	suppliedID, explicitID := values[route.primary]
-	if explicitID {
-		if urlKey != "" || alternate != nil || suppliedID == nil || !validCustomGUID(*suppliedID) {
+	var suppliedID *string
+	if primaryValue, explicitID := values[route.primary]; explicitID {
+		id, isText := primaryValue.Text()
+		if urlKey != "" || alternate != nil || !isText || !validCustomGUID(id) {
 			return "", records.ErrInvalidUpdate
 		}
+		suppliedID = &id
 		values = maps.Clone(values)
 		delete(values, route.primary)
 	}
@@ -540,7 +555,7 @@ func insertCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, suppl
 	}
 	for _, f := range fields {
 		columns = append(columns, f.column)
-		args = append(args, f.value)
+		args = append(args, f.value.Value())
 		params = append(params, fmt.Sprintf("$%d", len(args))+f.cast)
 	}
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()

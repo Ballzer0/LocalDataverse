@@ -184,17 +184,19 @@ func lockResolvedAlternateRecordMode(ctx context.Context, tx pgx.Tx, route custo
 
 // Materialize URL members for the create branch without modifying the
 // caller's object. The update branch must never assign the addressing key.
-func alternateCreateValues(values map[string]*string, key records.AlternateKey) (map[string]*string, error) {
+func alternateCreateValues(values map[string]records.Scalar, key records.AlternateKey) (map[string]records.Scalar, error) {
 	merged := maps.Clone(values)
 	if merged == nil {
-		merged = make(map[string]*string, len(key))
+		merged = make(map[string]records.Scalar, len(key))
 	}
 	for name, value := range key {
-		if existing, present := merged[name]; present && (existing == nil || *existing != value) {
-			return nil, records.ErrInvalidUpdate
+		if existing, present := merged[name]; present {
+			text, ok := existing.Text()
+			if !ok || text != value {
+				return nil, records.ErrInvalidUpdate
+			}
 		}
-		val := value
-		merged[name] = &val
+		merged[name] = records.TextValue(value)
 	}
 	return merged, nil
 }

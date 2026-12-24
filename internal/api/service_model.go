@@ -112,7 +112,9 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 				d.Type = "Edm.Guid"
 			case "Boolean":
 				d.Type = "Edm.Boolean"
-				d.Annotations = []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}
+				if prop.ReadOnly {
+					d.Annotations = []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}
+				}
 			default:
 				return "", fmt.Errorf("unsupported record model property kind")
 			}

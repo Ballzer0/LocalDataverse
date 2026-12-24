@@ -88,7 +88,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		if err != nil {
 			return err
 		}
-		field.value = &id
+		field.value = records.TextValue(id)
 	} else if err := lockCustomRecordKey(ctx, tx, parent, id); err != nil {
 		return err
 	}
@@ -112,7 +112,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		if err != nil {
 			return err
 		}
-		field.value = nil
+		field.value = records.Scalar{}
 	}
 	if err := updateCustomFields(ctx, tx, child, targetID, []customWriteField{field}); err != nil {
 		return err

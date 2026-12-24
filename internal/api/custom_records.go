@@ -625,7 +625,7 @@ func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, all
 	if !ok {
 		return records.RecordUpdate{}, false
 	}
-	out := records.RecordUpdate{Fields: map[string]*string{}, References: map[string]*records.RecordReference{}}
+	out := records.RecordUpdate{Fields: map[string]records.Scalar{}, References: map[string]*records.RecordReference{}}
 	for name, value := range raw {
 		nav, isBinding := strings.CutSuffix(name, "@odata.bind")
 		if !isBinding {
@@ -638,14 +638,18 @@ func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, all
 		if _, conflict := raw[nav]; conflict || len(out.References) >= records.MaxReferenceChanges {
 			return records.RecordUpdate{}, false
 		}
-		if value == nil {
+		if value.IsNull() {
 			if !allowClear {
 				return records.RecordUpdate{}, false
 			}
 			out.References[nav] = nil
 			continue
 		}
-		ref := parseBindReference(r, *value)
+		text, isText := value.Text()
+		if !isText {
+			return records.RecordUpdate{}, false
+		}
+		ref := parseBindReference(r, text)
 		if ref == nil {
 			return records.RecordUpdate{}, false
 		}
@@ -654,7 +658,7 @@ func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, all
 	return out, true
 }
 
-func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) (map[string]*string, bool) {
+func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) (map[string]records.Scalar, bool) {
 	if len(r.Header.Values("Content-Type")) != 1 {
 		return nil, false
 	}
@@ -670,7 +674,7 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return nil, false
 	}
-	out := map[string]*string{}
+	out := map[string]records.Scalar{}
 	for d.More() {
 		token, err := d.Token()
 		field, ok := token.(string)
@@ -682,13 +686,26 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 		if _, exists := out[field]; exists {
 			return nil, false
 		}
-		var value *string
-		if err := d.Decode(&value); err != nil || (value != nil && strings.ContainsRune(*value, 0)) {
+		var tokenValue any
+		if err := d.Decode(&tokenValue); err != nil {
+			return nil, false
+		}
+		var value records.Scalar
+		switch v := tokenValue.(type) {
+		case nil:
+		case string:
+			if strings.ContainsRune(v, 0) {
+				return nil, false
+			}
+			value = records.TextValue(v)
+		case bool:
+			value = records.BooleanValue(v)
+		default:
 			return nil, false
 		}
 		// A bare navigation may only carry null. Lowercase names can also
 		// be structural properties, so store-side catalog resolution decides.
-		if !isBinding && !customProperty.MatchString(field) && value != nil {
+		if !isBinding && !customProperty.MatchString(field) && !value.IsNull() {
 			return nil, false
 		}
 		out[field] = value

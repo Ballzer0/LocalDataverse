@@ -1602,7 +1602,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		collection.Value[0]["title"] != "Route fixture" || len(collection.Value[0]) != 2 {
 		t.Fatalf("unauthorized or incorrect collection: %s", raw)
 	}
-	testCustomBooleanReads(t, ctx, fixtures, request, base, customCollection, routeTableID, routeRowID, role)
+	testCustomBooleanReads(t, ctx, fixtures, request, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	_, raw = request("GET", customCollection+"?$top=0", "reader", "", 200)
 	if !strings.Contains(raw, `"value":[]`) {
 		t.Fatalf("expected empty result: %s", raw)

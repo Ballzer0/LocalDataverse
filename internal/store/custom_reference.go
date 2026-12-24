@@ -39,7 +39,7 @@ func validReferenceIdentity(ref records.RecordReference) bool {
 func resolveNullReferences(ctx context.Context, tx pgx.Tx, source customRoute, changes records.RecordUpdate) (records.RecordUpdate, error) {
 	var nullable []string
 	for name, value := range changes.Fields {
-		if value == nil {
+		if value.IsNull() {
 			nullable = append(nullable, name)
 		}
 	}
@@ -155,7 +155,7 @@ func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal
 			}
 			out.alternate = &resolved
 		} else {
-			out.field.value = &ref.ID
+			out.field.value = records.TextValue(ref.ID)
 		}
 	}
 	return out, nil
@@ -170,10 +170,10 @@ func (r preparedReference) lockTarget(ctx context.Context, tx pgx.Tx) (customWri
 		if err != nil {
 			return customWriteField{}, err
 		}
-		field.value = &id
-	} else if field.value != nil {
+		field.value = records.TextValue(id)
+	} else if id, ok := field.value.Text(); ok {
 		// The physical FK also protects against concurrent deletion.
-		if err := lockCustomRecordKey(ctx, tx, r.target, *field.value); err != nil {
+		if err := lockCustomRecordKey(ctx, tx, r.target, id); err != nil {
 			return customWriteField{}, err
 		}
 	}
