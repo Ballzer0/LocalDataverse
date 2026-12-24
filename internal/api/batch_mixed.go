@@ -1,0 +1,172 @@
+package api
+
+import (
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+)
+
+type batchGroup struct {
+	read    *http.Request
+	atomic  bool
+	changes []changesetOperation
+}
+
+type batchPartResult struct {
+	header  textproto.MIMEHeader
+	payload []byte
+	failed  bool
+}
+
+// Reserve worst-case bounded output before executing any write. Each inner
+// response is independently capped, including its HTTP headers. Reserve
+// a further 1 KiB per outer part for its generated MIME framing.
+const mixedReadWireLimit = batchPartResponseLimit + 4096
+const mixedWriteWireLimit = 4096
+const batchMIMEOverhead = 1024
+
+func encodeBatchHTTP(id string, response *batchResponseWriter, limit int) (batchPartResult, error) {
+	if response.status == 0 {
+		response.status = http.StatusOK
+	}
+	buf := &boundedBatchBuffer{limit: limit}
+	err := response.writeHTTP(buf)
+	return batchPartResult{changesetResponseHeader(id), buf.buf.Bytes(), response.status >= 400}, err
+}
+
+func preparedWriteSuccess(group batchGroup) (batchPartResult, error) {
+	if !group.atomic {
+		response := changesetResponse()
+		response.WriteHeader(http.StatusNoContent)
+		return encodeBatchHTTP("", response, mixedWriteWireLimit)
+	}
+	buf := &boundedBatchBuffer{limit: mixedWriteWireLimit * len(group.changes)}
+	nested := multipart.NewWriter(buf)
+	for _, op := range group.changes {
+		response := changesetResponse()
+		response.WriteHeader(http.StatusNoContent)
+		part, err := nested.CreatePart(changesetResponseHeader(op.contentID))
+		if err == nil {
+			err = response.writeHTTP(part)
+		}
+		if err != nil {
+			return batchPartResult{}, err
+		}
+	}
+	if err := nested.Close(); err != nil {
+		return batchPartResult{}, err
+	}
+	return batchPartResult{header: textproto.MIMEHeader{"Content-Type": {mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": nested.Boundary()})}}, payload: buf.buf.Bytes()}, nil
+}
+
+func prepareMixedBatch(groups []batchGroup) ([]batchPartResult, error) {
+	// Include the final closing delimiter. The largest possible result of
+	// a write group is its prebuilt success or one bounded error part.
+	reserve := batchMIMEOverhead
+	prepared := make([]batchPartResult, len(groups))
+	for i, group := range groups {
+		if group.read != nil {
+			reserve += mixedReadWireLimit + batchMIMEOverhead
+		} else {
+			result, err := preparedWriteSuccess(group)
+			if err != nil {
+				return nil, err
+			}
+			prepared[i] = result
+			budget := len(result.payload)
+			if budget < mixedWriteWireLimit {
+				budget = mixedWriteWireLimit
+			}
+			reserve += budget + batchMIMEOverhead
+		}
+		if reserve > batchResponseLimit {
+			return nil, errBatchSize
+		}
+	}
+	return prepared, nil
+}
+
+func (s *server) serveMixedBatch(w http.ResponseWriter, r *http.Request, groups []batchGroup, continueOnError bool) {
+	writer, ok := s.records.(records.CollectionReferenceChangesetWriter)
+	if !ok {
+		problem(w, 501, "Collection-reference batch writes are not enabled.")
+		return
+	}
+	prepared, err := prepareMixedBatch(groups)
+	if err != nil {
+		problem(w, 413, errBatchSize.Error())
+		return
+	}
+
+	output := &boundedBatchBuffer{limit: batchResponseLimit}
+	mimeWriter := multipart.NewWriter(output)
+	for i, group := range groups {
+		if r.Context().Err() != nil {
+			return
+		}
+		result := prepared[i]
+		if group.read != nil {
+			response := &batchResponseWriter{header: make(http.Header), body: boundedBatchBuffer{limit: batchPartResponseLimit}}
+			s.ServeHTTP(response, group.read)
+			result, err = encodeBatchHTTP("", response, mixedReadWireLimit)
+			if response.body.exceeded || err != nil {
+				response = changesetResponse()
+				problem(response, 413, "Batch operation response size limit exceeded.")
+				result, err = encodeBatchHTTP("", response, mixedWriteWireLimit)
+			}
+		} else {
+			// Resolve the same outer bearer again at the group boundary.
+			// A revocation between independent operations is therefore
+			// observed; one atomic group keeps a single policy snapshot.
+			authResponse := changesetResponse()
+			principal, authenticated := s.authenticate(authResponse, r)
+			if !authenticated {
+				result, err = encodeBatchHTTP("", authResponse, mixedWriteWireLimit)
+			} else {
+				changes := make([]records.CollectionReferenceChange, len(group.changes))
+				for j, op := range group.changes {
+					changes[j] = op.change
+				}
+				index, failure := writer.ChangeCustomCollectionReferences(r.Context(), principal, changes)
+				if failure != nil {
+					id := ""
+					if index >= 0 && index < len(group.changes) {
+						id = group.changes[index].contentID
+					}
+					response := changesetResponse()
+					operationProblem(response, failure)
+					result, err = encodeBatchHTTP(id, response, mixedWriteWireLimit)
+				}
+			}
+		}
+		// All encoder and framing budgets were reserved pre-execution;
+		// only fixed, locally generated MIME and error headers reach here.
+		if err == nil {
+			part, e := mimeWriter.CreatePart(result.header)
+			err = e
+			if err == nil {
+				_, err = part.Write(result.payload)
+			}
+		}
+		if err != nil {
+			problem(w, 500, "Batch response could not be encoded.")
+			return
+		}
+		if result.failed && !continueOnError {
+			break
+		}
+	}
+	if err := mimeWriter.Close(); err != nil {
+		problem(w, 500, "Batch response could not be encoded.")
+		return
+	}
+	if continueOnError {
+		w.Header().Set("Preference-Applied", "odata.continue-on-error")
+	}
+	w.Header().Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": mimeWriter.Boundary()}))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(output.buf.Bytes())
+}

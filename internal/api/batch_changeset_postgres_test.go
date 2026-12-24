@@ -145,6 +145,72 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	countThird(0)
 	standalone("DELETE", firstRemove, "", 204)
 	count(3)
+	// Mixed batches execute in wire order, but each independent write or
+	// changeset has its own transaction. The failed group rolls back its
+	// tentative removal, not the prior independent association.
+	runMixed := func(preference string, want int, groups ...mixedTestGroup) []mixedTestResult {
+		t.Helper()
+		media, body := mixedBatchBody(t, groups...)
+		req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+apiPath+"$batch", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", media)
+		req.Header.Set("Authorization", "Bearer reader")
+		if preference != "" {
+			req.Header.Set("Prefer", preference)
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if want != 200 {
+			if res.StatusCode != want {
+				t.Fatalf("mixed request status %d want %d", res.StatusCode, want)
+			}
+			return nil
+		}
+		return readMixedResults(t, res)
+	}
+	independent := func(op string) mixedTestGroup { return mixedTestGroup{operations: []string{op}} }
+	atomic := func(ops ...string) mixedTestGroup { return mixedTestGroup{atomic: true, operations: ops} }
+	ordered := []mixedTestGroup{
+		independent(first), atomic(removeFirst, third),
+		independent(batchGET(strings.TrimSuffix(firstPath, "/$ref") + "/$count")), independent(removeFirst),
+	}
+	results := runMixed("", 200, ordered...)
+	if len(results) != 2 || results[0].results[0].status != 204 || results[1].atomic ||
+		results[1].results[0].status != 403 || results[1].results[0].id != "2" {
+		t.Fatalf("unexpected stop-on-error: %+v", results)
+	}
+	count(4)
+	countThird(0)
+	standalone("DELETE", firstRemove, "", 204)
+	results = runMixed("odata.continue-on-error", 200, ordered...)
+	if len(results) != 4 || results[0].results[0].status != 204 || results[1].results[0].status != 403 ||
+		results[2].results[0].status != 200 || strings.TrimSpace(results[2].results[0].body) != "1" || results[3].results[0].status != 204 {
+		t.Fatalf("unexpected continue-on-error: %+v", results)
+	}
+	count(3)
+	countThird(0)
+	results = runMixed("", 200, atomic(first, second), independent(batchGET(strings.TrimSuffix(firstPath, "/$ref")+"/$count")), atomic(removeFirst, removeSecond))
+	if len(results) != 3 || !results[0].atomic || len(results[0].results) != 2 || !results[2].atomic || len(results[2].results) != 2 ||
+		results[1].results[0].status != 200 || strings.TrimSpace(results[1].results[0].body) != "2" {
+		t.Fatalf("mixed success: %+v", results)
+	}
+	count(3)
+	// Structural preflight and maximum possible response reservation
+	// happen before the first association, even if continue-on-error set.
+	runMixed("odata.continue-on-error", 400, independent(first), independent(strings.Replace(first, "Content-Type:", "Authorization: Bearer admin\r\nContent-Type:", 1)))
+	count(3)
+	groups := []mixedTestGroup{independent(first)}
+	for range 4 {
+		groups = append(groups, independent(batchGET("WhoAmI")))
+	}
+	runMixed("odata.continue-on-error", 413, groups...)
+	count(3)
+
 	// The two directions independently require AppendTo on their source.
 	if _, err := db.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='appendto'`, role); err != nil {
 		t.Fatal(err)

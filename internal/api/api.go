@@ -68,6 +68,33 @@ func unsupported(w http.ResponseWriter, allowed string) {
 	w.Header().Set("Allow", allowed)
 	problem(w, 405, "Method not allowed.")
 }
+
+// Authenticate the actual bearer and resolve local roles. A batch reuses
+// this boundary for each independent operation or transaction group.
+func (s *server) authenticate(w http.ResponseWriter, r *http.Request) (security.Principal, bool) {
+	token := strings.Fields(r.Header.Get("Authorization"))
+	if len(r.Header.Values("Authorization")) != 1 || len(token) != 2 || !strings.EqualFold(token[0], "Bearer") {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		problem(w, 401, "Bearer authentication required.")
+		return security.Principal{}, false
+	}
+	id, err := s.auth.Verify(r.Context(), token[1])
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		problem(w, 401, "Invalid access token.")
+		return security.Principal{}, false
+	}
+	p, err := s.records.Principal(r.Context(), id.ObjectID, id.Groups)
+	if err != nil {
+		operationProblem(w, err)
+		return security.Principal{}, false
+	}
+	if p.ID == "" {
+		problem(w, 403, "Access denied.")
+		return security.Principal{}, false
+	}
+	return p, true
+}
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -76,25 +103,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	token := strings.Fields(r.Header.Get("Authorization"))
-	if len(r.Header.Values("Authorization")) != 1 || len(token) != 2 || !strings.EqualFold(token[0], "Bearer") {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		problem(w, 401, "Bearer authentication required.")
-		return
-	}
-	id, err := s.auth.Verify(r.Context(), token[1])
-	if err != nil {
-		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-		problem(w, 401, "Invalid access token.")
-		return
-	}
-	p, err := s.records.Principal(r.Context(), id.ObjectID, id.Groups)
-	if err != nil {
-		operationProblem(w, err)
-		return
-	}
-	if p.ID == "" {
-		problem(w, 403, "Access denied.")
+	p, authenticated := s.authenticate(w, r)
+	if !authenticated {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, base)
@@ -160,7 +170,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "$batch" {
-		s.serveBatch(w, r, p)
+		s.serveBatch(w, r)
 		return
 	}
 	key := ""
