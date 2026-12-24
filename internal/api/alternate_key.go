@@ -2,6 +2,7 @@ package api
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
@@ -10,7 +11,7 @@ import (
 // Path has already been URL-decoded by net/http. Do not decode twice.
 // Commas and parentheses inside quoted OData strings are literal data;
 // doubled apostrophes escape a single apostrophe.
-var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) *= *('(?:[^']|'')*')(?: *,|$)`)
+var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) *= *('(?:[^']|'')*'|[+-]?[0-9]+)(?: *,|$)`)
 
 func alternateKeyPath(path string) (string, records.AlternateKey, bool) {
 	set, rest, found := strings.Cut(path, "(")
@@ -38,11 +39,22 @@ func alternateKeyPredicate(rest string) (records.AlternateKey, bool) {
 			return nil, false
 		}
 		name, literal := match[1], match[2]
-		value := strings.ReplaceAll(literal[1:len(literal)-1], "''", "'")
-		if _, duplicate := key[name]; duplicate || !records.ValidAlternateKeyValue(value) {
+		if _, duplicate := key[name]; duplicate {
 			return nil, false
 		}
-		key[name] = value
+		if strings.HasPrefix(literal, "'") {
+			value := strings.ReplaceAll(literal[1:len(literal)-1], "''", "'")
+			if !records.ValidAlternateKeyValue(value) {
+				return nil, false
+			}
+			key[name] = records.TextValue(value)
+		} else {
+			value, err := strconv.ParseInt(literal, 10, 32)
+			if err != nil {
+				return nil, false
+			}
+			key[name] = records.IntegerValue(int32(value))
+		}
 		rest = strings.TrimLeft(rest[len(match[0]):], " ")
 		if strings.HasSuffix(match[0], ",") && rest == "" {
 			return nil, false

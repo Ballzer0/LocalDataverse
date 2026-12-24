@@ -15,9 +15,9 @@ var ErrInvalidAlternateKey = errors.New("invalid or unsupported alternate key")
 const MaxAlternateKeyFields = 16
 const MaxAlternateKeyValueBytes = 4096
 
-// AlternateKey is a parsed named string-key predicate. SQL identifiers
+// AlternateKey is a parsed named typed-key predicate. SQL identifiers
 // must be resolved from the migration-owned catalog before execution.
-type AlternateKey map[string]string
+type AlternateKey map[string]Scalar
 
 func ValidAlternateKeyValue(value string) bool {
 	if len(value) > MaxAlternateKeyValueBytes || !utf8.ValidString(value) || strings.ContainsAny(value, "/<>*%&:\\?+") {

@@ -3054,16 +3054,19 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	// decoding exactly once. Local # behavior is not differential parity.
 	const targetSingleKey = "28596acc-1c8f-441f-b1e6-c90233888830"
 	const targetCompositeKey = "28596acc-1c8f-441f-b1e6-c90233888831"
+	const targetNumericKey = "28596acc-1c8f-441f-b1e6-c90233888832"
 	for _, q := range []string{
-		`ALTER TABLE record_data.navigation_parents ADD COLUMN integration_code text UNIQUE, ADD COLUMN integration_region text DEFAULT 'north'`,
+		`ALTER TABLE record_data.navigation_parents ADD COLUMN integration_code text UNIQUE, ADD COLUMN integration_region text DEFAULT 'north', ADD COLUMN integration_number integer UNIQUE`,
 		`ALTER TABLE record_data.navigation_parents ADD UNIQUE(integration_region,integration_code)`,
-		`UPDATE record_data.navigation_parents SET integration_code='D''Angelo, north' WHERE id='` + originalParent + `'`,
-		`UPDATE record_data.navigation_parents SET integration_code='E#2' WHERE id='` + replacementParent + `'`,
+		`UPDATE record_data.navigation_parents SET integration_code='D''Angelo, north',integration_number=-5 WHERE id='` + originalParent + `'`,
+		`UPDATE record_data.navigation_parents SET integration_code='E#2',integration_number=7 WHERE id='` + replacementParent + `'`,
 		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)
-		 SELECT gen_random_uuid(),'` + navTableID + `',col,col,'String' FROM (VALUES ('integration_code'),('integration_region')) v(col)`,
+		 SELECT gen_random_uuid(),'` + navTableID + `',col,col,typ FROM (VALUES ('integration_code','String'),('integration_region','String'),('integration_number','Integer')) v(col,typ)`,
 		`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES
 		 ('` + targetSingleKey + `','` + navTableID + `','target_code','TargetCode',1),
-		 ('` + targetCompositeKey + `','` + navTableID + `','target_pair','TargetPair',2)`,
+		 ('` + targetCompositeKey + `','` + navTableID + `','target_pair','TargetPair',2),
+		 ('` + targetNumericKey + `','` + navTableID + `','target_number','TargetNumber',3)`,
+		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetNumericKey + `',table_id,id,1 FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name='integration_number'`,
 		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetSingleKey + `',table_id,id,1 FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name='integration_code'`,
 		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetCompositeKey + `',table_id,id,CASE logical_name WHEN 'integration_region' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name IN ('integration_code','integration_region')`,
 	} {
@@ -3072,7 +3075,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() {
-		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey}); err != nil {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey, targetNumericKey}); err != nil {
 			t.Error(err)
 		}
 	})
@@ -3191,8 +3194,15 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.navigation_parents ADD UNIQUE(integration_code)`); err != nil {
 		t.Fatal(err)
 	}
-	refWrite("PUT", refURL, "reader", aliasRefBody(originalTargetAlias), 204)
+	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_number=7)"), 204)
+	refValue(&replacementParent)
+	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_number='7')"), 400)
+	refValue(&replacementParent)
+	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_number=8)"), 404)
+	refValue(&replacementParent)
+	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_number=-5)"), 204)
 	refValue(&originalParent)
+	request("GET", base+"navigation_parents(integration_number=-5)?$select=title", "reader", "", 200)
 	// The source update flag and validated physical FK are separate gates.
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=false WHERE table_id=$1`, routeTableID); err != nil {
 		t.Fatal(err)
@@ -3345,7 +3355,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	// Concrete If-Match protects the entire mutation, and all accepted
 	// binding URL forms are resolved to local table identities.
-	restoreTarget := `{` + binding("parentAccount", originalTargetAlias) + `,` + binding("alternateAccount", base+originalTargetAlias) + `}`
+	restoreTarget := `{` + binding("parentAccount", "navigation_parents(integration_number=-5)") + `,` + binding("alternateAccount", base+originalTargetAlias) + `}`
 	requestWithHeaders("PATCH", bindingAlias, "admin", restoreTarget, 412, http.Header{"If-Match": {weakRecordETag(initialBinding.version)}})
 	if bindingRead() != afterBinding {
 		t.Fatal("stale conditional binding changed source")
@@ -4140,6 +4150,15 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("POST", aliasManyChildren+"/$ref", "reader", manyChildAliasBody, 204)
 	refWrite("DELETE", aliasParentRemoval, "reader", "", 204)
 	countEdges(3)
+	numericParentAlias := "navigation_parents(integration_number=-5)"
+	refWrite("POST", aliasNewParents+"/$ref", "reader", aliasRefBody(numericParentAlias), 204)
+	countEdges(4)
+	refWrite("DELETE", base+numericParentAlias+"/manyChildren(integration_alias='many-child')/$ref", "reader", "", 204)
+	countEdges(3)
+	refWrite("POST", base+numericParentAlias+"/manyChildren/$ref", "reader", manyChildAliasBody, 204)
+	countEdges(4)
+	refWrite("DELETE", aliasNewParents+"(integration_number=-5)/$ref", "reader", "", 204)
+	countEdges(3)
 	_, afterChild := request("GET", newChildPath, "admin", "", 200)
 	_, afterParent := request("GET", base+targetKey(navRecordID), "admin", "", 200)
 	if beforeChild != afterChild || beforeParent != afterParent {
@@ -4172,6 +4191,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", base+"navigation_parents(integration_region='north')/fixtureChildren", "reader", "", 400)
 	for _, collection := range []struct{ guid, alias string }{
 		{reversePath, aliasReverse}, {manyParents, aliasManyParents}, {manyChildren, aliasManyChildren},
+		{reversePath, base + numericParentAlias + "/fixtureChildren"}, {manyChildren, base + numericParentAlias + "/manyChildren"},
 	} {
 		_, guidCount := request("GET", collection.guid+"/$count", "reader", "", 200)
 		_, aliasCount := request("GET", collection.alias+"/$count", "reader", "", 200)
@@ -4350,13 +4370,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP COLUMN integration_alias`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey}); err != nil {
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey, targetNumericKey}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('integration_code','integration_region')`, navTableID); err != nil {
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('integration_code','integration_region','integration_number')`, navTableID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.navigation_parents DROP COLUMN integration_code,DROP COLUMN integration_region`); err != nil {
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.navigation_parents DROP COLUMN integration_code,DROP COLUMN integration_region,DROP COLUMN integration_number`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {

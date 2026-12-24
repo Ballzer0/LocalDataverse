@@ -63,15 +63,31 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	for _, c := range columns {
 		byName[c.name] = c
 	}
+	var textColumns, integerColumns []string
 	for name, value := range key {
 		c, ok := byName[name]
-		if !ok || !recordIdentifier.MatchString(c.name) || !records.ValidAlternateKeyValue(value) {
+		if !ok || !recordIdentifier.MatchString(c.name) {
 			return out, records.ErrInvalidAlternateKey
 		}
 		if !security.CanField(p, entitySet, c.name, "read", c.secured) {
 			return out, records.ErrForbidden
 		}
-		if c.secured || c.primary || c.kind != "String" {
+		if c.secured || c.primary {
+			return out, records.ErrInvalidAlternateKey
+		}
+		switch c.kind {
+		case "String":
+			text, ok := value.Text()
+			if !ok || !records.ValidAlternateKeyValue(text) {
+				return out, records.ErrInvalidAlternateKey
+			}
+			textColumns = append(textColumns, name)
+		case "Integer", "Picklist":
+			if _, ok := value.Integer(); !ok {
+				return out, records.ErrInvalidAlternateKey
+			}
+			integerColumns = append(integerColumns, name)
+		default:
 			return out, records.ErrInvalidAlternateKey
 		}
 	}
@@ -106,13 +122,15 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	if matched.IndexStatus != "Active" {
 		return out, fmt.Errorf("alternate key has no validated physical unique constraint")
 	}
-	// Metadata String attributes must really be text or varchar. This
-	// avoids implicit casts to other types and mismatched key semantics.
+	// Verify exact physical types for every matched member. No implicit
+	// conversion between the typed URL operand and a storage column.
 	var valid bool
 	err = tx.QueryRow(ctx, `SELECT count(*)=cardinality($2::text[]) FROM pg_catalog.pg_attribute a
         JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='record_data' AND c.relname=$1 AND a.attname=ANY($2::text[])
-        AND NOT a.attisdropped AND a.atttypid IN ('pg_catalog.text'::regtype,'pg_catalog.varchar'::regtype)`, route.relation, matched.Attributes).Scan(&valid)
+        AND a.attnum>0 AND NOT a.attisdropped
+        AND ((a.attname=ANY($3::text[]) AND a.atttypid IN ('pg_catalog.text'::regtype,'pg_catalog.varchar'::regtype))
+          OR (a.attname=ANY($4::text[]) AND a.atttypid='pg_catalog.int4'::regtype))`, route.relation, matched.Attributes, textColumns, integerColumns).Scan(&valid)
 	if err != nil {
 		return out, err
 	}
@@ -121,9 +139,14 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	}
 	terms := make([]string, 0, len(matched.Attributes))
 	for _, name := range matched.Attributes {
-		out.args = append(out.args, key[name])
+		value := key[name]
+		cast := "::text"
+		if _, ok := value.Integer(); ok {
+			cast = "::integer"
+		}
+		out.args = append(out.args, value.Value())
 		out.columns = append(out.columns, pgx.Identifier{name}.Sanitize())
-		terms = append(terms, out.columns[len(out.columns)-1]+fmt.Sprintf("=$%d::text", len(out.args)))
+		terms = append(terms, out.columns[len(out.columns)-1]+fmt.Sprintf("=$%d", len(out.args))+cast)
 	}
 	out.predicate = strings.Join(terms, " AND ")
 	return out, nil
@@ -190,13 +213,10 @@ func alternateCreateValues(values map[string]records.Scalar, key records.Alterna
 		merged = make(map[string]records.Scalar, len(key))
 	}
 	for name, value := range key {
-		if existing, present := merged[name]; present {
-			text, ok := existing.Text()
-			if !ok || text != value {
-				return nil, records.ErrInvalidUpdate
-			}
+		if existing, present := merged[name]; present && existing != value {
+			return nil, records.ErrInvalidUpdate
 		}
-		merged[name] = records.TextValue(value)
+		merged[name] = value
 	}
 	return merged, nil
 }

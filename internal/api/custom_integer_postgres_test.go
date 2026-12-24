@@ -28,16 +28,18 @@ func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 	const keyed = "28596acc-1c8f-441f-b1e6-c90233888943"
 	const upsert = "28596acc-1c8f-441f-b1e6-c90233888944"
 	const aliasID = "28596acc-1c8f-441f-b1e6-c90233888945"
+	const numericKey = "28596acc-1c8f-441f-b1e6-c90233888947"
+	const mixedKey = "28596acc-1c8f-441f-b1e6-c90233888948"
 	path := func(id string) string { return collection + "(" + id + ")" }
 	first := path(firstID)
 	exec(`ALTER TABLE record_data.fixture_records ADD COLUMN quantity integer DEFAULT 7,
         ADD COLUMN private_quantity integer, ADD CONSTRAINT integer_fixture_title UNIQUE(title)`)
 	defer func() {
-		exec(`UPDATE catalog_record_routes SET allow_create=false,allow_update=false WHERE table_id=$1`, tableID)
+		exec(`UPDATE catalog_record_routes SET allow_create=false,allow_update=false,allow_delete=false WHERE table_id=$1`, tableID)
 		exec(`UPDATE catalog_attributes SET allow_custom_create=false,allow_custom_update=false WHERE table_id=$1 AND logical_name='title'`, tableID)
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_quantity'`, role)
-		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('create','write')`, role)
-		exec(`DELETE FROM catalog_entity_keys WHERE id=$1`, aliasID)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('create','write','delete')`, role)
+		exec(`DELETE FROM catalog_entity_keys WHERE id IN ($1,$2,$3)`, aliasID, numericKey, mixedKey)
 		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('quantity','private_quantity')`, tableID)
 		exec(`DELETE FROM record_data.fixture_records WHERE title LIKE 'Integer fixture %' OR id IN ($1,$2,$3,$4,$5)`, second, third, fourth, keyed, upsert)
 		exec(`ALTER TABLE record_data.fixture_records DROP COLUMN quantity,DROP COLUMN private_quantity,DROP CONSTRAINT integer_fixture_title`)
@@ -337,6 +339,45 @@ func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 	patch(collection+"(title='Integer%20fixture%20outside')", "admin", `{"quantity":11}`, "create", 400)
 	patch(collection+"(title='Integer%20fixture%20outside')", "admin", `{"quantity":-11}`, "", 400)
 	request("GET", collection+"(title='Integer%20fixture%20outside')", "admin", "", 404, nil)
+	// Native typed alternate keys share the existing exact catalog resolver
+	// and write policy, including the newly configured integer bounds.
+	exec(`ALTER TABLE record_data.fixture_records ADD UNIQUE(quantity), ADD UNIQUE(title,quantity)`)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES
+	    ($1,$3,'integer_number','IntegerNumber',2),($2,$3,'integer_mixed','IntegerMixed',3)`, numericKey, mixedKey, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='quantity'`, numericKey, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,CASE logical_name WHEN 'title' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id=$2 AND logical_name IN ('title','quantity')`, mixedKey, tableID)
+	number := func(n string) string { return collection + "(quantity=" + n + ")" }
+	check(number("-2"), "reader", json.Number("-2"))
+	check(number("2147483647"), "reader", json.Number("2147483647")) // historical value
+	check(collection+"(quantity=2,title='Integer%20fixture%20smaller')", "reader", json.Number("2"))
+	request("GET", number("-2"), "unknown", "", 403, nil)
+	for _, bad := range []string{number("'-2'"), number("null"), number("true"), number("2147483648"), number("2.0"), collection + "(title=2)", collection + "(quantity=2,private_quantity=0)"} {
+		status := 400
+		if strings.Contains(bad, "private_quantity") {
+			status = 403
+		}
+		request("GET", bad, "reader", "", status, nil)
+	}
+	request("GET", number("5"), "reader", "", 404, nil)
+	patch(number("5"), "reader", `{"title":"Integer fixture numeric","quantity":"5"}`, "create", 400)
+	patch(number("5"), "reader", `{"title":"Integer fixture numeric","quantity":6}`, "create", 400)
+	patch(number("11"), "admin", `{"title":"Integer fixture numeric"}`, "create", 400)
+	patch(number("5"), "reader", `{"title":"Integer fixture numeric","quantity":5}`, "create", 204)
+	check(number("5"), "reader", json.Number("5"))
+	patch(number("5"), "reader", `{"title":"Integer fixture numeric overwrite"}`, "create", 412)
+	patch(number("5"), "reader", `{"quantity":6}`, "*", 400)
+	patch(number("5"), "reader", `{"title":"Integer fixture numeric renamed"}`, "*", 204)
+	patch(number("5"), "reader", `{"title":"Integer fixture numeric upsert","quantity":5}`, "", 204)
+	patch(number("5"), "reader", `{"title":"Integer fixture numeric upsert","quantity":6}`, "", 400)
+	patch(number("-5"), "reader", `{"title":"Integer fixture numeric created"}`, "", 204)
+	check(number("-5"), "reader", json.Number("-5"))
+	exec(`UPDATE catalog_record_routes SET allow_delete=true WHERE table_id=$1`, tableID)
+	request("DELETE", number("5"), "reader", "", 403, nil)
+	exec(`INSERT INTO role_grants VALUES($1,'fixture_records','delete','global')`, role)
+	request("DELETE", number("5"), "reader", "", 204, nil)
+	request("GET", number("5"), "reader", "", 404, nil)
+	request("DELETE", collection+"(title='Integer%20fixture%20numeric%20created',quantity=-5)", "reader", "", 204, nil)
+	request("GET", number("-5"), "reader", "", 404, nil)
 	// A wider physical type cannot be silently narrowed or written.
 	exec(`ALTER TABLE record_data.fixture_records ALTER COLUMN quantity TYPE bigint`)
 	request("GET", first+"?$select=quantity", "admin", "", 500, nil)

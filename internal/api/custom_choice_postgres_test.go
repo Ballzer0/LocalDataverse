@@ -30,6 +30,7 @@ func testCustomChoiceRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	const keyed = "28596acc-1c8f-441f-b1e6-c90233888955"
 	const upsert = "28596acc-1c8f-441f-b1e6-c90233888956"
 	const altKey = "28596acc-1c8f-441f-b1e6-c90233888957"
+	const mixedChoiceKey = "28596acc-1c8f-441f-b1e6-c90233888958"
 	path := func(id string) string { return collection + "(" + id + ")" }
 	first := path(firstID)
 	exec(`ALTER TABLE record_data.fixture_records ADD COLUMN local_choice integer DEFAULT 10,
@@ -39,7 +40,7 @@ func testCustomChoiceRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 		exec(`UPDATE catalog_attributes SET allow_custom_create=false,allow_custom_update=false WHERE table_id=$1 AND logical_name='title'`, tableID)
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='shared_choice'`, role)
 		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('create','write')`, role)
-		exec(`DELETE FROM catalog_entity_keys WHERE id=$1`, altKey)
+		exec(`DELETE FROM catalog_entity_keys WHERE id IN ($1,$2)`, altKey, mixedChoiceKey)
 		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('local_choice','shared_choice')`, tableID)
 		exec(`DELETE FROM catalog_choices WHERE id IN ($1,$2)`, local, global)
 		exec(`DELETE FROM record_data.fixture_records WHERE title LIKE 'Choice fixture %' OR id IN ($1,$2,$3,$4,$5)`, second, third, fourth, keyed, upsert)
@@ -255,10 +256,24 @@ func testCustomChoiceRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	patch(alias, "reader", `{"local_choice":2}`, "create", 204)
 	patch(alias, "reader", `{"local_choice":0,"shared_choice":200}`, "", 204)
 	check(alias, json.Number("0"), json.Number("200"))
+	exec(`ALTER TABLE record_data.fixture_records ADD UNIQUE(title,local_choice)`)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'choice_mixed','ChoiceMixed',2)`, mixedChoiceKey, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,CASE logical_name WHEN 'title' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id=$2 AND logical_name IN ('title','local_choice')`, mixedChoiceKey, tableID)
+	choiceAddress := collection + "(local_choice=0,title='Choice%20fixture%20typed')"
+	patch(choiceAddress, "reader", `{"shared_choice":100}`, "create", 204)
+	check(choiceAddress, json.Number("0"), json.Number("100"))
+	patch(choiceAddress, "reader", `{"shared_choice":200,"local_choice":0}`, "", 204)
+	check(choiceAddress, json.Number("0"), json.Number("200"))
+	patch(choiceAddress, "reader", `{"shared_choice":100,"local_choice":2}`, "", 400)
+	request("GET", collection+"(local_choice='0',title='Choice%20fixture%20typed')", "reader", "", 400, nil)
+	request("GET", collection+"(local_choice=999,title='Choice%20fixture%20typed')", "reader", "", 404, nil)
+	patch(collection+"(local_choice=999,title='Choice%20fixture%20invalid')", "admin", `{"shared_choice":100}`, "create", 400)
+	patch(collection+"(local_choice=999,title='Choice%20fixture%20invalid')", "admin", `{"shared_choice":100}`, "", 400)
 	// Retired choice values remain readable and queryable, but cannot be
 	// explicitly written again. Unrelated writes do not rewrite old values.
 	exec(`DELETE FROM catalog_choice_options WHERE choice_id=$1 AND value=2`, local)
 	check(path(keyed), json.Number("2"), nil)
+	check(collection+"(title='Choice%20fixture%20keyed',local_choice=2)", json.Number("2"), nil)
 	count("local_choice eq 2", "reader", 200, "2")
 	patch(path(keyed), "admin", `{"local_choice":2}`, "*", 400)
 	patch(path(keyed), "admin", `{"shared_choice":100}`, "*", 204)

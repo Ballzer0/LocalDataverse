@@ -10,8 +10,10 @@ import (
 func TestCustomReferencePath(t *testing.T) {
 	const id = "01234567-89ab-cdef-0123-456789abcdef"
 	guidSource := records.RecordReference{EntitySet: "fixtures", ID: id}
-	aliasSource := records.RecordReference{EntitySet: "fixtures", Alternate: records.AlternateKey{"code": "a')", "region": "north"}}
-	aliasChild := &records.RecordReference{Alternate: records.AlternateKey{"name": "D'Angelo, (nord)", "region": "north"}}
+	numericSource := records.RecordReference{EntitySet: "fixtures", Alternate: records.AlternateKey{"number": records.IntegerValue(-5)}}
+	numericChild := &records.RecordReference{Alternate: records.AlternateKey{"number": records.IntegerValue(0), "region": records.TextValue("north")}}
+	aliasSource := records.RecordReference{EntitySet: "fixtures", Alternate: records.AlternateKey{"code": records.TextValue("a')"), "region": records.TextValue("north")}}
+	aliasChild := &records.RecordReference{Alternate: records.AlternateKey{"name": records.TextValue("D'Angelo, (nord)"), "region": records.TextValue("north")}}
 	for _, tt := range []struct {
 		path   string
 		source records.RecordReference
@@ -20,6 +22,7 @@ func TestCustomReferencePath(t *testing.T) {
 		ok     bool
 	}{
 		{"fixtures(" + id + ")/parentAccount/$ref", guidSource, "parentAccount", nil, true},
+		{"fixtures(number=-5)/manyChildren(number=0,region='north')/$ref", numericSource, "manyChildren", numericChild, true},
 		{"fixtures(code='a'')',region='north')/parentAccount/$ref", aliasSource, "parentAccount", nil, true},
 		{"fixtures(code='a'')',region='north')/manyChildren(name='D''Angelo, (nord)',region='north')/$ref", aliasSource, "manyChildren", aliasChild, true},
 		{"fixtures(" + id + ")/manyChildren(" + id + ")/$ref", guidSource, "manyChildren", &records.RecordReference{ID: id}, true},
