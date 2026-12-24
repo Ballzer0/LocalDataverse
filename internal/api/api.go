@@ -160,7 +160,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "$batch" {
-		problem(w, 501, "Batch requests are not implemented.")
+		s.serveBatch(w, r)
 		return
 	}
 	key := ""

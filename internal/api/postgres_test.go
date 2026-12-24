@@ -2799,6 +2799,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if raw != "" || h.Get("ETag") != oldTag || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("invalid not-modified response: %v %q", h, raw)
 	}
+	testPostgresReadBatch(t, ctx, srv, fixtures, customRecordPath, customCollection, oldTag, role)
 	_, raw = retrieveIfChanged(publicProjection, "reader", `W/"foreign"`, 200)
 	if tagOf(raw) != oldTag {
 		t.Fatal("foreign version changed the current token")
