@@ -88,13 +88,25 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 }
 
 func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
-	rows, err := tx.Query(ctx, `SELECT logical_name,attribute_type,is_secured,is_primary_id FROM catalog_attributes
-		WHERE table_id=$1::uuid ORDER BY logical_name`, tableID)
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,
+        a.attribute_type <> 'Boolean' OR EXISTS (
+            SELECT 1 FROM catalog_record_routes r
+            JOIN pg_catalog.pg_namespace n ON n.nspname='record_data'
+            JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=r.relation_name
+            JOIN pg_catalog.pg_attribute col ON col.attrelid=c.oid
+            WHERE r.table_id=a.table_id AND col.attname=a.logical_name
+                AND col.atttypid='pg_catalog.bool'::regtype AND col.attnum>0 AND NOT col.attisdropped
+        )
+        FROM catalog_attributes a WHERE a.table_id=$1::uuid ORDER BY a.logical_name`, tableID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (c customColumn, e error) {
-		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary)
+		var physicalTypeMatches bool
+		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary, &physicalTypeMatches)
+		if e == nil && !physicalTypeMatches {
+			e = fmt.Errorf("custom Boolean attribute requires a physical boolean column")
+		}
 		return
 	})
 }
@@ -109,7 +121,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	if err != nil {
 		return records.RecordPage{}, err
 	}
-	names, projection, err := customProjection(p, entitySet, primary, columns, selected)
+	projected, projection, err := customProjection(p, entitySet, primary, columns, selected)
 	if err != nil {
 		return records.RecordPage{}, err
 	}
@@ -191,10 +203,15 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		return records.RecordPage{}, err
 	}
 	decode := func(r pgx.CollectableRow) (records.Record, error) {
-		values := make([]*string, len(names))
-		dest := make([]any, len(values))
-		for i := range values {
-			dest[i] = &values[i]
+		values := make([]*string, len(projected))
+		booleans := make([]*bool, len(projected))
+		dest := make([]any, len(projected))
+		for i, column := range projected {
+			if column.kind == "Boolean" {
+				dest[i] = &booleans[i]
+			} else {
+				dest[i] = &values[i]
+			}
 		}
 		var version string
 		if route.versioned {
@@ -206,11 +223,16 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		if route.versioned && !validCustomGUID(version) {
 			return records.Record{}, fmt.Errorf("invalid custom record version")
 		}
-		out := make(map[string]*string, len(names))
-		for i, name := range names {
-			out[name] = values[i]
+		out := make(map[string]*string, len(projected))
+		boolOut := make(map[string]*bool)
+		for i, column := range projected {
+			if column.kind == "Boolean" {
+				boolOut[column.name] = booleans[i]
+			} else {
+				out[column.name] = values[i]
+			}
 		}
-		return records.Record{Values: out, Version: version, VersionSufficient: version != "" && versionSufficient}, nil
+		return records.Record{Values: out, BooleanValues: boolOut, Version: version, VersionSufficient: version != "" && versionSufficient}, nil
 	}
 	var result []records.Record
 	if id != "" || alternate != nil {
@@ -397,9 +419,10 @@ func requireCustomVersion(ctx context.Context, tx pgx.Tx, route customRoute, id 
 	return nil
 }
 
-func customProjection(p security.Principal, entitySet, primary string, columns []customColumn, selected map[string]bool) ([]string, []string, error) {
+func customProjection(p security.Principal, entitySet, primary string, columns []customColumn, selected map[string]bool) ([]customColumn, []string, error) {
 	available := make(map[string]bool, len(columns))
-	var names, projection []string
+	var projected []customColumn
+	var projection []string
 	primaryFound := false
 	for _, c := range columns {
 		if !supportedCustomColumn(c) {
@@ -412,8 +435,12 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 			continue
 		}
 		if security.CanField(p, entitySet, c.name, "read", c.secured) {
-			names = append(names, c.name)
-			projection = append(projection, pgx.Identifier{c.name}.Sanitize()+"::text")
+			projected = append(projected, c)
+			expr := pgx.Identifier{c.name}.Sanitize()
+			if c.kind != "Boolean" {
+				expr += "::text"
+			}
+			projection = append(projection, expr)
 		}
 	}
 	if !primaryFound {
@@ -424,11 +451,11 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 			return nil, nil, records.ErrInvalidProjection
 		}
 	}
-	return names, projection, nil
+	return projected, projection, nil
 }
 
 func supportedCustomColumn(c customColumn) bool {
-	return recordIdentifier.MatchString(c.name) && (c.kind == "String" || c.kind == "Uniqueidentifier")
+	return recordIdentifier.MatchString(c.name) && (c.kind == "String" || c.kind == "Uniqueidentifier" || c.kind == "Boolean")
 }
 
 func (c customColumn) validPrimary() bool {

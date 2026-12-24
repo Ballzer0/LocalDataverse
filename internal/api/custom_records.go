@@ -235,8 +235,14 @@ func weakRecordETag(version string) string {
 	return `W/"` + version + `"`
 }
 
-func customRecordPayload(row records.Record) map[string]*string {
-	out := maps.Clone(row.Values)
+func customRecordPayload(row records.Record) map[string]any {
+	out := make(map[string]any, len(row.Values)+len(row.BooleanValues)+1)
+	for name, value := range row.Values {
+		out[name] = value
+	}
+	for name, value := range row.BooleanValues {
+		out[name] = value
+	}
 	if row.Version != "" {
 		tag := weakRecordETag(row.Version)
 		out["@odata.etag"] = &tag
@@ -244,8 +250,8 @@ func customRecordPayload(row records.Record) map[string]*string {
 	return out
 }
 
-func customRecordList(rows []records.Record) []map[string]*string {
-	out := make([]map[string]*string, 0, len(rows))
+func customRecordList(rows []records.Record) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, customRecordPayload(row))
 	}

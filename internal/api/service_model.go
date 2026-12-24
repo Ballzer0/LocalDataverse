@@ -36,9 +36,15 @@ func (s *server) customReadSets(ctx context.Context) ([]records.ReadSet, error) 
 }
 
 type csdlRecordProperty struct {
-	Name     string `xml:"Name,attr"`
-	Type     string `xml:"Type,attr"`
-	Nullable string `xml:"Nullable,attr,omitempty"`
+	Name        string                   `xml:"Name,attr"`
+	Type        string                   `xml:"Type,attr"`
+	Nullable    string                   `xml:"Nullable,attr,omitempty"`
+	Annotations []csdlPropertyAnnotation `xml:"Annotation"`
+}
+
+type csdlPropertyAnnotation struct {
+	Term       string `xml:"Term,attr"`
+	EnumMember string `xml:"EnumMember,attr"`
 }
 
 type csdlNavigationProperty struct {
@@ -104,6 +110,9 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 				d.Type = "Edm.String"
 			case "Uniqueidentifier":
 				d.Type = "Edm.Guid"
+			case "Boolean":
+				d.Type = "Edm.Boolean"
+				d.Annotations = []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}
 			default:
 				return "", fmt.Errorf("unsupported record model property kind")
 			}

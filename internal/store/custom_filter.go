@@ -109,6 +109,12 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 		case match.Kind == records.StringLiteral && c.kind == "String":
 			*args = append(*args, match.Value)
 			return "lower(" + column + ")" + op + "lower(" + placeholder + "::text)", nil
+		case match.Kind == records.BooleanLiteral && c.kind == "Boolean":
+			if match.Value != "true" && match.Value != "false" {
+				return "", records.ErrInvalidFilter
+			}
+			*args = append(*args, match.Value == "true")
+			return column + op + placeholder + "::boolean", nil
 		case match.Kind == records.GUIDLiteral && c.kind == "Uniqueidentifier":
 			*args = append(*args, match.Value)
 			return column + op + placeholder + "::uuid", nil

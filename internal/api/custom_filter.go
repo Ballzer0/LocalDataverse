@@ -13,7 +13,7 @@ const maxCustomFilterNesting = 8
 // delimiter separately. Doubled quotes represent one quote in an OData string.
 var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
 
-var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne) +('(?:[^']|'')*'|null|[0-9a-fA-F-]+)(?:$|[ )])`)
+var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne) +('(?:[^']|'')*'|null|true|false|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
 	rest      string
@@ -127,6 +127,8 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 	}
 	value := p.rest[m[6]:m[7]]
 	switch {
+	case value == "true" || value == "false":
+		f.Kind, f.Value = records.BooleanLiteral, value
 	case value == "null":
 		f.Kind = records.NullLiteral
 	case guid.MatchString(value):

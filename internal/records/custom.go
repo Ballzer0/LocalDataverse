@@ -88,6 +88,7 @@ const (
 	StringLiteral LiteralKind = iota + 1
 	GUIDLiteral
 	NullLiteral
+	BooleanLiteral
 )
 
 type ComparisonFilter struct {
@@ -98,8 +99,10 @@ type ComparisonFilter struct {
 // Record exposes authorized values and an optional opaque row version.
 // The transport chooses how to render the version; it is not a property.
 type Record struct {
-	Values  map[string]*string
-	Version string
+	Values map[string]*string
+	// BooleanValues contains authorized native Boolean properties, including explicit nulls.
+	BooleanValues map[string]*bool
+	Version       string
 	// VersionSufficient is false unless the row version can validate the
 	// selected representation independently of secured-field grants.
 	VersionSufficient bool

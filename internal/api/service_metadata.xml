@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx"><edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Capabilities.V1.xml">
   <edmx:Include Namespace="Org.OData.Capabilities.V1" Alias="Capabilities"/>
+</edmx:Reference><edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.xml">
+  <edmx:Include Namespace="Org.OData.Core.V1" Alias="Core"/>
 </edmx:Reference><edmx:DataServices>
 <Schema Namespace="Microsoft.Dynamics.CRM" xmlns="http://docs.oasis-open.org/odata/ns/edm">
 <EntityType Name="account"><Key><PropertyRef Name="accountid"/></Key><Property Name="accountid" Type="Edm.Guid" Nullable="false"/><Property Name="name" Type="Edm.String" Nullable="false"/><Property Name="secret" Type="Edm.String"/></EntityType>
@@ -95,6 +97,7 @@
   <Member Name="OrganizationOwned" Value="8"/>
 </EnumType>
 <EnumType Name="AttributeTypeCode">
+  <Member Name="Boolean" Value="0"/>
   <Member Name="Customer" Value="1"/>
   <Member Name="Lookup" Value="6"/>
   <Member Name="Owner" Value="9"/>

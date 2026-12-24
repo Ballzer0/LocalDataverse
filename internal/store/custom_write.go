@@ -214,7 +214,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	out := make([]customWriteField, 0, len(changes))
 	for _, field := range fields {
 		c, ok := byName[field]
-		if !ok || c.primary || c.name == route.primary || !supportedCustomColumn(c.customColumn) {
+		if !ok || c.primary || c.name == route.primary || !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier") {
 			return nil, records.ErrInvalidUpdate
 		}
 		if !security.CanField(p, entitySet, c.name, op, c.secured) {

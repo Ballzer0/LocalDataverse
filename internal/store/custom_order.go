@@ -49,6 +49,9 @@ func authorizeCustomOrder(p security.Principal, entitySet, primary string, colum
 			cast := "::text"
 			if c.kind == "Uniqueidentifier" {
 				cast = "::uuid"
+			} else if c.kind == "Boolean" {
+				// Cursor anchors are read as text; explicitly bind text before converting.
+				cast = "::text::boolean"
 			}
 			out.terms = append(out.terms, customSortTerm{column: pgx.Identifier{customRecordSource, c.name}.Sanitize(), cast: cast, desc: requested.Desc})
 			found = true
