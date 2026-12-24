@@ -137,6 +137,21 @@ func testCustomChoiceRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	count("local_choice ne 10", "reader", 200, "3")
 	count("local_choice eq null", "reader", 200, "1")
 	count("local_choice eq 999", "reader", 200, "0")
+	for _, tc := range []struct{ filter, want string }{
+		{"local_choice gt 2", "1"}, {"local_choice ge 2", "2"},
+		{"local_choice lt 2", "1"}, {"local_choice le 2", "2"},
+		{"local_choice gt null", "0"}, {"local_choice ge null", "1"},
+		{"local_choice lt null", "0"}, {"local_choice le null", "1"},
+		{"not (local_choice gt 2)", "3"},
+		{"not (local_choice ge null)", "3"},
+		// Numeric thresholds need not be members of the choice definition.
+		{"local_choice gt 1 and local_choice lt 9", "1"},
+	} {
+		count(tc.filter, "reader", 200, tc.want)
+	}
+	count("local_choice gt 'Alpha'", "reader", 400, "")
+	count("local_choice le false", "reader", 400, "")
+	count("local_choice ge 0 or shared_choice gt null", "reader", 403, "")
 	count("local_choice eq 'Alpha'", "reader", 400, "")
 	count("local_choice eq true", "reader", 400, "")
 	count("local_choice eq 10 or shared_choice eq 100", "reader", 403, "")
@@ -156,15 +171,43 @@ func testCustomChoiceRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	}
 	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','shared_choice','read')`, role)
 	count("shared_choice eq 100", "reader", 200, "2")
-	_, raw = request("GET", collection+"?$select=id&$orderby=shared_choice", "reader", "", 200, nil, "odata.maxpagesize=1")
-	var page struct {
-		Next string `json:"@odata.nextLink"`
-	}
-	if err := json.Unmarshal([]byte(raw), &page); err != nil || page.Next == "" {
-		t.Fatalf("missing continuation: %s", raw)
+	count("shared_choice ge 100", "reader", 200, "3")
+	// Check both range-filter and sort-only continuation permission revocation.
+	var continuations []string
+	for _, query := range []string{
+		"$filter=" + url.QueryEscape("shared_choice ge 100") + "&$orderby=local_choice",
+		"$orderby=shared_choice",
+	} {
+		_, raw = request("GET", collection+"?$select=id&"+query+"&$count=true", "reader", "", 200, nil, "odata.maxpagesize=1")
+		var page struct {
+			Value []map[string]any
+			Next  string `json:"@odata.nextLink"`
+			Count int    `json:"@odata.count"`
+		}
+		if err := json.Unmarshal([]byte(raw), &page); err != nil || page.Next == "" || len(page.Value) != 1 || len(page.Value[0]) != 1 {
+			t.Fatalf("missing or malformed continuation: %s", raw)
+		}
+		continuations = append(continuations, page.Next)
+		if strings.HasPrefix(query, "$filter=") {
+			ids := []string{third, second, firstID}
+			for i, id := range ids {
+				if len(page.Value) != 1 || len(page.Value[0]) != 1 || page.Value[0]["id"] != id || page.Count != len(ids) || (page.Next == "") != (i == len(ids)-1) {
+					t.Fatalf("range pagination: %#v", page)
+				}
+				if page.Next != "" {
+					_, raw = request("GET", page.Next, "reader", "", 200, nil, "odata.maxpagesize=1")
+					page.Value, page.Next, page.Count = nil, "", 0
+					if err := json.Unmarshal([]byte(raw), &page); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
 	}
 	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='shared_choice'`, role)
-	request("GET", page.Next, "reader", "", 403, nil, "odata.maxpagesize=1")
+	for _, next := range continuations {
+		request("GET", next, "reader", "", 403, nil, "odata.maxpagesize=1")
+	}
 
 	patch := func(address, token, body, condition string, status int) {
 		t.Helper()

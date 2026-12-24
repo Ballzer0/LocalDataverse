@@ -14,7 +14,7 @@ const maxCustomFilterNesting = 8
 // delimiter separately. Doubled quotes represent one quote in an OData string.
 var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
 
-var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne) +('(?:[^']|'')*'|null|true|false|[+-]?[0-9]+|[0-9a-fA-F-]+)(?:$|[ )])`)
+var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[+-]?[0-9]+|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
 	rest      string
@@ -122,9 +122,22 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 		return nil
 	}
 	f := records.ComparisonFilter{Field: p.rest[m[2]:m[3]]}
-	op := records.FilterEqual
-	if p.rest[m[4]:m[5]] == "ne" {
+	var op records.FilterOperator
+	switch p.rest[m[4]:m[5]] {
+	case "eq":
+		op = records.FilterEqual
+	case "ne":
 		op = records.FilterNotEqual
+	case "gt":
+		op = records.FilterGreaterThan
+	case "ge":
+		op = records.FilterGreaterOrEqual
+	case "lt":
+		op = records.FilterLessThan
+	case "le":
+		op = records.FilterLessOrEqual
+	default:
+		return nil
 	}
 	value := p.rest[m[6]:m[7]]
 	switch {

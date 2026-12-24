@@ -20,7 +20,9 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 		}
 		remaining--
 		switch node.Op {
-		case records.FilterEqual, records.FilterNotEqual, records.FilterContains, records.FilterStartsWith, records.FilterEndsWith:
+		case records.FilterEqual, records.FilterNotEqual,
+			records.FilterGreaterThan, records.FilterGreaterOrEqual, records.FilterLessThan, records.FilterLessOrEqual,
+			records.FilterContains, records.FilterStartsWith, records.FilterEndsWith:
 			if node.Left != nil || node.Right != nil {
 				return "", records.ErrInvalidFilter
 			}
@@ -37,7 +39,7 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 			}
 			sql, err := customComparisonSQL(p, entitySet, columns, node.Comparison, op, &args)
 			if err == nil && negate {
-				sql = "NOT (" + sql + ")" // A null string remains unknown.
+				sql = "NOT (" + sql + ")" // String functions retain unknown; range predicates are two-valued.
 			}
 			return sql, err
 		case records.FilterNot:
@@ -95,6 +97,13 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 				return "right(" + text + ",char_length(" + needle + "))=" + needle, nil
 			}
 		}
+		switch kind {
+		case records.FilterGreaterThan, records.FilterGreaterOrEqual, records.FilterLessThan, records.FilterLessOrEqual:
+			return numericRangeSQL(c, match, kind, column, placeholder, args)
+		case records.FilterEqual, records.FilterNotEqual:
+		default:
+			return "", records.ErrInvalidFilter
+		}
 		neq := kind == records.FilterNotEqual
 		op := "="
 		if neq {
@@ -130,4 +139,42 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 		break
 	}
 	return "", records.ErrInvalidFilter
+}
+
+// numericRangeSQL implements the OData 4.0 relational truth table for the
+// supported Int32 property types. A null compared to a numeric literal is
+// false, not SQL unknown; inclusive comparisons to null match only null.
+// This distinction is observable under logical negation.
+func numericRangeSQL(c customColumn, match records.ComparisonFilter, kind records.FilterOperator, column, placeholder string, args *[]any) (string, error) {
+	if c.kind != "Integer" && c.kind != "Picklist" {
+		return "", records.ErrInvalidFilter
+	}
+	var op string
+	switch kind {
+	case records.FilterGreaterThan:
+		op = ">"
+	case records.FilterGreaterOrEqual:
+		op = ">="
+	case records.FilterLessThan:
+		op = "<"
+	case records.FilterLessOrEqual:
+		op = "<="
+	default:
+		return "", records.ErrInvalidFilter
+	}
+	if match.Kind == records.NullLiteral {
+		if kind == records.FilterGreaterOrEqual || kind == records.FilterLessOrEqual {
+			return column + " IS NULL", nil
+		}
+		return "FALSE", nil
+	}
+	if match.Kind != records.IntegerLiteral {
+		return "", records.ErrInvalidFilter
+	}
+	parsed, err := strconv.ParseInt(match.Value, 10, 32)
+	if err != nil {
+		return "", records.ErrInvalidFilter
+	}
+	*args = append(*args, int32(parsed))
+	return "(" + column + " IS NOT NULL AND " + column + op + placeholder + "::integer)", nil
 }

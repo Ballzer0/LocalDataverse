@@ -123,6 +123,25 @@ func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 	count("quantity ne 10", "reader", 200, "3")
 	count("quantity eq null", "reader", 200, "1")
 	count("not (quantity eq -2)", "reader", 200, "3")
+	// Compare the complete nullable truth table, not only positive rows.
+	for _, tc := range []struct{ filter, want string }{
+		{"quantity gt 2", "1"}, {"quantity ge 2", "2"},
+		{"quantity lt 2", "1"}, {"quantity le 2", "2"},
+		{"quantity gt null", "0"}, {"quantity ge null", "1"},
+		{"quantity lt null", "0"}, {"quantity le null", "1"},
+		{"not (quantity gt 2)", "3"}, {"not (quantity le 2)", "2"},
+		{"not (quantity lt null)", "4"}, {"not (quantity ge null)", "3"},
+		{"quantity ge -2147483648 and quantity le 2147483647", "3"},
+		{"not (quantity gt 2 or quantity lt 0)", "2"},
+		{"quantity gt 0 and (quantity lt 10 or quantity eq 10)", "2"},
+	} {
+		count(tc.filter, "reader", 200, tc.want)
+	}
+	for _, filter := range []string{"quantity gt '2'", "quantity ge true", "title lt 'z'", "title le null", "id gt null", "quantity gt 2147483648", "quantity le 1.0"} {
+		count(filter, "reader", 400, "")
+	}
+	count("quantity gt 0 or private_quantity gt null", "reader", 403, "")
+	count("not (private_quantity ge 0)", "reader", 403, "")
 	for _, filter := range []string{"quantity eq '10'", "quantity eq true", "title eq 10", "quantity eq 2147483648", "quantity eq -2147483649", "quantity eq 1e1", "quantity eq 1.0", "contains(quantity,'1')"} {
 		count(filter, "reader", 400, "")
 	}
@@ -130,6 +149,8 @@ func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 	request("GET", collection+"?$select=id&$orderby=private_quantity", "reader", "", 403, nil)
 	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','private_quantity','read')`, role)
 	count("private_quantity eq -2147483648", "reader", 200, "1")
+	count("private_quantity ge -2147483648", "reader", 200, "3")
+	count("private_quantity gt 0", "reader", 200, "1")
 	for _, order := range []struct {
 		query string
 		ids   []string
@@ -148,15 +169,42 @@ func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 			next = page.Next
 		}
 	}
-	_, raw = request("GET", collection+"?$select=id&$orderby=private_quantity", "reader", "", 200, nil, "odata.maxpagesize=1")
-	var page struct {
-		Next string `json:"@odata.nextLink"`
-	}
-	if err := json.Unmarshal([]byte(raw), &page); err != nil || page.Next == "" {
-		t.Fatalf("missing continuation: %s", raw)
+	// Check both range-filter and sort-only continuation permission revocation.
+	var continuations []string
+	for _, query := range []string{
+		"$filter=" + url.QueryEscape("private_quantity ge -2147483648") + "&$orderby=quantity",
+		"$orderby=private_quantity",
+	} {
+		_, raw = request("GET", collection+"?$select=id&"+query+"&$count=true", "reader", "", 200, nil, "odata.maxpagesize=1")
+		var page struct {
+			Value []map[string]any
+			Next  string `json:"@odata.nextLink"`
+			Count int    `json:"@odata.count"`
+		}
+		if err := json.Unmarshal([]byte(raw), &page); err != nil || page.Next == "" || len(page.Value) != 1 || len(page.Value[0]) != 1 {
+			t.Fatalf("missing or malformed continuation: %s", raw)
+		}
+		continuations = append(continuations, page.Next)
+		if strings.HasPrefix(query, "$filter=") {
+			ids := []string{second, third, firstID}
+			for i, id := range ids {
+				if len(page.Value) != 1 || len(page.Value[0]) != 1 || page.Value[0]["id"] != id || page.Count != len(ids) || (page.Next == "") != (i == len(ids)-1) {
+					t.Fatalf("range pagination: %#v", page)
+				}
+				if page.Next != "" {
+					_, raw = request("GET", page.Next, "reader", "", 200, nil, "odata.maxpagesize=1")
+					page.Value, page.Next, page.Count = nil, "", 0
+					if err := json.Unmarshal([]byte(raw), &page); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
 	}
 	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_quantity'`, role)
-	request("GET", page.Next, "reader", "", 403, nil, "odata.maxpagesize=1")
+	for _, next := range continuations {
+		request("GET", next, "reader", "", 403, nil, "odata.maxpagesize=1")
+	}
 
 	// The migration permits but does not turn on either write operation.
 	patch := func(address, token, body, condition string, status int) {

@@ -21,6 +21,13 @@ func TestCustomFilterLimitsAndSyntax(t *testing.T) {
 		{"active eq 1", true}, // type compatibility is resolved against the catalog
 		{"amount eq -2147483648", true},
 		{"amount eq 2147483647", true},
+		{"amount ge -2147483648 and amount le +2147483647", true},
+		{"not (amount gt 10 or amount lt null)", true},
+		{"amount gt 2147483648", false},
+		{"amount le 1.2", false},
+		{"amount ge 2e2", false},
+		{"amount ge 3;DROP TABLE accounts", false},
+		{"amount gt 1or amount lt 2", false},
 		{"amount eq 2147483648", false},
 		{"amount eq 1.0", false},
 		{"amount eq 1e2", false},
