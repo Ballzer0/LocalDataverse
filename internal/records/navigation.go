@@ -62,3 +62,18 @@ type CustomReferenceWriter interface {
 type CustomCollectionReferenceWriter interface {
 	ChangeCustomCollectionReference(ctx context.Context, p security.Principal, source RecordReference, navigation string, target RecordReference, remove bool) error
 }
+
+// CollectionReferenceChange is a validated association or targeted removal.
+// A change set shares one transaction: either every change commits or none do.
+type CollectionReferenceChange struct {
+	Source     RecordReference
+	Navigation string
+	Target     RecordReference
+	Remove     bool
+}
+
+type CollectionReferenceChangesetWriter interface {
+	// On failure, index identifies the failing operation (or -1 for a
+	// transaction-level failure). No successful prefix may be committed.
+	ChangeCustomCollectionReferences(ctx context.Context, p security.Principal, changes []CollectionReferenceChange) (index int, err error)
+}

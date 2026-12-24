@@ -13,26 +13,46 @@ import (
 
 var _ records.CustomCollectionReferenceWriter = (*Store)(nil)
 
+var _ records.CollectionReferenceChangesetWriter = (*Store)(nil)
+
 func (s *Store) ChangeCustomCollectionReference(ctx context.Context, p security.Principal, source records.RecordReference, navigation string, target records.RecordReference, remove bool) error {
-	if source.EntitySet == "" || !validReferenceIdentity(source) ||
-		!validReferenceIdentity(target) || (!remove && target.EntitySet == "") {
-		return records.ErrInvalidUpdate
+	_, err := s.ChangeCustomCollectionReferences(ctx, p, []records.CollectionReferenceChange{{Source: source, Navigation: navigation, Target: target, Remove: remove}})
+	return err
+}
+
+func (s *Store) ChangeCustomCollectionReferences(ctx context.Context, p security.Principal, changes []records.CollectionReferenceChange) (int, error) {
+	if len(changes) == 0 || len(changes) > 1000 {
+		return -1, records.ErrInvalidUpdate
+	}
+	for i, c := range changes {
+		if c.Source.EntitySet == "" || !validReferenceIdentity(c.Source) ||
+			!validReferenceIdentity(c.Target) || (!c.Remove && c.Target.EntitySet == "") {
+			return i, records.ErrInvalidUpdate
+		}
 	}
 	for attempt := 0; ; attempt++ {
-		err := s.changeCustomCollectionReference(ctx, p, source, navigation, target, remove)
+		index, err := s.changeCustomCollectionReferences(ctx, p, changes)
 		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
-			return err
+			return index, err
 		}
 	}
 }
 
-func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.Principal, source records.RecordReference, navigation string, target records.RecordReference, remove bool) error {
+func (s *Store) changeCustomCollectionReferences(ctx context.Context, p security.Principal, changes []records.CollectionReferenceChange) (int, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
-		return err
+		return -1, err
 	}
 	defer tx.Rollback(ctx)
+	for i, c := range changes {
+		if err := changeCustomCollectionReference(ctx, tx, p, c.Source, c.Navigation, c.Target, c.Remove); err != nil {
+			return i, err
+		}
+	}
+	return -1, tx.Commit(ctx)
+}
 
+func changeCustomCollectionReference(ctx context.Context, tx pgx.Tx, p security.Principal, source records.RecordReference, navigation string, target records.RecordReference, remove bool) error {
 	parent, err := loadCustomRoute(ctx, tx, p, source.EntitySet, "read")
 	if err != nil {
 		return err
@@ -51,7 +71,7 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 		if err := changeManyToManyReference(ctx, tx, p, source, parent, lookup, target, remove); err != nil {
 			return err
 		}
-		return tx.Commit(ctx)
+		return nil
 	}
 	child, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "write")
 	if err != nil {
@@ -117,5 +137,5 @@ func (s *Store) changeCustomCollectionReference(ctx context.Context, p security.
 	if err := updateCustomFields(ctx, tx, child, targetID, []customWriteField{field}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return nil
 }

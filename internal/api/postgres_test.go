@@ -4094,6 +4094,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("DELETE", aliasParentRemoval, "reader", "", 404)
 	refWrite("DELETE", aliasManyChildRemoval, "reader", "", 404)
 	countEdges(3)
+	testPostgresReferenceChangesets(t, ctx, srv, fixtures, role, routeTableID,
+		newParents+"/$ref", refBody(navRecordID),
+		base+targetKey(replacementParent)+"/manyChildren/$ref", newChildBody,
+		newParentRemoval, base+targetKey(replacementParent)+"/manyChildren("+newChildID+")/$ref",
+		refBody(missingTarget), countEdges)
 	// Concurrent opposite-direction additions of the same pair are
 	// idempotent and cannot create duplicate edges.
 	edgeStart := make(chan struct{})

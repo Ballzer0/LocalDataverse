@@ -12,10 +12,12 @@ import (
 	"net/textproto"
 	"regexp"
 	"strings"
+
+	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
 
-// Batch is deliberately read-only until changesets have a shared transaction
-// boundary. Every inner request goes through the normal authenticated router.
+// Independent reads use the normal authenticated router. Collection-reference
+// changesets use an explicit shared store transaction.
 const (
 	batchRequestLimit      = 4 << 20
 	batchResponseLimit     = 16 << 20
@@ -26,11 +28,11 @@ const (
 
 var batchURIScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
 
-var errBatchUnsupported = errors.New("Only independent GET operations are implemented in batch requests.")
+var errBatchUnsupported = errors.New("Unsupported batch operation or changeset shape.")
 var errBatchSize = errors.New("Batch size limit exceeded.")
 var errBatchInvalid = errors.New("Invalid multipart batch request.")
 
-func (s *server) serveBatch(w http.ResponseWriter, r *http.Request) {
+func (s *server) serveBatch(w http.ResponseWriter, r *http.Request, p security.Principal) {
 	if r.Method != http.MethodPost {
 		unsupported(w, "POST")
 		return
@@ -47,7 +49,7 @@ func (s *server) serveBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		continueOnError = true
 	}
-	requests, err := parseBatch(w, r)
+	requests, changeset, err := parseBatch(w, r)
 	if err != nil {
 		switch {
 		case errors.Is(err, errBatchUnsupported):
@@ -57,6 +59,11 @@ func (s *server) serveBatch(w http.ResponseWriter, r *http.Request) {
 		default:
 			problem(w, 400, errBatchInvalid.Error())
 		}
+		return
+	}
+
+	if changeset != nil {
+		s.serveReferenceChangeset(w, r, p, changeset, continueOnError)
 		return
 	}
 
@@ -108,72 +115,86 @@ func (s *server) serveBatch(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(output.buf.Bytes())
 }
 
-func parseBatch(w http.ResponseWriter, outer *http.Request) ([]*http.Request, error) {
+func parseBatch(w http.ResponseWriter, outer *http.Request) ([]*http.Request, []changesetOperation, error) {
 	if len(outer.Header.Values("Content-Type")) != 1 {
-		return nil, errBatchInvalid
+		return nil, nil, errBatchInvalid
 	}
 	media, params, err := mime.ParseMediaType(outer.Header.Get("Content-Type"))
 	if err != nil || media != "multipart/mixed" || len(params) != 1 || params["boundary"] == "" {
-		return nil, errBatchInvalid
+		return nil, nil, errBatchInvalid
 	}
 	// Reuse the standard library's MIME boundary validation, including length.
 	if err := multipart.NewWriter(io.Discard).SetBoundary(params["boundary"]); err != nil {
-		return nil, errBatchInvalid
+		return nil, nil, errBatchInvalid
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, outer.Body, batchRequestLimit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			return nil, errBatchSize
+			return nil, nil, errBatchSize
 		}
-		return nil, errBatchInvalid
+		return nil, nil, errBatchInvalid
 	}
 	reader := multipart.NewReader(bytes.NewReader(raw), params["boundary"])
 	var requests []*http.Request
+	var changeset []changesetOperation
 	for {
 		part, err := reader.NextRawPart()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, errBatchInvalid
+			return nil, nil, errBatchInvalid
 		}
 		if len(requests) >= batchOperationLimit {
-			return nil, errBatchSize
+			return nil, nil, errBatchSize
 		}
 		media, _, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
 		if err != nil || len(part.Header.Values("Content-Type")) != 1 {
-			return nil, errBatchInvalid
+			return nil, nil, errBatchInvalid
 		}
 		if media == "multipart/mixed" {
-			return nil, errBatchUnsupported
+			if changeset != nil || len(requests) != 0 {
+				return nil, nil, errBatchUnsupported
+			}
+			changeset, err = parseReferenceChangeset(outer, part)
+			if err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		if changeset != nil {
+			return nil, nil, errBatchUnsupported
 		}
 		if media != "application/http" || len(part.Header.Values("Content-Transfer-Encoding")) != 1 ||
 			!strings.EqualFold(part.Header.Get("Content-Transfer-Encoding"), "binary") {
-			return nil, errBatchInvalid
+			return nil, nil, errBatchInvalid
 		}
 		for name := range part.Header {
 			if name != "Content-Type" && name != "Content-Transfer-Encoding" {
-				return nil, errBatchInvalid
+				return nil, nil, errBatchInvalid
 			}
 		}
 		body, err := io.ReadAll(part)
 		if err != nil {
-			return nil, errBatchInvalid
+			return nil, nil, errBatchInvalid
 		}
-		inner, err := parseBatchGET(outer, body)
+		inner, err := parseBatchOperation(outer, body, false)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		requests = append(requests, inner)
 	}
-	if len(requests) == 0 {
-		return nil, errBatchInvalid
+	if changeset != nil {
+		return nil, changeset, nil
 	}
-	return requests, nil
+	if len(requests) == 0 {
+		return nil, nil, errBatchInvalid
+	}
+	return requests, nil, nil
 }
 
-func parseBatchGET(outer *http.Request, body []byte) (*http.Request, error) {
+func parseBatchOperation(outer *http.Request, body []byte, mutation bool) (*http.Request, error) {
 	line, headers, found := bytes.Cut(body, []byte("\r\n"))
 	if !found {
 		return nil, errBatchInvalid
@@ -182,7 +203,7 @@ func parseBatchGET(outer *http.Request, body []byte) (*http.Request, error) {
 	if target == "" || version != "HTTP/1.1" {
 		return nil, errBatchInvalid
 	}
-	if method != http.MethodGet {
+	if (!mutation && method != http.MethodGet) || (mutation && method != http.MethodPost && method != http.MethodDelete) {
 		return nil, errBatchUnsupported
 	}
 	if len(target) > batchURLLimit {
@@ -220,17 +241,31 @@ func parseBatchGET(outer *http.Request, body []byte) (*http.Request, error) {
 			return nil, errBatchInvalid
 		}
 	}
-	reader := bufio.NewReader(io.MultiReader(strings.NewReader("GET "+target+" HTTP/1.1\r\n"), bytes.NewReader(headers)))
+	reader := bufio.NewReader(io.MultiReader(strings.NewReader(method+" "+target+" HTTP/1.1\r\n"), bytes.NewReader(headers)))
 	inner, err := http.ReadRequest(reader)
 	if err != nil {
 		return nil, errBatchInvalid
 	}
 	defer inner.Body.Close()
-	if inner.ContentLength != 0 || len(inner.TransferEncoding) != 0 || len(inner.Trailer) != 0 {
+	if len(inner.TransferEncoding) != 0 || len(inner.Trailer) != 0 {
 		return nil, errBatchInvalid
 	}
-	// No trailing payload or second HTTP request inside one MIME part.
-	if _, err := reader.ReadByte(); err != io.EOF {
+	// MIME framing carries the payload even when the inner HTTP message
+	// omits Content-Length (as in Dataverse examples).
+	payload, err := io.ReadAll(inner.Body)
+	if err != nil {
+		return nil, errBatchInvalid
+	}
+	trailing, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, errBatchInvalid
+	}
+	if method == http.MethodPost && len(wireHeader.Values("Content-Length")) == 0 {
+		payload = trailing
+	} else if len(trailing) != 0 {
+		return nil, errBatchInvalid
+	}
+	if method != http.MethodPost && len(payload) != 0 {
 		return nil, errBatchInvalid
 	}
 	if inner.URL.IsAbs() {
@@ -258,7 +293,9 @@ func parseBatchGET(outer *http.Request, body []byte) (*http.Request, error) {
 	inner.URL.Scheme, inner.URL.Host = "", ""
 	inner.Host = outer.Host
 	inner.RequestURI = inner.URL.RequestURI()
-	inner.Body = http.NoBody
+	inner.Body = io.NopCloser(bytes.NewReader(payload))
+	inner.ContentLength = int64(len(payload))
+	inner.TLS = outer.TLS
 	return inner.WithContext(outer.Context()), nil
 }
 

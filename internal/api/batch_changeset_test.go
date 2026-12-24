@@ -1,0 +1,147 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"strings"
+	"testing"
+)
+
+func changesetBody(t *testing.T, ops ...string) (string, string) {
+	t.Helper()
+	var out bytes.Buffer
+	outer := multipart.NewWriter(&out)
+	var inner bytes.Buffer
+	nested := multipart.NewWriter(&inner)
+	for i, op := range ops {
+		p, err := nested.CreatePart(changesetResponseHeader(fmt.Sprint(i + 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(p, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nested.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := outer.CreatePart(textproto.MIMEHeader{"Content-Type": {mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": nested.Boundary()})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Write(inner.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := outer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": outer.Boundary()}), out.String()
+}
+
+func changePost(path, body string) string {
+	return "POST " + path + " HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + body
+}
+
+func changeDelete(path string) string { return "DELETE " + path + " HTTP/1.1\r\n\r\n" }
+
+type changesetResult struct {
+	id     string
+	status int
+	body   string
+}
+
+func readChangesetResults(t *testing.T, resp *http.Response) (bool, []changesetResult) {
+	t.Helper()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("%d: %s", resp.StatusCode, b)
+	}
+	_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer := multipart.NewReader(resp.Body, params["boundary"])
+	first, err := outer.NextRawPart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(p *multipart.Part) changesetResult {
+		t.Helper()
+		if p.Header.Get("Content-Type") != "application/http" {
+			t.Fatal(p.Header)
+		}
+		res, err := http.ReadResponse(bufio.NewReader(p), &http.Request{Method: "POST"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changesetResult{p.Header.Get("Content-ID"), res.StatusCode, string(b)}
+	}
+	media, params, err := mime.ParseMediaType(first.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var results []changesetResult
+	success := media == "multipart/mixed"
+	if success {
+		nested := multipart.NewReader(first, params["boundary"])
+		for {
+			p, err := nested.NextRawPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			results = append(results, read(p))
+		}
+	} else {
+		results = append(results, read(first))
+	}
+	if p, err := outer.NextRawPart(); err != io.EOF {
+		t.Fatalf("extra batch part %v %v", p, err)
+	}
+	return success, results
+}
+
+func TestChangesetPreflight(t *testing.T) {
+	h := New(testVerifier{}, &testStore{}, nil)
+	post := changePost("customs("+rowID+")/links/$ref", `{"@odata.id":"http://example.com`+apiPath+`targets(`+otherID+`)" }`)
+	for _, tc := range []struct {
+		name, op string
+		want     int
+	}{
+		{"unsupported GET", batchGET("WhoAmI"), 501},
+		{"unsupported write", changePost("accounts", `{"name":"invalid"}`), 501},
+		{"single valued deletion", changeDelete("customs(" + rowID + ")/link/$ref"), 501},
+		{"authorization override", strings.Replace(post, "Content-Type:", "Authorization: Bearer admin\r\nContent-Type:", 1), 400},
+		{"foreign target", strings.Replace(post, "example.com", "outside.example", 1), 400},
+		{"invalid payload", post + "\r\n" + batchGET("WhoAmI"), 400},
+		{"content ID substitution", strings.Replace(post, "http://example.com"+apiPath+"targets("+otherID+")", "$1", 1), 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			media, body := changesetBody(t, post, tc.op)
+			w := batchRequest(h, "reader", "", media, body)
+			if w.Code != tc.want {
+				t.Fatalf("got %d want %d: %s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+	media, body := changesetBody(t, post, post)
+	if w := batchRequest(h, "reader", "", media, strings.Replace(body, "Content-Id: 2", "Content-Id: 1", 1)); w.Code != 400 {
+		t.Fatalf("duplicate content ID: %d %s", w.Code, w.Body.String())
+	}
+	if w := batchRequest(h, "reader", "", media, body); w.Code != 501 {
+		t.Fatalf("backend missing transactional capability: %d %s", w.Code, w.Body.String())
+	}
+}

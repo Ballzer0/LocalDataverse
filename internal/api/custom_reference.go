@@ -53,57 +53,9 @@ func isReferenceCondition(r *http.Request, path, header string) bool {
 }
 
 func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p security.Principal, source records.RecordReference, nav string, child *records.RecordReference) {
-	if r.Method != http.MethodPut && r.Method != http.MethodPost && r.Method != http.MethodDelete {
-		unsupported(w, "PUT, POST, DELETE")
+	target, collection, valid := decodeCustomReference(w, r, child)
+	if !valid {
 		return
-	}
-	if len(r.Header.Values("Prefer")) > 0 || (r.URL.ForceQuery && r.URL.RawQuery == "") {
-		problem(w, 400, "Reference writes do not support preferences or empty query options.")
-		return
-	}
-	var target *records.RecordReference
-	var collection bool
-	switch r.Method {
-	case http.MethodPut, http.MethodPost:
-		if child != nil || r.URL.RawQuery != "" {
-			problem(w, 400, "Reference association takes no child key or query options.")
-			return
-		}
-		collection = r.Method == http.MethodPost
-		target = parseReferenceBody(w, r)
-		if target == nil {
-			problem(w, 400, "Expected one absolute same-service @odata.id record reference.")
-			return
-		}
-	case http.MethodDelete:
-		if r.ContentLength != 0 {
-			problem(w, 400, "Reference deletion takes no request body.")
-			return
-		}
-		if child != nil {
-			if r.URL.RawQuery != "" {
-				problem(w, 400, "Specify only one child reference.")
-				return
-			}
-			collection = true
-			target = child
-		} else if r.URL.RawQuery != "" {
-			if len(r.URL.RawQuery) > 8192 {
-				problem(w, 400, "Reference query too long.")
-				return
-			}
-			query, err := url.ParseQuery(r.URL.RawQuery)
-			if err != nil || len(query) != 1 || len(query["$id"]) != 1 {
-				problem(w, 400, "Expected exactly one $id reference.")
-				return
-			}
-			collection = true
-			target = parseLocalReference(r, query["$id"][0])
-			if target == nil {
-				problem(w, 400, "Expected an absolute same-service $id record reference.")
-				return
-			}
-		}
 	}
 	var err error
 	if collection {
@@ -126,6 +78,63 @@ func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Shared request validation for standalone and atomic collection reference writes.
+func decodeCustomReference(w http.ResponseWriter, r *http.Request, child *records.RecordReference) (*records.RecordReference, bool, bool) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		unsupported(w, "PUT, POST, DELETE")
+		return nil, false, false
+	}
+	if len(r.Header.Values("Prefer")) > 0 || (r.URL.ForceQuery && r.URL.RawQuery == "") {
+		problem(w, 400, "Reference writes do not support preferences or empty query options.")
+		return nil, false, false
+	}
+	var target *records.RecordReference
+	var collection bool
+	switch r.Method {
+	case http.MethodPut, http.MethodPost:
+		if child != nil || r.URL.RawQuery != "" {
+			problem(w, 400, "Reference association takes no child key or query options.")
+			return nil, false, false
+		}
+		collection = r.Method == http.MethodPost
+		target = parseReferenceBody(w, r)
+		if target == nil {
+			problem(w, 400, "Expected one absolute same-service @odata.id record reference.")
+			return nil, false, false
+		}
+	case http.MethodDelete:
+		if r.ContentLength != 0 {
+			problem(w, 400, "Reference deletion takes no request body.")
+			return nil, false, false
+		}
+		if child != nil {
+			if r.URL.RawQuery != "" {
+				problem(w, 400, "Specify only one child reference.")
+				return nil, false, false
+			}
+			collection = true
+			target = child
+		} else if r.URL.RawQuery != "" {
+			if len(r.URL.RawQuery) > 8192 {
+				problem(w, 400, "Reference query too long.")
+				return nil, false, false
+			}
+			query, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil || len(query) != 1 || len(query["$id"]) != 1 {
+				problem(w, 400, "Expected exactly one $id reference.")
+				return nil, false, false
+			}
+			collection = true
+			target = parseLocalReference(r, query["$id"][0])
+			if target == nil {
+				problem(w, 400, "Expected an absolute same-service $id record reference.")
+				return nil, false, false
+			}
+		}
+	}
+	return target, collection, true
 }
 
 func parseReferenceBody(w http.ResponseWriter, r *http.Request) *records.RecordReference {
