@@ -70,6 +70,18 @@
 <EntityType Name="StringAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="MaxLength" Type="Edm.Int32"/>
 </EntityType>
+<EntityType Name="IntegerAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
+  <Property Name="MinValue" Type="Edm.Int32"/>
+  <Property Name="MaxValue" Type="Edm.Int32"/>
+  <Property Name="Format" Type="Microsoft.Dynamics.CRM.IntegerFormat"/>
+</EntityType>
+<EnumType Name="IntegerFormat">
+  <Member Name="None" Value="0"/>
+  <Member Name="Duration" Value="1"/>
+  <Member Name="TimeZone" Value="2"/>
+  <Member Name="Language" Value="3"/>
+  <Member Name="Locale" Value="4"/>
+</EnumType>
 <EntityType Name="UniqueIdentifierAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata"/>
 <EntityType Name="LookupAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="Targets" Type="Collection(Edm.String)" Nullable="false"/>

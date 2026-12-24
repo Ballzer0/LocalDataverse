@@ -192,18 +192,19 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	type writableColumn struct {
 		customColumn
 		maxLength           *int
+		minValue, maxValue  *int32
 		physicalTypeMatches bool
 		choiceID            *string
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
 	if err != nil {
 		return nil, err
 	}
 	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c writableColumn, e error) {
-		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.physicalTypeMatches, &c.choiceID)
+		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.physicalTypeMatches, &c.choiceID)
 		return
 	})
 	if err != nil {
@@ -232,6 +233,10 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 			}
 			integer, isInteger := value.Integer()
 			if !value.IsNull() && !isInteger {
+				return nil, records.ErrInvalidUpdate
+			}
+			if c.kind == "Integer" && isInteger &&
+				((c.minValue != nil && integer < *c.minValue) || (c.maxValue != nil && integer > *c.maxValue)) {
 				return nil, records.ErrInvalidUpdate
 			}
 			if c.kind == "Picklist" {

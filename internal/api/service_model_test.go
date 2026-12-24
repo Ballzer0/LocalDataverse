@@ -34,6 +34,13 @@ func TestMetadataServiceModel(t *testing.T) {
 					Type string `xml:"EntityType,attr"`
 				} `xml:"EntitySet"`
 			} `xml:"EntityContainer"`
+			Enums []struct {
+				Name    string `xml:"Name,attr"`
+				Members []struct {
+					Name  string `xml:"Name,attr"`
+					Value int    `xml:"Value,attr"`
+				} `xml:"Member"`
+			} `xml:"EnumType"`
 			Types []struct {
 				Name       string      `xml:"Name,attr"`
 				Base       string      `xml:"BaseType,attr"`
@@ -44,6 +51,21 @@ func TestMetadataServiceModel(t *testing.T) {
 	}
 	if err := xml.Unmarshal(csdl.Body.Bytes(), &doc); err != nil {
 		t.Fatal(err)
+	}
+	formats := map[string]int{"None": 0, "Duration": 1, "TimeZone": 2, "Language": 3, "Locale": 4}
+	for _, enum := range doc.Schema.Enums {
+		if enum.Name != "IntegerFormat" {
+			continue
+		}
+		for _, member := range enum.Members {
+			if want, ok := formats[member.Name]; !ok || member.Value != want {
+				t.Errorf("unexpected IntegerFormat member: %#v", member)
+			}
+			delete(formats, member.Name)
+		}
+	}
+	if len(formats) != 0 {
+		t.Errorf("missing IntegerFormat members: %#v", formats)
 	}
 	sets := map[string]string{}
 	for _, entry := range doc.Schema.Container.Sets {
@@ -64,6 +86,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		"EntityKeyMetadata":                 entityKeyProperties(catalog.EntityKey{}, 0),
 		"EntityMetadata":                    tableProperties(catalog.Table{}, 0),
 		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, 0, ""),
+		"IntegerAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, integerAttributeCast),
 		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),
 		"UniqueIdentifierAttributeMetadata": attributeProperties(catalog.Attribute{}, 0, guidAttributeCast),
 		"PicklistAttributeMetadata":         attributeProperties(catalog.Attribute{}, 0, picklistAttributeCast),
@@ -84,6 +107,18 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 			if typ.Name == "LookupAttributeMetadata" && field.Name == "Targets" && field.Type != "Collection(Edm.String)" {
 				t.Errorf("unexpected Targets CSDL type: %s", field.Type)
+			}
+		}
+		if typ.Name == "IntegerAttributeMetadata" {
+			want := map[string]string{"MinValue": "Edm.Int32", "MaxValue": "Edm.Int32", "Format": crmTypeNamespace + "IntegerFormat"}
+			for _, field := range typ.Properties {
+				if field.Type != want[field.Name] {
+					t.Errorf("unexpected Integer metadata property: %#v", field)
+				}
+				delete(want, field.Name)
+			}
+			if len(want) != 0 {
+				t.Errorf("missing Integer metadata properties: %#v", want)
 			}
 		}
 		typeProperties[typ.Name] = props

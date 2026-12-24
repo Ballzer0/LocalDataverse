@@ -42,6 +42,9 @@ type Attribute struct {
 	PrimaryID                bool
 	Secured                  bool
 	StringMaxLength          *int32
+	IntegerMinValue          *int32
+	IntegerMaxValue          *int32
+	IntegerFormat            *string
 	LookupTargets            []string
 	LocalChoice              *ChoiceSet
 	GlobalChoice             *ChoiceSet

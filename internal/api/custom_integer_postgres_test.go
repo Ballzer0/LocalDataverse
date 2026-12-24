@@ -254,6 +254,89 @@ func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 	check(alias, "reader", json.Number("12"))
 	patch(alias, "reader", `{"title":12,"quantity":13}`, "", 400)
 	check(alias, "reader", json.Number("12"))
+	// Metadata is migration-managed, with unknown facets preserved as null.
+	meta := base + "EntityDefinitions(" + tableID + ")/Attributes"
+	quantityMetadata := meta + "(LogicalName='quantity')/" + integerAttributeCast
+	_, raw = request("GET", quantityMetadata+"?$select=LogicalName,MinValue,MaxValue,Format", "reader", "", 200, nil)
+	var facets map[string]any
+	if err := json.Unmarshal([]byte(raw), &facets); err != nil || facets["LogicalName"] != "quantity" {
+		t.Fatalf("Integer cast: %s", raw)
+	}
+	for _, field := range []string{"MinValue", "MaxValue", "Format"} {
+		if value, ok := facets[field]; !ok || value != nil {
+			t.Fatalf("unset facet %s: %s", field, raw)
+		}
+	}
+	id, ok := facets["MetadataId"].(string)
+	if !ok || id == "" {
+		t.Fatalf("missing Integer metadata ID: %s", raw)
+	}
+	exec(`UPDATE catalog_attributes SET integer_min_value=-10,integer_max_value=10,integer_format='Duration' WHERE id=$1`, id)
+	for _, address := range []string{quantityMetadata, meta + "(" + id + ")/" + integerAttributeCast, base + "EntityDefinitions(LogicalName='testcatalogroute')/Attributes(LogicalName='quantity')/" + integerAttributeCast} {
+		_, raw = request("GET", address+"?$select=MinValue,MaxValue,Format", "reader", "", 200, nil)
+		facets = nil
+		if err := json.Unmarshal([]byte(raw), &facets); err != nil || facets["MinValue"] != float64(-10) || facets["MaxValue"] != float64(10) || facets["Format"] != "Duration" ||
+			facets["MetadataId"] != id || len(facets) != 5 {
+			t.Fatalf("configured Integer facets: %s", raw)
+		}
+	}
+	_, raw = request("GET", meta+"/"+integerAttributeCast+"?$select=LogicalName,MinValue,MaxValue,Format", "reader", "", 200, nil)
+	var integers struct{ Value []map[string]any }
+	if err := json.Unmarshal([]byte(raw), &integers); err != nil || len(integers.Value) != 2 {
+		t.Fatalf("Integer cast list: %s", raw)
+	}
+	for _, attribute := range integers.Value {
+		switch attribute["LogicalName"] {
+		case "quantity":
+			if attribute["Format"] != "Duration" || attribute["MinValue"] != float64(-10) {
+				t.Fatalf("incorrect configured facets: %s", raw)
+			}
+		case "private_quantity":
+			if attribute["Format"] != nil || attribute["MinValue"] != nil {
+				t.Fatalf("incorrect unspecified facets: %s", raw)
+			}
+		default:
+			t.Fatalf("foreign attribute in cast: %s", raw)
+		}
+	}
+	request("GET", meta+"(LogicalName='title')/"+integerAttributeCast, "reader", "", 404, nil)
+	request("GET", meta+"?$select=MinValue", "reader", "", 400, nil)
+	request("GET", meta+"/"+integerAttributeCast+"?$select=MaxLength", "reader", "", 400, nil)
+	request("PATCH", quantityMetadata, "admin", `{"MaxValue":100}`, 405, nil)
+	for _, sql := range []string{
+		`UPDATE catalog_attributes SET integer_min_value=11 WHERE id=$1`,
+		`UPDATE catalog_attributes SET integer_format='Unsupported' WHERE id=$1`,
+		`UPDATE catalog_attributes SET integer_max_value=10 WHERE table_id=$1 AND logical_name='title'`,
+	} {
+		arg := id
+		if strings.Contains(sql, "table_id") {
+			arg = tableID
+		}
+		if _, err := db.Exec(ctx, sql, arg); err == nil {
+			t.Fatalf("invalid facet configuration accepted: %s", sql)
+		}
+	}
+	// Existing rows and defaults are not silently rewritten. Each supplied
+	// integer must satisfy the migration-owned bounds on every write path.
+	check(alias, "reader", json.Number("12"))
+	patch(alias, "reader", `{"quantity":11}`, "", 400)
+	check(alias, "reader", json.Number("12"))
+	patch(alias, "reader", `{"quantity":10}`, "", 204)
+	check(alias, "reader", json.Number("10"))
+	patch(first, "admin", `{"quantity":-11,"title":"Integer fixture forbidden rename"}`, "*", 400)
+	check(first, "admin", nil)
+	patch(first, "reader", `{"quantity":-10}`, "*", 204)
+	check(first, "reader", json.Number("-10"))
+	patch(first, "reader", `{"quantity":null}`, "*", 204)
+	check(first, "reader", nil)
+	request("POST", collection, "admin", `{"title":"Integer fixture outside","quantity":11}`, 400, nil)
+	const outside = "28596acc-1c8f-441f-b1e6-c90233888946"
+	patch(path(outside), "admin", `{"title":"Integer fixture outside","quantity":-11}`, "create", 400)
+	patch(path(outside), "admin", `{"title":"Integer fixture outside","quantity":11}`, "", 400)
+	request("GET", path(outside), "admin", "", 404, nil)
+	patch(collection+"(title='Integer%20fixture%20outside')", "admin", `{"quantity":11}`, "create", 400)
+	patch(collection+"(title='Integer%20fixture%20outside')", "admin", `{"quantity":-11}`, "", 400)
+	request("GET", collection+"(title='Integer%20fixture%20outside')", "admin", "", 404, nil)
 	// A wider physical type cannot be silently narrowed or written.
 	exec(`ALTER TABLE record_data.fixture_records ALTER COLUMN quantity TYPE bigint`)
 	request("GET", first+"?$select=quantity", "admin", "", 500, nil)

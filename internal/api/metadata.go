@@ -69,13 +69,14 @@ func tableProperties(t catalog.Table, language int) map[string]any {
 const (
 	crmTypeNamespace      = "Microsoft.Dynamics.CRM."
 	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
+	integerAttributeCast  = crmTypeNamespace + "IntegerAttributeMetadata"
 	guidAttributeCast     = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
 	lookupAttributeCast   = crmTypeNamespace + "LookupAttributeMetadata"
 	picklistAttributeCast = crmTypeNamespace + "PicklistAttributeMetadata"
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
+	return cast == stringAttributeCast || cast == integerAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
 }
 
 func matchesAttributeCast(cast, attributeType string) bool {
@@ -84,6 +85,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return true
 	case stringAttributeCast:
 		return attributeType == "String"
+	case integerAttributeCast:
+		return attributeType == "Integer"
 	case guidAttributeCast:
 		return attributeType == "Uniqueidentifier"
 	case picklistAttributeCast:
@@ -101,6 +104,8 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 	switch cast {
 	case stringAttributeCast:
 		row["MaxLength"] = a.StringMaxLength
+	case integerAttributeCast:
+		row["MinValue"], row["MaxValue"], row["Format"] = a.IntegerMinValue, a.IntegerMaxValue, a.IntegerFormat
 	case lookupAttributeCast:
 		targets := a.LookupTargets
 		if targets == nil {

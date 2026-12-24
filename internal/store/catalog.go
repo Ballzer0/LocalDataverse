@@ -41,7 +41,7 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 }
 
 func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.Attribute, error) {
-	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,
+	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,a.integer_min_value,a.integer_max_value,a.integer_format,
 			ARRAY(SELECT t.logical_name FROM catalog_lookup_targets l JOIN catalog_tables t ON t.id=l.target_table_id
 				WHERE l.attribute_id=a.id ORDER BY t.logical_name COLLATE "C"),
 			(SELECT `+choiceJSON+` FROM catalog_choices c WHERE c.attribute_id=a.id),
@@ -54,7 +54,7 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 	out := make([]catalog.Attribute, 0)
 	for rows.Next() {
 		var a catalog.Attribute
-		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
+		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.IntegerMinValue, &a.IntegerMaxValue, &a.IntegerFormat, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
