@@ -348,14 +348,21 @@ func (s *Store) retryCustomDelete(ctx context.Context, p security.Principal, ent
 }
 
 func (s *Store) deleteCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, version *string) error {
-	if id == "" && alternate == nil {
-		return records.ErrNotFound
-	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := deleteCustomRecordInTx(ctx, tx, p, entitySet, id, alternate, version); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func deleteCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, id string, alternate records.AlternateKey, version *string) error {
+	if id == "" && alternate == nil {
+		return records.ErrNotFound
+	}
 	route, err := loadCustomRoute(ctx, tx, p, entitySet, "delete")
 	if err != nil {
 		return err
@@ -382,7 +389,7 @@ func (s *Store) deleteCustomRecord(ctx context.Context, p security.Principal, en
 	case 0:
 		return records.ErrNotFound
 	case 1:
-		return tx.Commit(ctx)
+		return nil
 	default:
 		return fmt.Errorf("custom record deletion did not affect exactly one row")
 	}

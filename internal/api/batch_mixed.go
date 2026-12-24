@@ -40,6 +40,9 @@ func encodeBatchHTTP(id string, response *batchResponseWriter, limit int) (batch
 func preparedWriteSuccess(group batchGroup) (batchPartResult, error) {
 	if !group.atomic {
 		response := changesetResponse()
+		if group.changes[0].entityID != "" {
+			response.Header().Set("OData-EntityId", group.changes[0].entityID)
+		}
 		response.WriteHeader(http.StatusNoContent)
 		return encodeBatchHTTP("", response, mixedWriteWireLimit)
 	}
@@ -47,6 +50,9 @@ func preparedWriteSuccess(group batchGroup) (batchPartResult, error) {
 	nested := multipart.NewWriter(buf)
 	for _, op := range group.changes {
 		response := changesetResponse()
+		if op.entityID != "" {
+			response.Header().Set("OData-EntityId", op.entityID)
+		}
 		response.WriteHeader(http.StatusNoContent)
 		part, err := nested.CreatePart(changesetResponseHeader(op.contentID))
 		if err == nil {
@@ -90,9 +96,9 @@ func prepareMixedBatch(groups []batchGroup) ([]batchPartResult, error) {
 }
 
 func (s *server) serveMixedBatch(w http.ResponseWriter, r *http.Request, groups []batchGroup, continueOnError bool) {
-	writer, ok := s.records.(records.CollectionReferenceChangesetWriter)
+	writer, ok := s.records.(records.CustomMutationChangesetWriter)
 	if !ok {
-		problem(w, 501, "Collection-reference batch writes are not enabled.")
+		problem(w, 501, "Custom batch mutations are not enabled.")
 		return
 	}
 	prepared, err := prepareMixedBatch(groups)
@@ -126,11 +132,11 @@ func (s *server) serveMixedBatch(w http.ResponseWriter, r *http.Request, groups 
 			if !authenticated {
 				result, err = encodeBatchHTTP("", authResponse, mixedWriteWireLimit)
 			} else {
-				changes := make([]records.CollectionReferenceChange, len(group.changes))
+				changes := make([]records.CustomMutation, len(group.changes))
 				for j, op := range group.changes {
 					changes[j] = op.change
 				}
-				index, failure := writer.ChangeCustomCollectionReferences(r.Context(), principal, changes)
+				index, failure := writer.ApplyCustomMutations(r.Context(), principal, changes)
 				if failure != nil {
 					id := ""
 					if index >= 0 && index < len(group.changes) {

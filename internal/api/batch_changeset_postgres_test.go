@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -66,6 +67,10 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	const tableID = "c872237d-249a-43d4-9e05-bd80e3cda504"
 	const relationshipID = "c872237d-249a-43d4-9e05-bd80e3cda505"
 	const targetID = "c872237d-249a-43d4-9e05-bd80e3cda506"
+	const deleteID = "c872237d-249a-43d4-9e05-bd80e3cda507"
+	const lookupID = "c872237d-249a-43d4-9e05-bd80e3cda508"
+	const lookupRelationship = "c872237d-249a-43d4-9e05-bd80e3cda509"
+	const deleteKeyID = "c872237d-249a-43d4-9e05-bd80e3cda510"
 	sql := func(q string, args ...any) {
 		t.Helper()
 		if _, err := db.Exec(ctx, q, args...); err != nil {
@@ -76,7 +81,10 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 		for _, q := range []string{
 			"DELETE FROM catalog_many_to_many_relationships WHERE id='" + relationshipID + "'",
 			"DROP TABLE IF EXISTS record_data.batch_edges",
+			"DELETE FROM catalog_one_to_many_relationships WHERE id='" + lookupRelationship + "'",
+			"DELETE FROM catalog_lookup_targets WHERE attribute_id='" + lookupID + "'",
 			"DELETE FROM role_grants WHERE entity='batch_targets'",
+			"DELETE FROM catalog_entity_keys WHERE id='" + deleteKeyID + "'",
 			"DELETE FROM catalog_record_routes WHERE table_id='" + tableID + "'",
 			"DELETE FROM catalog_attributes WHERE table_id='" + tableID + "'",
 			"DELETE FROM catalog_tables WHERE id='" + tableID + "'",
@@ -87,17 +95,27 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 			}
 		}
 	}()
-	sql("CREATE TABLE record_data.batch_targets(id uuid PRIMARY KEY,title text NOT NULL)")
-	sql("INSERT INTO record_data.batch_targets VALUES ($1,'Batch target')", targetID)
+	sql("CREATE TABLE record_data.batch_targets(id uuid PRIMARY KEY,title text NOT NULL, private text, parent_lookup uuid REFERENCES record_data.navigation_parents(id), _ldv_version uuid NOT NULL DEFAULT gen_random_uuid())")
+	sql("CREATE TRIGGER ldv_version BEFORE INSERT OR UPDATE ON record_data.batch_targets FOR EACH ROW EXECUTE FUNCTION record_data.refresh_record_version()")
+	sql("INSERT INTO record_data.batch_targets(id,title,private) VALUES ($1,'Batch target','Protected'),($2,'Delete target',NULL)", targetID, deleteID)
 	sql(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
 		VALUES ($1,'batch_target','BatchTarget','batch_targets','id','title','OrganizationOwned','batch_targets')`, tableID)
 	sql(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id)
 		SELECT gen_random_uuid(),$1,col,col,kind,col='id' FROM (VALUES ('id','Uniqueidentifier'),('title','String')) v(col,kind)`, tableID)
-	sql("INSERT INTO catalog_record_routes(table_id,relation_name) VALUES ($1,'batch_targets')", tableID)
+	sql("INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_secured,allow_custom_update) VALUES (gen_random_uuid(),$1,'private','Private','String',true,true)", tableID)
+	sql("UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='title'", tableID)
+	sql("ALTER TABLE record_data.batch_targets ADD UNIQUE(title)")
+	sql("INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES ($1,$2,'batch_title_key','BatchTitleKey',1)", deleteKeyID, tableID)
+	sql("INSERT INTO catalog_entity_key_attributes SELECT $1,$2,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='title'", deleteKeyID, tableID)
+	sql("INSERT INTO catalog_record_routes(table_id,relation_name,allow_update,allow_delete,emit_version) VALUES ($1,'batch_targets',true,true,true)", tableID)
+	sql("INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type) VALUES ($1,$2,'parent_lookup','ParentLookup','Lookup')", lookupID, tableID)
+	sql("INSERT INTO catalog_lookup_targets SELECT $1,'Lookup',id FROM catalog_tables WHERE entity_set_name='navigation_parents'", lookupID)
+	sql(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reference_write)
+		SELECT $1,'BatchTarget_Parent',$2,id,'batchChildren','batchParent',true,true FROM catalog_tables WHERE entity_set_name='navigation_parents'`, lookupRelationship, lookupID)
 	sql(`CREATE TABLE record_data.batch_edges(source_id uuid NOT NULL REFERENCES record_data.fixture_records(id),
 		target_id uuid NOT NULL REFERENCES record_data.batch_targets(id), UNIQUE(source_id,target_id))`)
 	sql(`INSERT INTO catalog_many_to_many_relationships VALUES ($1,'Fixture_BatchMany',$2,$3,'source_id','target_id','batchTargets','batchSources','batch_edges',true,true)`, relationshipID, sourceTable, tableID)
-	sql(`INSERT INTO role_grants VALUES ($1,'batch_targets','read','global'),($1,'batch_targets','write','global'),($1,'batch_targets','append','global')`, role)
+	sql(`INSERT INTO role_grants VALUES ($1,'batch_targets','read','global'),($1,'batch_targets','write','global'),($1,'batch_targets','append','global'),($1,'batch_targets','delete','global')`, role)
 	source := strings.TrimSuffix(firstPath, "/manyParents/$ref")
 	thirdPath := source + "/batchTargets/$ref"
 	thirdBody := "{\"@odata.id\":\"" + srv.URL + apiPath + "batch_targets(" + targetID + ")\"}"
@@ -116,6 +134,87 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	expect("reader", true, 204, "", removeFirst, removeThird)
 	count(3)
 	countThird(0)
+	// Mixed mutation types must share the same transaction, including
+	// ETag rotation and secured field checks. The fixture uses its own
+	// target records so the original N:N endpoints remain unchanged.
+	targetPath := apiPath + "batch_targets(" + targetID + ")"
+	deletePath := apiPath + "batch_targets(" + deleteID + ")"
+	readRecord := func(path string, want int) (string, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, "GET", srv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer admin")
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("read %s: %d %s %v", path, res.StatusCode, raw, err)
+		}
+		return res.Header.Get("ETag"), string(raw)
+	}
+	patchOp := func(path, etag, body string) string {
+		return "PATCH " + path + " HTTP/1.1\r\nIf-Match: " + etag + "\r\nContent-Type: application/json\r\n\r\n" + body
+	}
+	oldTag, oldBody := readRecord(targetPath, 200)
+	if oldTag == "" {
+		t.Fatal("missing versioned fixture ETag")
+	}
+	changeTitle := patchOp(targetPath, oldTag, `{"title":"Batch updated"}`)
+	deniedPatch := patchOp(targetPath, "*", `{"private":"Denied"}`)
+	expect("reader", false, 403, "3", first, changeTitle, deniedPatch)
+	count(3)
+	if tag, body := readRecord(targetPath, 200); tag != oldTag || body != oldBody {
+		t.Fatal("denied field did not roll back patch and ETag")
+	}
+	expect("reader", false, 412, "2", changeTitle, changeTitle)
+	if tag, body := readRecord(targetPath, 200); tag != oldTag || body != oldBody {
+		t.Fatal("stale ETag did not roll back earlier patch")
+	}
+	// Bind and clear a single-valued reference in the same transaction as
+	// scalar and collection mutations.
+	putRef := "PUT " + targetPath + "/batchParent/$ref HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + firstBody
+	expect("reader", false, 403, "3", first, putRef, deniedPatch)
+	count(3)
+	if tag, body := readRecord(targetPath, 200); tag != oldTag || body != oldBody {
+		t.Fatal("denied field did not roll back single reference")
+	}
+	ok, patchResults := exec("reader", changeTitle, putRef, first)
+	if !ok || len(patchResults) != 3 || patchResults[0].status != 204 || patchResults[0].header.Get("OData-EntityId") != targetPath || patchResults[1].header.Get("OData-EntityId") != "" {
+		t.Fatalf("mutation response mismatch: %+v", patchResults)
+	}
+	count(4)
+	tag, body := readRecord(targetPath, 200)
+	if tag == oldTag || !strings.Contains(body, "Batch updated") {
+		t.Fatal("patch did not commit")
+	}
+	_, parent := readRecord(targetPath+"/batchParent", 200)
+	var parentID string
+	if err := db.QueryRow(ctx, "SELECT parent_lookup::text FROM record_data.batch_targets WHERE id=$1", targetID).Scan(&parentID); err != nil || !strings.Contains(firstBody, parentID) || !strings.Contains(parent, parentID) {
+		t.Fatal("single reference did not commit")
+	}
+	expect("reader", true, 204, "", changeDelete(targetPath+"/batchParent/$ref"), removeFirst)
+	count(3)
+	readRecord(targetPath+"/batchParent", 204)
+	// Delete must roll back when a later write to the deleted row fails.
+	deleteTag, deleteBody := readRecord(deletePath, 200)
+	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='delete'", role)
+	expect("reader", false, 403, "2", patchOp(deletePath, "*", `{"title":"Unauthorized delete"}`), changeDelete(deletePath))
+	if tag, body := readRecord(deletePath, 200); tag != deleteTag || body != deleteBody {
+		t.Fatal("delete grant denial did not roll back preceding patch")
+	}
+	sql("INSERT INTO role_grants VALUES ($1,'batch_targets','delete','global')", role)
+	deleteOp := "DELETE " + deletePath + " HTTP/1.1\r\nIf-Match: " + deleteTag + "\r\n\r\n"
+	expect("reader", false, 404, "2", deleteOp, patchOp(deletePath, "*", `{"title":"No row"}`))
+	if tag, body := readRecord(deletePath, 200); tag != deleteTag || body != deleteBody {
+		t.Fatal("delete was not rolled back")
+	}
+	expect("reader", true, 204, "", "DELETE "+apiPath+"batch_targets(title='Delete%20target') HTTP/1.1\r\nIf-Match: "+deleteTag+"\r\n\r\n")
+	readRecord(deletePath, 404)
 	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='read'", role)
 	expect("reader", false, 403, "2", first, third)
 	count(3)

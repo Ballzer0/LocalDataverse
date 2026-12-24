@@ -54,6 +54,7 @@ type changesetResult struct {
 	id     string
 	status int
 	body   string
+	header http.Header
 }
 
 func readChangesetResults(t *testing.T, resp *http.Response) (bool, []changesetResult) {
@@ -85,7 +86,7 @@ func readChangesetResults(t *testing.T, resp *http.Response) (bool, []changesetR
 		if err != nil {
 			t.Fatal(err)
 		}
-		return changesetResult{p.Header.Get("Content-ID"), res.StatusCode, string(b)}
+		return changesetResult{p.Header.Get("Content-ID"), res.StatusCode, string(b), res.Header}
 	}
 	media, params, err := mime.ParseMediaType(first.Header.Get("Content-Type"))
 	if err != nil {
@@ -123,7 +124,7 @@ func TestChangesetPreflight(t *testing.T) {
 	}{
 		{"unsupported GET", batchGET("WhoAmI"), 501},
 		{"unsupported write", changePost("accounts", `{"name":"invalid"}`), 501},
-		{"single valued deletion", changeDelete("customs(" + rowID + ")/link/$ref"), 501},
+		{"unconditional PATCH", "PATCH customs(" + rowID + ") HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{}", 501},
 		{"authorization override", strings.Replace(post, "Content-Type:", "Authorization: Bearer admin\r\nContent-Type:", 1), 400},
 		{"foreign target", strings.Replace(post, "example.com", "outside.example", 1), 400},
 		{"invalid payload", post + "\r\n" + batchGET("WhoAmI"), 400},

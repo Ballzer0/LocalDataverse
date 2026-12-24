@@ -95,7 +95,7 @@ func readMixedResults(t *testing.T, resp *http.Response) []mixedTestResult {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return changesetResult{p.Header.Get("Content-ID"), res.StatusCode, string(body)}
+		return changesetResult{p.Header.Get("Content-ID"), res.StatusCode, string(body), res.Header}
 	}
 	var results []mixedTestResult
 	for {
@@ -139,7 +139,7 @@ type mixedLargeStore struct {
 	groups int
 }
 
-func (s *mixedLargeStore) ChangeCustomCollectionReferences(_ context.Context, p security.Principal, changes []records.CollectionReferenceChange) (int, error) {
+func (s *mixedLargeStore) ApplyCustomMutations(_ context.Context, p security.Principal, changes []records.CustomMutation) (int, error) {
 	if p.ID != adminID {
 		return 0, records.ErrForbidden
 	}

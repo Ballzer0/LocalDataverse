@@ -41,17 +41,28 @@ func (s *Store) retryCustomUpdate(ctx context.Context, p security.Principal, ent
 }
 
 func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string) (string, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	key, err := updateCustomRecordInTx(ctx, tx, p, entitySet, id, alternate, changes, version)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+func updateCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string) (string, error) {
 	if id == "" && alternate == nil {
 		return "", records.ErrNotFound
 	}
 	if (alternate == nil && !validCustomGUID(id)) || len(changes.References) > records.MaxReferenceChanges || len(changes.Fields)+len(changes.References) == 0 {
 		return "", records.ErrInvalidUpdate
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback(ctx)
 	route, err := loadCustomRoute(ctx, tx, p, entitySet, "write")
 	if err != nil {
 		return "", err
@@ -93,9 +104,6 @@ func (s *Store) updateCustomRecord(ctx context.Context, p security.Principal, en
 	}
 	fields = append(fields, referenceFields...)
 	if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
 	return id, nil

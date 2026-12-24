@@ -156,7 +156,7 @@ func parseBatch(w http.ResponseWriter, outer *http.Request) ([]batchGroup, error
 			return nil, errBatchInvalid
 		}
 		if media == "multipart/mixed" {
-			changeset, err := parseReferenceChangeset(outer, part)
+			changeset, err := parseMutationChangeset(outer, part)
 			if err != nil {
 				return nil, err
 			}
@@ -188,7 +188,7 @@ func parseBatch(w http.ResponseWriter, outer *http.Request) ([]batchGroup, error
 			}
 			groups = append(groups, batchGroup{read: inner})
 		} else {
-			operation, err := parseCollectionBatchChange(outer, body, "")
+			operation, err := parseBatchMutation(outer, body, "")
 			if err != nil {
 				return nil, err
 			}
@@ -210,7 +210,7 @@ func parseBatchOperation(outer *http.Request, body []byte, mutation bool) (*http
 	if target == "" || version != "HTTP/1.1" {
 		return nil, errBatchInvalid
 	}
-	if (!mutation && method != http.MethodGet) || (mutation && method != http.MethodPost && method != http.MethodDelete) {
+	if (!mutation && method != http.MethodGet) || (mutation && method != http.MethodPost && method != http.MethodDelete && method != http.MethodPatch && method != http.MethodPut) {
 		return nil, errBatchUnsupported
 	}
 	if len(target) > batchURLLimit {
@@ -267,12 +267,13 @@ func parseBatchOperation(outer *http.Request, body []byte, mutation bool) (*http
 	if err != nil {
 		return nil, errBatchInvalid
 	}
-	if method == http.MethodPost && len(wireHeader.Values("Content-Length")) == 0 {
+	hasPayload := method == http.MethodPost || method == http.MethodPatch || method == http.MethodPut
+	if hasPayload && len(wireHeader.Values("Content-Length")) == 0 {
 		payload = trailing
 	} else if len(trailing) != 0 {
 		return nil, errBatchInvalid
 	}
-	if method != http.MethodPost && len(payload) != 0 {
+	if !hasPayload && len(payload) != 0 {
 		return nil, errBatchInvalid
 	}
 	if inner.URL.IsAbs() {

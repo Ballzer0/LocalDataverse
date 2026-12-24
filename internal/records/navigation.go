@@ -72,8 +72,28 @@ type CollectionReferenceChange struct {
 	Remove     bool
 }
 
-type CollectionReferenceChangesetWriter interface {
-	// On failure, index identifies the failing operation (or -1 for a
+// RecordPatch and RecordDelete are existing-record mutations. A PATCH
+// never inserts; all supplied fields and lookup bindings use normal grants.
+type RecordPatch struct {
+	Source  RecordReference
+	Changes RecordUpdate
+	Version *string
+}
+type RecordDelete struct {
+	Source  RecordReference
+	Version *string
+}
+
+// CustomMutation is a closed union at the transaction boundary. Exactly
+// one member must be supplied. No raw request or SQL crosses this port.
+type CustomMutation struct {
+	Collection *CollectionReferenceChange
+	Patch      *RecordPatch
+	Delete     *RecordDelete
+}
+
+type CustomMutationChangesetWriter interface {
+	// On failure, index identifies the failed operation (or -1 for a
 	// transaction-level failure). No successful prefix may be committed.
-	ChangeCustomCollectionReferences(ctx context.Context, p security.Principal, changes []CollectionReferenceChange) (index int, err error)
+	ApplyCustomMutations(ctx context.Context, p security.Principal, changes []CustomMutation) (index int, err error)
 }

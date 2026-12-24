@@ -575,17 +575,8 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	if len(r.Header.Values("Prefer")) > 0 {
-		problem(w, 501, "Custom PATCH response preferences are not implemented.")
-		return
-	}
-	if r.URL.RawQuery != "" {
-		problem(w, 400, "Update takes no query options.")
-		return
-	}
-	changes, ok := parseCustomMutation(w, r, false, updateOnly)
+	changes, ok := decodeCustomPatch(w, r, updateOnly)
 	if !ok {
-		problem(w, 400, "Expected a non-empty JSON object of supported properties or lookup bindings.")
 		return
 	}
 	if updateOnly {
@@ -615,6 +606,23 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		w.Header().Set("OData-EntityId", base+entitySet+"("+key+")")
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func decodeCustomPatch(w http.ResponseWriter, r *http.Request, updateOnly bool) (records.RecordUpdate, bool) {
+	if len(r.Header.Values("Prefer")) > 0 {
+		problem(w, 501, "Custom PATCH response preferences are not implemented.")
+		return records.RecordUpdate{}, false
+	}
+	if r.URL.RawQuery != "" {
+		problem(w, 400, "Update takes no query options.")
+		return records.RecordUpdate{}, false
+	}
+	changes, ok := parseCustomMutation(w, r, false, updateOnly)
+	if !ok {
+		problem(w, 400, "Expected a non-empty JSON object of supported properties or lookup bindings.")
+		return records.RecordUpdate{}, false
+	}
+	return changes, true
 }
 
 func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, allowClear bool) (records.RecordUpdate, bool) {

@@ -1,0 +1,34 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/security"
+)
+
+func TestCustomMutationUnionRejectsMalformedGroupBeforeOpeningTransaction(t *testing.T) {
+	s := &Store{} // no pool: validation must precede transaction acquisition
+	source := records.RecordReference{EntitySet: "fixtures", ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+	patch := &records.RecordPatch{Source: source}
+	del := &records.RecordDelete{Source: source}
+	collection := &records.CollectionReferenceChange{Source: source, Target: source, Navigation: "links"}
+	for _, tc := range []struct {
+		changes []records.CustomMutation
+		index   int
+	}{
+		{nil, -1},
+		{make([]records.CustomMutation, 1001), -1},
+		{[]records.CustomMutation{{}}, 0},
+		{[]records.CustomMutation{{Patch: patch, Delete: del}}, 0},
+		{[]records.CustomMutation{{Collection: collection, Delete: del}}, 0},
+		{[]records.CustomMutation{{Patch: patch}, {Delete: &records.RecordDelete{Source: records.RecordReference{EntitySet: "fixtures", ID: "bad"}}}}, 1},
+	} {
+		index, err := s.ApplyCustomMutations(context.Background(), security.Principal{}, tc.changes)
+		if index != tc.index || !errors.Is(err, records.ErrInvalidUpdate) {
+			t.Fatalf("malformed group: index=%d err=%v", index, err)
+		}
+	}
+}

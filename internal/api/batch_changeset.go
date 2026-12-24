@@ -14,14 +14,15 @@ import (
 
 type changesetOperation struct {
 	contentID string
-	change    records.CollectionReferenceChange
+	change    records.CustomMutation
+	entityID  string
 }
 
 var changesetContentID = regexp.MustCompile(`^[0-9]{1,16}$`)
 
-// Each atomic group contains only collection-reference POSTs and targeted
-// DELETEs. Content-ID URI substitution is not supported.
-func parseReferenceChangeset(outer *http.Request, part *multipart.Part) ([]changesetOperation, error) {
+// Each atomic group contains supported, explicitly typed mutations.
+// Content-ID URI substitution is not supported.
+func parseMutationChangeset(outer *http.Request, part *multipart.Part) ([]changesetOperation, error) {
 	_, params, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
 	if err != nil || len(part.Header) != 1 || len(params) != 1 ||
 		multipart.NewWriter(io.Discard).SetBoundary(params["boundary"]) != nil {
@@ -59,7 +60,7 @@ func parseReferenceChangeset(outer *http.Request, part *multipart.Part) ([]chang
 		if err != nil {
 			return nil, errBatchInvalid
 		}
-		change, err := parseCollectionBatchChange(outer, raw, id)
+		change, err := parseBatchMutation(outer, raw, id)
 		if err != nil {
 			return nil, err
 		}
@@ -71,32 +72,67 @@ func parseReferenceChangeset(outer *http.Request, part *multipart.Part) ([]chang
 	return changes, nil
 }
 
-func parseCollectionBatchChange(outer *http.Request, raw []byte, id string) (changesetOperation, error) {
+func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOperation, error) {
 	req, err := parseBatchOperation(outer, raw, true)
 	if err != nil {
 		return changesetOperation{}, err
 	}
 	path := strings.TrimPrefix(req.URL.Path, base)
-	source, nav, child, ok := customReferencePath(path)
+	check := &batchResponseWriter{header: make(http.Header), body: boundedBatchBuffer{limit: batchPartResponseLimit}}
+	if source, nav, child, ok := customReferencePath(path); ok {
+		for _, name := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
+			if len(req.Header.Values(name)) > 0 && !isReferenceCondition(req, path, name) {
+				return changesetOperation{}, errBatchUnsupported
+			}
+		}
+		target, collection, ok := decodeCustomReference(check, req, child)
+		if !ok {
+			return changesetOperation{}, errBatchInvalid
+		}
+		if collection {
+			if target == nil {
+				return changesetOperation{}, errBatchUnsupported
+			}
+			return changesetOperation{contentID: id, change: records.CustomMutation{Collection: &records.CollectionReferenceChange{
+				Source: source, Navigation: nav, Target: *target, Remove: req.Method == http.MethodDelete,
+			}}}, nil
+		}
+		// Single-valued reference writes are the same authorized lookup
+		// update used by the standalone SetCustomReference path.
+		return changesetOperation{contentID: id, change: records.CustomMutation{Patch: &records.RecordPatch{
+			Source: source, Changes: records.RecordUpdate{References: map[string]*records.RecordReference{nav: target}},
+		}}}, nil
+	}
+	source, ok := parseCustomRecordAddress(path)
 	if !ok {
 		return changesetOperation{}, errBatchUnsupported
 	}
 	for _, name := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
-		if len(req.Header.Values(name)) > 0 && !isReferenceCondition(req, path, name) {
+		if len(req.Header.Values(name)) > 0 && !isCustomWriteCondition(req, path, name) {
 			return changesetOperation{}, errBatchUnsupported
 		}
 	}
-	check := &batchResponseWriter{header: make(http.Header), body: boundedBatchBuffer{limit: batchPartResponseLimit}}
-	target, collection, ok := decodeCustomReference(check, req, child)
+	if req.Method == http.MethodDelete {
+		if req.URL.RawQuery != "" || req.ContentLength != 0 {
+			return changesetOperation{}, errBatchInvalid
+		}
+		return changesetOperation{contentID: id, change: records.CustomMutation{Delete: &records.RecordDelete{
+			Source: source, Version: concreteVersion(req),
+		}}}, nil
+	}
+	if req.Method != http.MethodPatch || source.Alternate != nil ||
+		(!wildcardCondition(req, "If-Match") && concreteVersion(req) == nil) {
+		return changesetOperation{}, errBatchUnsupported
+	}
+	changes, ok := decodeCustomPatch(check, req, true)
 	if !ok {
 		return changesetOperation{}, errBatchInvalid
 	}
-	if !collection || target == nil {
-		return changesetOperation{}, errBatchUnsupported
-	}
-	return changesetOperation{id, records.CollectionReferenceChange{
-		Source: source, Navigation: nav, Target: *target, Remove: req.Method == http.MethodDelete,
-	}}, nil
+	// GUID-only PATCH guarantees its ordinary entity-ID response header
+	// can be constructed and bounded before dispatch.
+	return changesetOperation{contentID: id, entityID: base + source.EntitySet + "(" + source.ID + ")", change: records.CustomMutation{Patch: &records.RecordPatch{
+		Source: source, Changes: changes, Version: concreteVersion(req),
+	}}}, nil
 }
 
 func changesetResponseHeader(id string) textproto.MIMEHeader {
