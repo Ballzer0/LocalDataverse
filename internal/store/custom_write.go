@@ -195,7 +195,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		physicalTypeMatches bool
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,`+booleanPhysicalColumnSQL+`
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,`+scalarPhysicalColumnSQL+`
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
 	if err != nil {
@@ -215,7 +215,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	out := make([]customWriteField, 0, len(changes))
 	for _, field := range fields {
 		c, ok := byName[field]
-		if !ok || c.primary || c.name == route.primary || !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier" && c.kind != "Boolean") {
+		if !ok || c.primary || c.name == route.primary || !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier" && c.kind != "Boolean" && c.kind != "Integer") {
 			return nil, records.ErrInvalidUpdate
 		}
 		if !security.CanField(p, entitySet, c.name, op, c.secured) {
@@ -225,9 +225,17 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		cast := "::text"
 		text, isText := value.Text()
 		switch c.kind {
+		case "Integer":
+			if !c.physicalTypeMatches {
+				return nil, fmt.Errorf("custom scalar attribute does not match its physical PostgreSQL type")
+			}
+			if _, isInteger := value.Integer(); !value.IsNull() && !isInteger {
+				return nil, records.ErrInvalidUpdate
+			}
+			cast = "::integer"
 		case "Boolean":
 			if !c.physicalTypeMatches {
-				return nil, fmt.Errorf("custom Boolean attribute requires a physical boolean column")
+				return nil, fmt.Errorf("custom scalar attribute does not match its physical PostgreSQL type")
 			}
 			if _, isBoolean := value.Boolean(); !value.IsNull() && !isBoolean {
 				return nil, records.ErrInvalidUpdate

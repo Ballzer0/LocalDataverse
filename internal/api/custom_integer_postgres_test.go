@@ -1,0 +1,213 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool,
+	request func(string, string, string, string, int, http.Header, ...string) (http.Header, string),
+	base, collection, tableID, firstID, role string) {
+	t.Helper()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const second = "28596acc-1c8f-441f-b1e6-c90233888940"
+	const third = "28596acc-1c8f-441f-b1e6-c90233888941"
+	const fourth = "28596acc-1c8f-441f-b1e6-c90233888942"
+	const keyed = "28596acc-1c8f-441f-b1e6-c90233888943"
+	const upsert = "28596acc-1c8f-441f-b1e6-c90233888944"
+	const aliasID = "28596acc-1c8f-441f-b1e6-c90233888945"
+	path := func(id string) string { return collection + "(" + id + ")" }
+	first := path(firstID)
+	exec(`ALTER TABLE record_data.fixture_records ADD COLUMN quantity integer DEFAULT 7,
+        ADD COLUMN private_quantity integer, ADD CONSTRAINT integer_fixture_title UNIQUE(title)`)
+	defer func() {
+		exec(`UPDATE catalog_record_routes SET allow_create=false,allow_update=false WHERE table_id=$1`, tableID)
+		exec(`UPDATE catalog_attributes SET allow_custom_create=false,allow_custom_update=false WHERE table_id=$1 AND logical_name='title'`, tableID)
+		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_quantity'`, role)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('create','write')`, role)
+		exec(`DELETE FROM catalog_entity_keys WHERE id=$1`, aliasID)
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('quantity','private_quantity')`, tableID)
+		exec(`DELETE FROM record_data.fixture_records WHERE title LIKE 'Integer fixture %' OR id IN ($1,$2,$3,$4,$5)`, second, third, fourth, keyed, upsert)
+		exec(`ALTER TABLE record_data.fixture_records DROP COLUMN quantity,DROP COLUMN private_quantity,DROP CONSTRAINT integer_fixture_title`)
+	}()
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_secured)
+        VALUES(gen_random_uuid(),$1,'quantity','Quantity','Integer',false),(gen_random_uuid(),$1,'private_quantity','PrivateQuantity','Integer',true)`, tableID)
+	exec(`UPDATE record_data.fixture_records SET quantity=10,private_quantity=-2147483648 WHERE id=$1`, firstID)
+	exec(`INSERT INTO record_data.fixture_records(id,title,quantity,private_quantity)
+        VALUES($1,'Integer fixture negative',-2,2147483647),($2,'Integer fixture smaller',2,0),($3,'Integer fixture null',NULL,NULL)`, second, third, fourth)
+	read := func(address, token string) map[string]any {
+		t.Helper()
+		_, raw := request("GET", address+"?$select=quantity,private_quantity", token, "", 200, nil)
+		var row map[string]any
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	check := func(address, token string, want any) {
+		t.Helper()
+		row := read(address, token)
+		if got, ok := row["quantity"]; !ok || got != want {
+			t.Fatalf("unexpected native integer: %#v", row)
+		}
+		if token == "reader" {
+			if _, ok := row["private_quantity"]; ok {
+				t.Fatalf("secured integer leaked: %#v", row)
+			}
+		}
+	}
+	check(first, "reader", json.Number("10"))
+	check(path(second), "reader", json.Number("-2"))
+	check(path(fourth), "reader", nil)
+	if got := read(first, "admin")["private_quantity"]; got != json.Number("-2147483648") {
+		t.Fatalf("minimum integer: %#v", got)
+	}
+	if got := read(path(second), "admin")["private_quantity"]; got != json.Number("2147483647") {
+		t.Fatalf("maximum integer: %#v", got)
+	}
+	_, raw := request("GET", base+"$metadata", "reader", "", 200, nil)
+	var doc struct {
+		Types []csdlRecordType `xml:"DataServices>Schema>EntityType"`
+	}
+	if err := xml.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, typ := range doc.Types {
+		if typ.Name == "testcatalogroute" {
+			for _, p := range typ.Properties {
+				if p.Name == "quantity" {
+					found = p.Type == "Edm.Int32" && len(p.Annotations) == 1
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing read-only Int32 CSDL")
+	}
+	_, raw = request("GET", base+"EntityDefinitions("+tableID+")/Attributes?$select=LogicalName,AttributeType&$filter="+url.QueryEscape("AttributeType eq Microsoft.Dynamics.CRM.AttributeTypeCode'Integer'"), "reader", "", 200, nil)
+	var metadata struct {
+		Value []struct{ LogicalName, AttributeType string }
+	}
+	if err := json.Unmarshal([]byte(raw), &metadata); err != nil || len(metadata.Value) != 2 {
+		t.Fatalf("Integer metadata: %s", raw)
+	}
+	for _, v := range metadata.Value {
+		if v.AttributeType != "Integer" || (v.LogicalName != "quantity" && v.LogicalName != "private_quantity") {
+			t.Fatalf("Integer metadata: %s", raw)
+		}
+	}
+	count := func(filter, token string, status int, want string) {
+		t.Helper()
+		_, raw := request("GET", collection+"/$count?$filter="+url.QueryEscape(filter), token, "", status, nil)
+		if status == 200 && strings.TrimSpace(raw) != want {
+			t.Fatalf("%s count: %s", filter, raw)
+		}
+	}
+	count("quantity eq -2", "reader", 200, "1")
+	count("quantity eq +10", "reader", 200, "1")
+	count("quantity ne 10", "reader", 200, "3")
+	count("quantity eq null", "reader", 200, "1")
+	count("not (quantity eq -2)", "reader", 200, "3")
+	for _, filter := range []string{"quantity eq '10'", "quantity eq true", "title eq 10", "quantity eq 2147483648", "quantity eq -2147483649", "quantity eq 1e1", "quantity eq 1.0", "contains(quantity,'1')"} {
+		count(filter, "reader", 400, "")
+	}
+	count("quantity eq 10 or private_quantity eq 0", "reader", 403, "")
+	request("GET", collection+"?$select=id&$orderby=private_quantity", "reader", "", 403, nil)
+	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','private_quantity','read')`, role)
+	count("private_quantity eq -2147483648", "reader", 200, "1")
+	for _, order := range []struct {
+		query string
+		ids   []string
+	}{{"quantity asc", []string{fourth, second, third, firstID}}, {"quantity desc", []string{firstID, third, second, fourth}}} {
+		next := collection + "?$select=id&$orderby=" + url.QueryEscape(order.query) + "&$count=true"
+		for i, id := range order.ids {
+			_, raw = request("GET", next, "reader", "", 200, nil, "odata.maxpagesize=1")
+			var page struct {
+				Value []map[string]any
+				Next  string `json:"@odata.nextLink"`
+				Count int    `json:"@odata.count"`
+			}
+			if err := json.Unmarshal([]byte(raw), &page); err != nil || len(page.Value) != 1 || page.Value[0]["id"] != id || len(page.Value[0]) != 1 || page.Count != 4 || (page.Next == "") != (i == len(order.ids)-1) {
+				t.Fatalf("integer ordering page: %s", raw)
+			}
+			next = page.Next
+		}
+	}
+	_, raw = request("GET", collection+"?$select=id&$orderby=private_quantity", "reader", "", 200, nil, "odata.maxpagesize=1")
+	var page struct {
+		Next string `json:"@odata.nextLink"`
+	}
+	if err := json.Unmarshal([]byte(raw), &page); err != nil || page.Next == "" {
+		t.Fatalf("missing continuation: %s", raw)
+	}
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_quantity'`, role)
+	request("GET", page.Next, "reader", "", 403, nil, "odata.maxpagesize=1")
+
+	// The migration permits but does not turn on either write operation.
+	patch := func(address, token, body, condition string, status int) {
+		t.Helper()
+		h := http.Header{}
+		if condition == "create" {
+			h.Set("If-None-Match", "*")
+		} else if condition != "" {
+			h.Set("If-Match", condition)
+		}
+		request("PATCH", address, token, body, status, h)
+	}
+	exec(`UPDATE catalog_record_routes SET allow_create=true,allow_update=true WHERE table_id=$1`, tableID)
+	patch(first, "admin", `{"quantity":0}`, "*", 400)
+	exec(`UPDATE catalog_attributes SET allow_custom_create=true,allow_custom_update=true WHERE table_id=$1 AND logical_name IN ('quantity','private_quantity','title')`, tableID)
+	patch(first, "reader", `{"quantity":0}`, "*", 403)
+	exec(`INSERT INTO role_grants VALUES($1,'fixture_records','create','global'),($1,'fixture_records','write','global')`, role)
+	patch(first, "reader", `{"quantity":0,"private_quantity":1}`, "*", 403)
+	check(first, "admin", json.Number("10"))
+	patch(first, "reader", `{"quantity":-2147483648}`, "*", 204)
+	check(first, "reader", json.Number("-2147483648"))
+	for _, body := range []string{`{"quantity":2147483648}`, `{"quantity":-2147483649}`, `{"quantity":1.0}`, `{"quantity":1e1}`, `{"quantity":"10"}`, `{"quantity":true}`, `{"title":1}`, `{"id":1}`, `{"quantity":1,"quantity":2}`, `{"lookup@odata.bind":1}`} {
+		patch(first, "admin", body, "*", 400)
+	}
+	check(first, "admin", json.Number("-2147483648"))
+	patch(first, "reader", `{"quantity":null}`, "*", 204)
+	check(first, "reader", nil)
+	request("POST", collection, "reader", `{"title":"Integer fixture denied","private_quantity":0}`, 403, nil)
+	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','private_quantity','create')`, role)
+	h, _ := request("POST", collection, "reader", `{"title":"Integer fixture default","private_quantity":0}`, 204, nil)
+	check(h.Get("OData-EntityId"), "reader", json.Number("7"))
+	patch(path(keyed), "reader", `{"title":"Integer fixture keyed","quantity":2147483647}`, "create", 204)
+	patch(path(keyed), "reader", `{"title":"Integer fixture overwrite","quantity":0}`, "create", 412)
+	check(path(keyed), "reader", json.Number("2147483647"))
+	patch(path(upsert), "reader", `{"title":"Integer fixture upsert","quantity":0,"private_quantity":1}`, "", 403)
+	request("GET", path(upsert), "admin", "", 404, nil)
+	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','private_quantity','write')`, role)
+	patch(path(upsert), "reader", `{"title":"Integer fixture upsert","quantity":0,"private_quantity":1}`, "", 204)
+	check(path(upsert), "reader", json.Number("0"))
+	patch(path(upsert), "reader", `{"quantity":-3}`, "", 204)
+	check(path(upsert), "reader", json.Number("-3"))
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'integer_title','IntegerTitle',1)`, aliasID, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='title'`, aliasID, tableID)
+	alias := collection + "(title='Integer%20fixture%20alias')"
+	patch(alias, "reader", `{"quantity":3}`, "create", 204)
+	patch(alias, "reader", `{"quantity":12}`, "", 204)
+	check(alias, "reader", json.Number("12"))
+	patch(alias, "reader", `{"title":12,"quantity":13}`, "", 400)
+	check(alias, "reader", json.Number("12"))
+	// A wider physical type cannot be silently narrowed or written.
+	exec(`ALTER TABLE record_data.fixture_records ALTER COLUMN quantity TYPE bigint`)
+	request("GET", first+"?$select=quantity", "admin", "", 500, nil)
+	patch(first, "admin", `{"quantity":1}`, "*", 500)
+}

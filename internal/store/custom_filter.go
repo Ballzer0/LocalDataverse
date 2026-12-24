@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 
@@ -115,6 +116,13 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 			}
 			*args = append(*args, match.Value == "true")
 			return column + op + placeholder + "::boolean", nil
+		case match.Kind == records.IntegerLiteral && c.kind == "Integer":
+			parsed, err := strconv.ParseInt(match.Value, 10, 32)
+			if err != nil {
+				return "", records.ErrInvalidFilter
+			}
+			*args = append(*args, int32(parsed))
+			return column + op + placeholder + "::integer", nil
 		case match.Kind == records.GUIDLiteral && c.kind == "Uniqueidentifier":
 			*args = append(*args, match.Value)
 			return column + op + placeholder + "::uuid", nil

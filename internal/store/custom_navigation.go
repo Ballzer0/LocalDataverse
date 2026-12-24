@@ -174,11 +174,11 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 	if err != nil {
 		return out, err
 	}
-	primary := page.Rows[0].Values[source.primary]
-	if primary == nil || !validCustomGUID(*primary) {
+	primary, ok := page.Rows[0].Values[source.primary].Text()
+	if !ok || !validCustomGUID(primary) {
 		return out, fmt.Errorf("invalid expanded record identity")
 	}
-	canonical := records.RecordReference{EntitySet: address.EntitySet, ID: *primary}
+	canonical := records.RecordReference{EntitySet: address.EntitySet, ID: primary}
 	related := make(map[string]records.RelatedRecord, len(expands))
 	for _, expand := range expands {
 		if _, duplicate := related[expand.Name]; duplicate {
@@ -251,11 +251,11 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 		if err != nil {
 			return out, err
 		}
-		key := matched.Rows[0].Values[source.primary]
-		if key == nil || !validCustomGUID(*key) {
+		key, ok := matched.Rows[0].Values[source.primary].Text()
+		if !ok || !validCustomGUID(key) {
 			return out, fmt.Errorf("invalid alternate record identity")
 		}
-		id = *key
+		id = key
 	}
 	out.SourceID = id
 	rel := pgx.Identifier{"record_data", source.relation}.Sanitize()

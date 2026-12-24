@@ -18,7 +18,12 @@ func TestCustomFilterLimitsAndSyntax(t *testing.T) {
 		{"title ne nullx", false},
 		{"active eq true and (active ne false)", true},
 		{"active eq truex", false},
-		{"active eq 1", false},
+		{"active eq 1", true}, // type compatibility is resolved against the catalog
+		{"amount eq -2147483648", true},
+		{"amount eq 2147483647", true},
+		{"amount eq 2147483648", false},
+		{"amount eq 1.0", false},
+		{"amount eq 1e2", false},
 		{"title ne", false},
 		{"contains(title,'a,b; (x)') and (startswith(title, 'A') or endswith(title,'it''s'))", true},
 		{"contains(title,'a')or startswith(title,'b')", false},

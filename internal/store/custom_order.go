@@ -52,6 +52,8 @@ func authorizeCustomOrder(p security.Principal, entitySet, primary string, colum
 			} else if c.kind == "Boolean" {
 				// Cursor anchors are read as text; explicitly bind text before converting.
 				cast = "::text::boolean"
+			} else if c.kind == "Integer" {
+				cast = "::text::integer"
 			}
 			out.terms = append(out.terms, customSortTerm{column: pgx.Identifier{customRecordSource, c.name}.Sanitize(), cast: cast, desc: requested.Desc})
 			found = true

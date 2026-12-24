@@ -2,6 +2,7 @@ package api
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
@@ -13,7 +14,7 @@ const maxCustomFilterNesting = 8
 // delimiter separately. Doubled quotes represent one quote in an OData string.
 var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
 
-var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne) +('(?:[^']|'')*'|null|true|false|[0-9a-fA-F-]+)(?:$|[ )])`)
+var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne) +('(?:[^']|'')*'|null|true|false|[+-]?[0-9]+|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
 	rest      string
@@ -136,7 +137,11 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 	case strings.HasPrefix(value, "'") && !strings.ContainsRune(value, 0):
 		f.Kind, f.Value = records.StringLiteral, strings.ReplaceAll(value[1:len(value)-1], "''", "'")
 	default:
-		return nil
+		parsed, err := strconv.ParseInt(value, 10, 32)
+		if err != nil {
+			return nil
+		}
+		f.Kind, f.Value = records.IntegerLiteral, strconv.FormatInt(parsed, 10)
 	}
 	p.rest = p.rest[m[7]:]
 	p.terms++

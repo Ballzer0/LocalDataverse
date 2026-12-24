@@ -12,7 +12,7 @@ import (
 var (
 	optimisticConcurrencyFilter = regexp.MustCompile("^IsOptimisticConcurrencyEnabled +eq +(true|false)$")
 	logicalNameFilter           = regexp.MustCompile("^LogicalName +eq +'([a-z][a-z0-9_]*)'$")
-	attributeTypeFilter         = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier|Lookup|Customer|Owner|Picklist|Boolean)'$")
+	attributeTypeFilter         = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier|Lookup|Customer|Owner|Picklist|Boolean|Integer)'$")
 )
 
 type metadataScope uint8

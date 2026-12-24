@@ -99,6 +99,7 @@
 <EnumType Name="AttributeTypeCode">
   <Member Name="Boolean" Value="0"/>
   <Member Name="Customer" Value="1"/>
+  <Member Name="Integer" Value="5"/>
   <Member Name="Lookup" Value="6"/>
   <Member Name="Owner" Value="9"/>
   <Member Name="Picklist" Value="11"/>

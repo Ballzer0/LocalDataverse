@@ -236,12 +236,9 @@ func weakRecordETag(version string) string {
 }
 
 func customRecordPayload(row records.Record) map[string]any {
-	out := make(map[string]any, len(row.Values)+len(row.BooleanValues)+1)
+	out := make(map[string]any, len(row.Values)+1)
 	for name, value := range row.Values {
-		out[name] = value
-	}
-	for name, value := range row.BooleanValues {
-		out[name] = value
+		out[name] = value.Value()
 	}
 	if row.Version != "" {
 		tag := weakRecordETag(row.Version)
@@ -671,6 +668,7 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 		return nil, false
 	}
 	d := json.NewDecoder(strings.NewReader(string(raw)))
+	d.UseNumber()
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return nil, false
 	}
@@ -700,6 +698,12 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 			value = records.TextValue(v)
 		case bool:
 			value = records.BooleanValue(v)
+		case json.Number:
+			parsed, err := strconv.ParseInt(string(v), 10, 32)
+			if err != nil {
+				return nil, false
+			}
+			value = records.IntegerValue(int32(parsed))
 		default:
 			return nil, false
 		}
