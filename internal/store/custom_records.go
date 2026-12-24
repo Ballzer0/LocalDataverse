@@ -88,27 +88,29 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 }
 
 // The expression expects the trusted catalog attribute alias a.
-const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer') OR EXISTS (
+const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','Picklist') OR EXISTS (
             SELECT 1 FROM catalog_record_routes r
             JOIN pg_catalog.pg_namespace n ON n.nspname='record_data'
             JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=r.relation_name
             JOIN pg_catalog.pg_attribute col ON col.attrelid=c.oid
             WHERE r.table_id=a.table_id AND col.attname=a.logical_name
-                AND col.atttypid=CASE a.attribute_type WHEN 'Boolean' THEN 'pg_catalog.bool'::regtype WHEN 'Integer' THEN 'pg_catalog.int4'::regtype END AND col.attnum>0 AND NOT col.attisdropped
+                AND col.atttypid=CASE a.attribute_type WHEN 'Boolean' THEN 'pg_catalog.bool'::regtype WHEN 'Integer' THEN 'pg_catalog.int4'::regtype WHEN 'Picklist' THEN 'pg_catalog.int4'::regtype END AND col.attnum>0 AND NOT col.attisdropped
         )`
 
 func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
 	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,
-        `+scalarPhysicalColumnSQL+`
+        `+scalarPhysicalColumnSQL+`, a.attribute_type <> 'Picklist' OR `+choiceDefinitionSQL+` IS NOT NULL
         FROM catalog_attributes a WHERE a.table_id=$1::uuid ORDER BY a.logical_name`, tableID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (c customColumn, e error) {
-		var physicalTypeMatches bool
-		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary, &physicalTypeMatches)
+		var physicalTypeMatches, choiceDefined bool
+		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary, &physicalTypeMatches, &choiceDefined)
 		if e == nil && !physicalTypeMatches {
 			e = fmt.Errorf("custom scalar attribute does not match its physical PostgreSQL type")
+		} else if e == nil && !choiceDefined {
+			e = fmt.Errorf("custom Picklist attribute lacks a local or global choice definition")
 		}
 		return
 	})
@@ -430,7 +432,7 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 		if security.CanField(p, entitySet, c.name, "read", c.secured) {
 			projected = append(projected, c)
 			expr := pgx.Identifier{c.name}.Sanitize()
-			if c.kind != "Boolean" && c.kind != "Integer" {
+			if c.kind != "Boolean" && c.kind != "Integer" && c.kind != "Picklist" {
 				expr += "::text"
 			}
 			projection = append(projection, expr)
@@ -448,7 +450,7 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 }
 
 func supportedCustomColumn(c customColumn) bool {
-	return recordIdentifier.MatchString(c.name) && (c.kind == "String" || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer")
+	return recordIdentifier.MatchString(c.name) && (c.kind == "String" || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist")
 }
 
 func (c customColumn) validPrimary() bool {

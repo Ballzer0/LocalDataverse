@@ -116,7 +116,7 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 			}
 			*args = append(*args, match.Value == "true")
 			return column + op + placeholder + "::boolean", nil
-		case match.Kind == records.IntegerLiteral && c.kind == "Integer":
+		case match.Kind == records.IntegerLiteral && (c.kind == "Integer" || c.kind == "Picklist"):
 			parsed, err := strconv.ParseInt(match.Value, 10, 32)
 			if err != nil {
 				return "", records.ErrInvalidFilter

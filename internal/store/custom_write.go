@@ -193,16 +193,17 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		customColumn
 		maxLength           *int
 		physicalTypeMatches bool
+		choiceID            *string
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,`+scalarPhysicalColumnSQL+`
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
 	if err != nil {
 		return nil, err
 	}
 	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c writableColumn, e error) {
-		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.physicalTypeMatches)
+		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.physicalTypeMatches, &c.choiceID)
 		return
 	})
 	if err != nil {
@@ -215,7 +216,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	out := make([]customWriteField, 0, len(changes))
 	for _, field := range fields {
 		c, ok := byName[field]
-		if !ok || c.primary || c.name == route.primary || !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier" && c.kind != "Boolean" && c.kind != "Integer") {
+		if !ok || c.primary || c.name == route.primary || !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier" && c.kind != "Boolean" && c.kind != "Integer" && c.kind != "Picklist") {
 			return nil, records.ErrInvalidUpdate
 		}
 		if !security.CanField(p, entitySet, c.name, op, c.secured) {
@@ -225,12 +226,23 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		cast := "::text"
 		text, isText := value.Text()
 		switch c.kind {
-		case "Integer":
+		case "Integer", "Picklist":
 			if !c.physicalTypeMatches {
 				return nil, fmt.Errorf("custom scalar attribute does not match its physical PostgreSQL type")
 			}
-			if _, isInteger := value.Integer(); !value.IsNull() && !isInteger {
+			integer, isInteger := value.Integer()
+			if !value.IsNull() && !isInteger {
 				return nil, records.ErrInvalidUpdate
+			}
+			if c.kind == "Picklist" {
+				if c.choiceID == nil {
+					return nil, fmt.Errorf("custom Picklist attribute lacks a local or global choice definition")
+				}
+				if !value.IsNull() {
+					if err := requireChoiceOption(ctx, tx, *c.choiceID, integer); err != nil {
+						return nil, err
+					}
+				}
 			}
 			cast = "::integer"
 		case "Boolean":

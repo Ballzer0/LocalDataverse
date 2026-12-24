@@ -14,7 +14,7 @@ func (c *customReadCell) destination(kind string) any {
 	switch kind {
 	case "Boolean":
 		return &c.flag
-	case "Integer":
+	case "Integer", "Picklist":
 		return &c.integer
 	default:
 		return &c.text
