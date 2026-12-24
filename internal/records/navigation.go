@@ -34,12 +34,13 @@ type RecordExpansion struct {
 }
 
 type ExpandedRecord struct {
-	Record  Record
-	Related map[string]RelatedRecord
+	SourceID string // canonical primary identity for continuation URLs
+	Record   Record
+	Related  map[string]RelatedRecord
 }
 
 type CustomExpander interface {
-	CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expands []RecordExpansion, pageSize int) (ExpandedRecord, error)
+	CustomExpandedRecord(ctx context.Context, p security.Principal, source RecordReference, selected map[string]bool, expands []RecordExpansion, pageSize int) (ExpandedRecord, error)
 }
 
 // RecordReference denotes a parsed same-service GUID or alternate-key reference.

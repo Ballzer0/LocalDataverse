@@ -980,7 +980,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", base+"fixture_records(private='Protected%20content')", "reader", "", 403)
 	request("GET", base+"fixture_records(private='Protected%20content')", "admin", "", 400)
 	request("GET", altPath+"?$top=1", "reader", "", 400)
-	request("GET", altPath+"?$expand=Keys", "reader", "", 400)
+	request("GET", altPath+"?$expand=Keys", "reader", "", 404)
 	request("GET", altPath+"?$select=internal_note", "reader", "", 400)
 	request("PATCH", altPath, "admin", `{"title":"forbidden"}`, 404)
 	request("DELETE", altPath, "admin", "", 404)
@@ -3691,6 +3691,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refValue(nil)
 	request("GET", bindingAlias+"/parentAccount", "reader", "", 204)
 	request("GET", bindingAlias+"/parentAccount?$select=nonexistent", "reader", "", 400)
+	_, nullAlias := request("GET", bindingAlias+"?$expand=parentAccount", "reader", "", 200)
+	if !strings.Contains(nullAlias, `"parentAccount":null`) {
+		t.Fatalf("null alternate expansion: %s", nullAlias)
+	}
+	request("GET", bindingAlias+"?$expand="+url.QueryEscape("parentAccount($select=nonexistent)"), "reader", "", 400)
 	refWrite("PUT", sourceRef, "reader", aliasRefBody(originalTargetAlias), 204)
 	refValue(&originalParent)
 	requestWithHeaders("DELETE", sourceRef, "reader", "", 501, http.Header{"If-Match": {"*"}})
@@ -4190,6 +4195,99 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	request("GET", aliasManyParents+"?$filter="+url.QueryEscape("private eq 'Protected target data'"), "reader", "", 403)
 	request("GET", aliasManyParents+"?$orderby=private", "reader", "", 403)
+	// Expansion with an alternate source reads the parent and every sibling
+	// under the same authorization policy and snapshot as the GUID route.
+	aliasExpand := strings.Replace(multiPath, customRecordPath, bindingAlias, 1)
+	_, guidExpansion := request("GET", multiPath, "reader", "", 200)
+	_, aliasExpansion := request("GET", aliasExpand, "reader", "", 200)
+	if aliasExpansion != guidExpansion || strings.Contains(aliasExpansion, "Protected target data") {
+		t.Fatalf("alternate sibling expansion: %s vs %s", aliasExpansion, guidExpansion)
+	}
+	_, adminExpansion := request("GET", aliasExpand, "admin", "", 200)
+	if !strings.Contains(adminExpansion, "Protected target data") {
+		t.Fatal("authorized alternate expansion suppressed protected field")
+	}
+	aliasMixed := bindingAlias + "?$select=title&$expand=" + url.QueryEscape("parentAccount($select=title),manyParents($select=title)")
+	mixedGUID := strings.Replace(aliasMixed, bindingAlias, customRecordPath, 1)
+	_, guidMixed := request("GET", mixedGUID, "reader", "", 200, "odata.maxpagesize=1")
+	_, aliasMixedBody := request("GET", aliasMixed, "reader", "", 200, "odata.maxpagesize=1")
+	if aliasMixedBody != guidMixed {
+		t.Fatalf("alternate mixed expansion: %s vs %s", aliasMixedBody, guidMixed)
+	}
+	aliasRoot := base + manyParentAlias
+	rootGUID := base + targetKey(navRecordID)
+	siblings := "?$select=title&$expand=" + url.QueryEscape("fixtureChildren($select=id,title;$filter=id ne "+sortKeyPrefix+"4;$orderby=id asc),manyChildren($select=id;$orderby=id asc)")
+	h, aliasSiblings := request("GET", aliasRoot+siblings, "reader", "", 200, "odata.maxpagesize=1")
+	_, guidSiblings := request("GET", rootGUID+siblings, "reader", "", 200, "odata.maxpagesize=1")
+	if aliasSiblings != guidSiblings || h.Get("Preference-Applied") != "odata.maxpagesize=1" {
+		t.Fatalf("alternate collection sibling expansion: %s vs %s", aliasSiblings, guidSiblings)
+	}
+	var siblingPage struct {
+		ID          string           `json:"id"`
+		Reverse     []map[string]any `json:"fixtureChildren"`
+		Many        []map[string]any `json:"manyChildren"`
+		ReverseNext string           `json:"fixtureChildren@odata.nextLink"`
+		ManyNext    string           `json:"manyChildren@odata.nextLink"`
+	}
+	if err := json.Unmarshal([]byte(aliasSiblings), &siblingPage); err != nil || siblingPage.ID != navRecordID ||
+		len(siblingPage.Reverse) != 1 || len(siblingPage.Many) != 1 ||
+		!strings.HasPrefix(siblingPage.ReverseNext, reversePath+"?") ||
+		!strings.HasPrefix(siblingPage.ManyNext, manyChildren+"?") {
+		t.Fatalf("alternate expansion canonical links: %s", aliasSiblings)
+	}
+	_, expansionRemainder := request("GET", siblingPage.ReverseNext, "reader", "", 200)
+	_, manyRemainder := request("GET", siblingPage.ManyNext, "reader", "", 200)
+	for _, pair := range []struct{ path, alias string }{
+		{siblingPage.ReverseNext, aliasReverse}, {siblingPage.ManyNext, aliasManyChildren},
+	} {
+		request("GET", pair.alias+"?"+strings.SplitN(pair.path, "?", 2)[1], "reader", "", 400)
+	}
+	limitedExpansion := "?$expand=" + url.QueryEscape("fixtureChildren($select=id;$top=1),manyChildren($select=id;$top=0)")
+	_, limitedAlias := request("GET", aliasRoot+limitedExpansion, "reader", "", 200)
+	_, limitedGUID := request("GET", rootGUID+limitedExpansion, "reader", "", 200)
+	if limitedAlias != limitedGUID || strings.Contains(limitedAlias, "@odata.nextLink") {
+		t.Fatalf("alternate limited expansion: %s", limitedAlias)
+	}
+	request("GET", bindingAliasMissing+expandQuery, "reader", "", 404)
+	request("GET", base+"navigation_parents(integration_region='north')"+siblings, "reader", "", 400)
+	for _, invalid := range []string{"parentAccount,parentAccount", "parentAccount($expand=other)", "parentAccount($top=1)", "a,b,c,d,e,f,g,h,i"} {
+		request("GET", bindingAlias+"?$expand="+url.QueryEscape(invalid), "reader", "", 400)
+	}
+	request("GET", bindingAlias+"?$expand=parentAccount,notRouted", "reader", "", 404)
+	request("GET", aliasRoot+siblings, "reader", "", 400, "odata.maxpagesize=0")
+	request("GET", aliasMixed, "unknown", "", 403)
+	// The unchanged parent's ETag must not suppress a changed related row.
+	_, parentOnly := request("GET", bindingAlias+"?$select=id", "reader", "", 200)
+	unchangedTag := tagOf(parentOnly)
+	_, raw = retrieveIfChanged(bindingAlias+expandQuery, "reader", unchangedTag, 200)
+	if tagOf(raw) != unchangedTag {
+		t.Fatalf("alternate expanded ETag missing: %s", raw)
+	}
+	var priorRelatedTitle string
+	if err := fixtures.QueryRow(ctx, `SELECT title FROM record_data.navigation_parents WHERE id=$1`, navRecordID).Scan(&priorRelatedTitle); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.navigation_parents SET title='Alternate expansion refreshed' WHERE id=$1`, navRecordID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = retrieveIfChanged(bindingAlias+expandQuery, "reader", unchangedTag, 200)
+	if !strings.Contains(raw, "Alternate expansion refreshed") || tagOf(raw) != unchangedTag {
+		t.Fatalf("alternate conditional expansion stale: %s", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.navigation_parents SET title=$1 WHERE id=$2`, priorRelatedTitle, navRecordID); err != nil {
+		t.Fatal(err)
+	}
+	// Revoking any sibling's permission fails the entire response.
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='alternate_lookup' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, deniedAlias := request("GET", aliasExpand, "reader", "", 403)
+	if strings.Contains(deniedAlias, "parentAccount") || strings.Contains(deniedAlias, routeRowID) {
+		t.Fatalf("partial denied expansion: %s", deniedAlias)
+	}
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','alternate_lookup','read')`, role); err != nil {
+		t.Fatal(err)
+	}
 	_, aliasFirst := request("GET", aliasReverse+"?$select=id", "reader", "", 200, "odata.maxpagesize=1")
 	_, aliasNext := readPage(aliasFirst)
 	_, expectedNext := request("GET", aliasNext, "reader", "", 200)
@@ -4197,7 +4295,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		if _, err := fixtures.Exec(ctx, `DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, role, revoked); err != nil {
 			t.Fatal(err)
 		}
-		for _, path := range []string{aliasLookup, bindingAliasMissing + "/parentAccount", aliasReverse, missingAliasReverse + "/$count", aliasManyParents, aliasManyChildren, aliasNext} {
+		for _, path := range []string{aliasLookup, bindingAliasMissing + "/parentAccount", aliasReverse, missingAliasReverse + "/$count", aliasManyParents, aliasManyChildren, aliasNext, aliasMixed, aliasRoot + siblings, siblingPage.ReverseNext, siblingPage.ManyNext} {
 			request("GET", path, "reader", "", 403)
 		}
 		if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,$2,'read','global')`, role, revoked); err != nil {
@@ -4207,7 +4305,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='read'`, role); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{aliasLookup, bindingAliasMissing + "/parentAccount", aliasReverse, missingAliasReverse + "/$count", aliasNext} {
+	for _, path := range []string{aliasLookup, bindingAliasMissing + "/parentAccount", aliasReverse, missingAliasReverse + "/$count", aliasNext, aliasMixed, aliasRoot + siblings, siblingPage.ReverseNext} {
 		request("GET", path, "reader", "", 403)
 	}
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES ($1,'fixture_records','parent_lookup','read')`, role); err != nil {
@@ -4229,6 +4327,15 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	_, actualNext := request("GET", aliasNext, "reader", "", 200)
 	if actualNext != expectedNext {
 		t.Fatalf("alias reassignment changed continuation: %s != %s", actualNext, expectedNext)
+	}
+	_, postRenameReverse := request("GET", siblingPage.ReverseNext, "reader", "", 200)
+	_, postRenameMany := request("GET", siblingPage.ManyNext, "reader", "", 200)
+	if postRenameReverse != expansionRemainder || postRenameMany != manyRemainder {
+		t.Fatal("alias reassignment changed expanded continuation identity")
+	}
+	_, reassignedExpansion := request("GET", aliasRoot+siblings, "reader", "", 200, "odata.maxpagesize=1")
+	if !strings.Contains(reassignedExpansion, emptyParentID) || strings.Contains(reassignedExpansion, "fixtureChildren@odata.nextLink") {
+		t.Fatalf("new alias expansion retained old parent: %s", reassignedExpansion)
 	}
 
 	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=$1`, bindAliasID); err != nil {

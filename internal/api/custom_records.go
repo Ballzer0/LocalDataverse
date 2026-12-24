@@ -90,7 +90,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	query, ok := parseCustomReadOptionsMode(r.URL.RawQuery, id != "" || alternate != nil, id != "")
+	query, ok := parseCustomReadOptionsMode(r.URL.RawQuery, id != "" || alternate != nil, id != "" || alternate != nil)
 	if !ok {
 		problem(w, 400, "Unsupported or invalid custom record query.")
 		return
@@ -127,8 +127,12 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 				Selected: expand.query.selected, Top: expand.query.top, Filter: expand.query.filter, Order: expand.query.order})
 		}
 		var row records.ExpandedRecord
-		row, err = expander.CustomExpandedRecord(r.Context(), p, entitySet, id, query.selected, expansions, size)
+		row, err = expander.CustomExpandedRecord(r.Context(), p, records.RecordReference{EntitySet: entitySet, ID: id, Alternate: alternate}, query.selected, expansions, size)
 		if err == nil {
+			if !guid.MatchString(row.SourceID) {
+				problem(w, 500, "Invalid expanded record identity.")
+				return
+			}
 			// A parent version says nothing about expanded records.
 			if version != nil && row.Record.Version == "" {
 				operationProblem(w, records.ErrVersionUnsupported)
@@ -153,7 +157,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 				hasPagedCollection = hasPagedCollection || expand.query.top < 0
 				result[expand.name] = customRecordList(related.Collection.Rows)
 				if related.Collection.NextAfter != "" {
-					scope := entitySet + "(" + id + ")/" + expand.name
+					scope := entitySet + "(" + row.SourceID + ")/" + expand.name
 					result[expand.name+"@odata.nextLink"] = customNextLink(entitySet, scope, related.Collection.NextAfter, expand.query, size)
 				}
 			}

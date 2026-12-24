@@ -142,10 +142,10 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, a
 	return out, nil
 }
 
-func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool, expands []records.RecordExpansion, pageSize int) (records.ExpandedRecord, error) {
+func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, address records.RecordReference, selected map[string]bool, expands []records.RecordExpansion, pageSize int) (records.ExpandedRecord, error) {
 	var out records.ExpandedRecord
-	if id == "" {
-		return out, records.ErrNotFound
+	if address.EntitySet == "" || !validReferenceIdentity(address) {
+		return out, records.ErrInvalidNavigationQuery
 	}
 	pageRequest := records.PageRequest{Top: -1, PageSize: pageSize}
 	if len(expands) < 1 || len(expands) > records.MaxRecordExpansions || !validCustomPage(pageRequest) {
@@ -156,14 +156,29 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 		return out, err
 	}
 	defer tx.Rollback(ctx)
-	source, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
+	source, err := loadCustomRoute(ctx, tx, p, address.EntitySet, "read")
 	if err != nil {
 		return out, err
 	}
-	page, err := readCustomRoute(ctx, tx, p, source, entitySet, id, selected, records.PageRequest{}, nil)
+	var alternate *resolvedAlternateKey
+	if address.Alternate != nil {
+		resolved, err := resolveAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
+		if err != nil {
+			return out, err
+		}
+		alternate = &resolved
+	}
+	// The parent projection and its GUID are obtained together, using
+	// the same read-only snapshot as every related record.
+	page, err := readCustomRouteByKey(ctx, tx, p, source, address.EntitySet, address.ID, alternate, selected, records.PageRequest{}, nil)
 	if err != nil {
 		return out, err
 	}
+	primary := page.Rows[0].Values[source.primary]
+	if primary == nil || !validCustomGUID(*primary) {
+		return out, fmt.Errorf("invalid expanded record identity")
+	}
+	canonical := records.RecordReference{EntitySet: address.EntitySet, ID: *primary}
 	related := make(map[string]records.RelatedRecord, len(expands))
 	for _, expand := range expands {
 		if _, duplicate := related[expand.Name]; duplicate {
@@ -171,7 +186,7 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 		}
 		page := pageRequest
 		page.Top, page.Filter, page.Order = expand.Top, expand.Filter, expand.Order
-		value, err := readRelatedRecord(ctx, tx, p, source, records.RecordReference{EntitySet: entitySet, ID: id}, expand.Name, expand.Selected, page, page.Top >= 0 || page.Filter != nil || page.Order != nil)
+		value, err := readRelatedRecord(ctx, tx, p, source, canonical, expand.Name, expand.Selected, page, page.Top >= 0 || page.Filter != nil || page.Order != nil)
 		if err != nil {
 			return out, err
 		}
@@ -180,7 +195,7 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 	if err := tx.Commit(ctx); err != nil {
 		return out, err
 	}
-	return records.ExpandedRecord{Record: page.Rows[0], Related: related}, nil
+	return records.ExpandedRecord{SourceID: canonical.ID, Record: page.Rows[0], Related: related}, nil
 }
 
 // The direct navigation and expansion paths resolve the same relationship,
