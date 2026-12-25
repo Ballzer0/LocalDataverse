@@ -291,6 +291,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatalf("unexpected keyed String cast: %s", raw)
 	}
 	testRequiredLevelMetadata(t, ctx, fixtures, request, keyed, tableID, nameID)
+	testStringFormatMetadata(t, ctx, fixtures, request, keyed, tableID, nameID)
 	request("GET", keyed+"/Attributes("+nameID+")/"+stringAttributeCast, "reader", "", 200)
 	request("GET", keyed+"/Attributes("+nameID+")/"+guidAttributeCast, "reader", "", 404)
 	request("GET", keyed+"/Attributes(LogicalName='accountid')/"+guidAttributeCast, "reader", "", 200)

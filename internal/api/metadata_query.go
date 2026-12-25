@@ -10,6 +10,9 @@ import (
 )
 
 var (
+	stringFormatFilter     = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.StringFormat'(Email|Text|TextArea|Url|TickerSymbol|PhoneticGuide|VersionNumber|Phone|Json|RichText)'$`)
+	stringFormatNameFilter = regexp.MustCompile(`^FormatName/Value +eq +'(Text|Email|TextArea|Url|TickerSymbol|VersionNumber|Phone|Json|RichText)'$`)
+
 	requiredLevelFilter         = regexp.MustCompile(`^RequiredLevel/Value +eq +Microsoft\.Dynamics\.CRM\.AttributeRequiredLevel'(None|SystemRequired|ApplicationRequired|Recommended)'$`)
 	optimisticConcurrencyFilter = regexp.MustCompile("^IsOptimisticConcurrencyEnabled +eq +(true|false)$")
 	logicalNameFilter           = regexp.MustCompile("^LogicalName +eq +'([a-z][a-z0-9_]*)'$")
@@ -40,6 +43,8 @@ type metadataQuery struct {
 	relationshipEntity1, relationshipEntity2 string
 	attributeType                            string
 	requiredLevel                            string
+	stringFormat                             string
+	stringFormatName                         string
 	optimisticConcurrency                    *bool
 	tableExpands                             []tableExpand
 	choiceExpands                            map[string]bool // true requests only Options and the key
@@ -140,6 +145,10 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				out.logicalName = m[1]
 			} else if m := attributeTypeFilter.FindStringSubmatch(value); isAttribute && m != nil {
 				out.attributeType = m[1]
+			} else if m := stringFormatFilter.FindStringSubmatch(value); isAttribute && cast == stringAttributeCast && m != nil {
+				out.stringFormat = m[1]
+			} else if m := stringFormatNameFilter.FindStringSubmatch(value); isAttribute && cast == stringAttributeCast && m != nil {
+				out.stringFormatName = m[1]
 			} else if m := requiredLevelFilter.FindStringSubmatch(value); isAttribute && m != nil {
 				out.requiredLevel = m[1]
 			} else if m := optimisticConcurrencyFilter.FindStringSubmatch(value); scope == tableCollection && m != nil {

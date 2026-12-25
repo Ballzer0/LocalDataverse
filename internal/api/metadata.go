@@ -104,6 +104,7 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 	switch cast {
 	case stringAttributeCast:
 		row["MaxLength"] = a.StringMaxLength
+		row["Format"], row["FormatName"] = stringFormatProperties(a.StringFormatName)
 	case integerAttributeCast:
 		row["MinValue"], row["MaxValue"], row["Format"] = a.IntegerMinValue, a.IntegerMaxValue, a.IntegerFormat
 	case lookupAttributeCast:
@@ -114,6 +115,22 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 		row["Targets"] = targets
 	}
 	return row
+}
+
+// Store only the modern format name, deriving the legacy compatibility
+// value according to Microsoft's documented retrieval behavior.
+type stringFormatName struct{ Value string }
+
+func stringFormatProperties(name *string) (*string, *stringFormatName) {
+	if name == nil {
+		return nil, nil
+	}
+	legacy := *name
+	switch legacy {
+	case "Phone", "Json", "RichText":
+		legacy = "Text"
+	}
+	return &legacy, &stringFormatName{Value: *name}
 }
 
 // Called only after normal bearer authentication and active local provisioning.
@@ -242,6 +259,14 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 		}
 		if query.requiredLevel != "" && (a.RequiredLevel == nil || a.RequiredLevel.Value != query.requiredLevel) {
 			continue
+		}
+		if query.stringFormat != "" || query.stringFormatName != "" {
+			legacy, modern := stringFormatProperties(a.StringFormatName)
+			if legacy == nil || modern == nil ||
+				(query.stringFormat != "" && *legacy != query.stringFormat) ||
+				(query.stringFormatName != "" && modern.Value != query.stringFormatName) {
+				continue
+			}
 		}
 		row := metadataProjection(attributeProperties(a, query.language, query.cast), query.selected)
 		for name, optionsOnly := range query.choiceExpands {

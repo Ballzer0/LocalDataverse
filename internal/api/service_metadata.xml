@@ -81,7 +81,24 @@
 </EnumType>
 <EntityType Name="StringAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="MaxLength" Type="Edm.Int32"/>
+  <Property Name="Format" Type="Microsoft.Dynamics.CRM.StringFormat"/>
+  <Property Name="FormatName" Type="Microsoft.Dynamics.CRM.StringFormatName"/>
 </EntityType>
+<ComplexType Name="StringFormatName">
+  <Property Name="Value" Type="Edm.String"/>
+</ComplexType>
+<EnumType Name="StringFormat">
+  <Member Name="Email" Value="0"/>
+  <Member Name="Text" Value="1"/>
+  <Member Name="TextArea" Value="2"/>
+  <Member Name="Url" Value="3"/>
+  <Member Name="TickerSymbol" Value="4"/>
+  <Member Name="PhoneticGuide" Value="5"/>
+  <Member Name="VersionNumber" Value="6"/>
+  <Member Name="Phone" Value="7"/>
+  <Member Name="Json" Value="8"/>
+  <Member Name="RichText" Value="9"/>
+</EnumType>
 <EntityType Name="IntegerAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="MinValue" Type="Edm.Int32"/>
   <Property Name="MaxValue" Type="Edm.Int32"/>

@@ -101,6 +101,30 @@ func TestMetadataServiceModel(t *testing.T) {
 	if len(requiredProps) != 0 {
 		t.Fatalf("missing required level CSDL: %v", requiredProps)
 	}
+	stringFormats := map[string]int{"Email": 0, "Text": 1, "TextArea": 2, "Url": 3, "TickerSymbol": 4, "PhoneticGuide": 5, "VersionNumber": 6, "Phone": 7, "Json": 8, "RichText": 9}
+	for _, enum := range doc.Schema.Enums {
+		if enum.Name != "StringFormat" {
+			continue
+		}
+		for _, member := range enum.Members {
+			if n, ok := stringFormats[member.Name]; !ok || n != member.Value {
+				t.Fatalf("bad StringFormat member: %#v", member)
+			}
+			delete(stringFormats, member.Name)
+		}
+	}
+	if len(stringFormats) != 0 {
+		t.Fatalf("missing StringFormat members: %v", stringFormats)
+	}
+	var formatNameOK bool
+	for _, typ := range doc.Schema.ComplexTypes {
+		if typ.Name == "StringFormatName" {
+			formatNameOK = len(typ.Properties) == 1 && typ.Properties[0].Name == "Value" && typ.Properties[0].Type == "Edm.String"
+		}
+	}
+	if !formatNameOK {
+		t.Fatal("missing StringFormatName complex type")
+	}
 	sets := map[string]string{}
 	for _, entry := range doc.Schema.Container.Sets {
 		sets[entry.Name] = entry.Type
@@ -144,6 +168,18 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 			if typ.Name == "LookupAttributeMetadata" && field.Name == "Targets" && field.Type != "Collection(Edm.String)" {
 				t.Errorf("unexpected Targets CSDL type: %s", field.Type)
+			}
+		}
+		if typ.Name == "StringAttributeMetadata" {
+			want := map[string]string{"MaxLength": "Edm.Int32", "Format": crmTypeNamespace + "StringFormat", "FormatName": crmTypeNamespace + "StringFormatName"}
+			for _, field := range typ.Properties {
+				if field.Type != want[field.Name] {
+					t.Fatalf("unexpected String metadata property: %#v", field)
+				}
+				delete(want, field.Name)
+			}
+			if len(want) != 0 {
+				t.Fatalf("missing String metadata properties: %v", want)
 			}
 		}
 		if typ.Name == "IntegerAttributeMetadata" {

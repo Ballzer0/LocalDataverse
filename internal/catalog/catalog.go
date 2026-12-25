@@ -51,6 +51,7 @@ type Attribute struct {
 	Secured                  bool
 	RequiredLevel            *RequiredLevel
 	StringMaxLength          *int32
+	StringFormatName         *string
 	IntegerMinValue          *int32
 	IntegerMaxValue          *int32
 	IntegerFormat            *string
