@@ -62,11 +62,23 @@
   <Property Name="LogicalName" Type="Edm.String"/>
   <Property Name="SchemaName" Type="Edm.String"/>
   <Property Name="AttributeType" Type="Microsoft.Dynamics.CRM.AttributeTypeCode"/>
+  <Property Name="RequiredLevel" Type="Microsoft.Dynamics.CRM.AttributeRequiredLevelManagedProperty"/>
   <Property Name="IsPrimaryId" Type="Edm.Boolean"/>
   <Property Name="IsSecured" Type="Edm.Boolean"/>
   <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
   <Property Name="Description" Type="Microsoft.Dynamics.CRM.Label"/>
 </EntityType>
+<ComplexType Name="AttributeRequiredLevelManagedProperty">
+  <Property Name="Value" Type="Microsoft.Dynamics.CRM.AttributeRequiredLevel"/>
+  <Property Name="CanBeChanged" Type="Edm.Boolean"/>
+  <Property Name="ManagedPropertyLogicalName" Type="Edm.String"/>
+</ComplexType>
+<EnumType Name="AttributeRequiredLevel">
+  <Member Name="None" Value="0"/>
+  <Member Name="SystemRequired" Value="1"/>
+  <Member Name="ApplicationRequired" Value="2"/>
+  <Member Name="Recommended" Value="3"/>
+</EnumType>
 <EntityType Name="StringAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="MaxLength" Type="Edm.Int32"/>
 </EntityType>

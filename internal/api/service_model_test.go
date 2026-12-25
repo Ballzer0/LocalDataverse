@@ -41,6 +41,10 @@ func TestMetadataServiceModel(t *testing.T) {
 					Value int    `xml:"Value,attr"`
 				} `xml:"Member"`
 			} `xml:"EnumType"`
+			ComplexTypes []struct {
+				Name       string      `xml:"Name,attr"`
+				Properties []namedType `xml:"Property"`
+			} `xml:"ComplexType"`
 			Types []struct {
 				Name       string      `xml:"Name,attr"`
 				Base       string      `xml:"BaseType,attr"`
@@ -66,6 +70,36 @@ func TestMetadataServiceModel(t *testing.T) {
 	}
 	if len(formats) != 0 {
 		t.Errorf("missing IntegerFormat members: %#v", formats)
+	}
+	requiredLevels := map[string]int{"None": 0, "SystemRequired": 1, "ApplicationRequired": 2, "Recommended": 3}
+	for _, enum := range doc.Schema.Enums {
+		if enum.Name != "AttributeRequiredLevel" {
+			continue
+		}
+		for _, member := range enum.Members {
+			if n, ok := requiredLevels[member.Name]; !ok || n != member.Value {
+				t.Fatalf("invalid required level enum: %#v", member)
+			}
+			delete(requiredLevels, member.Name)
+		}
+	}
+	if len(requiredLevels) != 0 {
+		t.Fatalf("missing required levels: %v", requiredLevels)
+	}
+	requiredProps := map[string]string{"Value": crmTypeNamespace + "AttributeRequiredLevel", "CanBeChanged": "Edm.Boolean", "ManagedPropertyLogicalName": "Edm.String"}
+	for _, typ := range doc.Schema.ComplexTypes {
+		if typ.Name != "AttributeRequiredLevelManagedProperty" {
+			continue
+		}
+		for _, field := range typ.Properties {
+			if requiredProps[field.Name] != field.Type {
+				t.Fatalf("invalid required level CSDL: %#v", field)
+			}
+			delete(requiredProps, field.Name)
+		}
+	}
+	if len(requiredProps) != 0 {
+		t.Fatalf("missing required level CSDL: %v", requiredProps)
 	}
 	sets := map[string]string{}
 	for _, entry := range doc.Schema.Container.Sets {
@@ -104,6 +138,9 @@ func TestMetadataServiceModel(t *testing.T) {
 			props[field.Name] = true
 			if typ.Name == "EntityMetadata" && field.Name == "IsOptimisticConcurrencyEnabled" && field.Type != "Edm.Boolean" {
 				t.Errorf("incorrect optimistic concurrency CSDL type: %s", field.Type)
+			}
+			if typ.Name == "AttributeMetadata" && field.Name == "RequiredLevel" && field.Type != crmTypeNamespace+"AttributeRequiredLevelManagedProperty" {
+				t.Fatalf("bad RequiredLevel property type: %s", field.Type)
 			}
 			if typ.Name == "LookupAttributeMetadata" && field.Name == "Targets" && field.Type != "Collection(Edm.String)" {
 				t.Errorf("unexpected Targets CSDL type: %s", field.Type)

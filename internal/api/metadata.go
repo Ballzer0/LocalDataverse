@@ -100,7 +100,7 @@ func matchesAttributeCast(cast, attributeType string) bool {
 
 func attributeProperties(a catalog.Attribute, language int, cast string) map[string]any {
 	row := map[string]any{"MetadataId": a.ID, "LogicalName": a.LogicalName, "SchemaName": a.SchemaName,
-		"AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured, "DisplayName": labelProperty(a.DisplayName, language), "Description": labelProperty(a.Description, language)}
+		"RequiredLevel": a.RequiredLevel, "AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured, "DisplayName": labelProperty(a.DisplayName, language), "Description": labelProperty(a.Description, language)}
 	switch cast {
 	case stringAttributeCast:
 		row["MaxLength"] = a.StringMaxLength
@@ -238,6 +238,9 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 			continue
 		}
 		if query.attributeType != "" && a.Type != query.attributeType {
+			continue
+		}
+		if query.requiredLevel != "" && (a.RequiredLevel == nil || a.RequiredLevel.Value != query.requiredLevel) {
 			continue
 		}
 		row := metadataProjection(attributeProperties(a, query.language, query.cast), query.selected)

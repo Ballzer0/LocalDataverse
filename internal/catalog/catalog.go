@@ -34,6 +34,14 @@ type ChoiceSet struct {
 	Options  []ChoiceOption
 }
 
+// RequiredLevel is the Dataverse managed-property metadata shape. A nil
+// pointer on Attribute means the migration has not configured the facet.
+type RequiredLevel struct {
+	Value                      string
+	CanBeChanged               bool
+	ManagedPropertyLogicalName string
+}
+
 type Attribute struct {
 	ID                       string
 	LogicalName              string
@@ -41,6 +49,7 @@ type Attribute struct {
 	Type                     string
 	PrimaryID                bool
 	Secured                  bool
+	RequiredLevel            *RequiredLevel
 	StringMaxLength          *int32
 	IntegerMinValue          *int32
 	IntegerMaxValue          *int32
