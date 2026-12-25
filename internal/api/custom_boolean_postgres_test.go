@@ -71,6 +71,18 @@ func testCustomBooleanReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 			t.Fatalf("raw Boolean: %q", body)
 		}
 	}
+	for _, tc := range []struct {
+		id     string
+		want   any
+		status int
+	}{{firstID, true, 200}, {second, false, 200}, {third, nil, 204}} {
+		h, body := request("GET", collection+"("+tc.id+")/active", "reader", "", tc.status)
+		if tc.status == 200 {
+			assertJSONProperty(t, h, body, "$metadata#fixture_records("+tc.id+")/active", tc.want)
+		} else if body != "" {
+			t.Fatalf("null JSON property: %q", body)
+		}
+	}
 	read := func(id, token string) map[string]any {
 		t.Helper()
 		_, raw := request("GET", collection+"("+id+")?$select=active,private_flag", token, "", 200)

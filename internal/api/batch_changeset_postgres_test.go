@@ -672,6 +672,13 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 		t.Fatal("denied property operations changed row or version")
 	}
 	propertyRequest("reader", "PUT", targetPath+"/note", `{"value":"Standalone property"}`, propertyVersion, 204)
+	if _, body := readRecord(targetPath+"/note", 200); !strings.Contains(body, `"value":"Standalone property"`) || strings.Contains(body, `"id":`) {
+		t.Fatalf("JSON property round trip: %s", body)
+	}
+	if _, body := readRecord(targetPath+"/note/$value", 200); body != "Standalone property" {
+		t.Fatalf("raw property round trip: %q", body)
+	}
+
 	propertyRequest("reader", "DELETE", targetPath+"/note", "", propertyVersion, 412)
 	currentPropertyVersion, propertyBody := readRecord(targetPath, 200)
 	if currentPropertyVersion == propertyVersion || !strings.Contains(propertyBody, "Standalone property") {
@@ -680,6 +687,13 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	propertyAlias := postPath + "(title='Renamed%20in%20batch')"
 	propertyRequest("reader", "PUT", propertyAlias+"/title", `{"value":"Rename forbidden"}`, "", 400)
 	propertyRequest("reader", "DELETE", propertyAlias+"/note", "", currentPropertyVersion, 204)
+	if _, body := readRecord(propertyAlias+"/note", 204); body != "" {
+		t.Fatalf("cleared JSON property: %s", body)
+	}
+	if _, body := readRecord(propertyAlias+"/note/$value", 204); body != "" {
+		t.Fatalf("cleared raw property: %s", body)
+	}
+
 	if _, body := readRecord(targetPath, 200); !strings.Contains(body, `"note":null`) {
 		t.Fatal("property clear did not persist null")
 	}

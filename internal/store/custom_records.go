@@ -17,6 +17,9 @@ var _ records.CustomReader = (*Store)(nil)
 var _ records.ReadModel = (*Store)(nil)
 var _ records.CustomDeleter = (*Store)(nil)
 
+// Keep member classification and navigation collision rejection in sync.
+const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist')"
+
 var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
 type customColumn struct {

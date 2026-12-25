@@ -95,12 +95,12 @@ func parseRecordExpansions(value string) ([]customExpansion, bool) {
 	return out, true
 }
 
-func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p security.Principal, source records.RecordReference, name string, count bool) {
+func (s *server) serveCustomMember(w http.ResponseWriter, r *http.Request, p security.Principal, source records.RecordReference, name string, count bool) {
 	if r.Method != http.MethodGet {
 		unsupported(w, http.MethodGet)
 		return
 	}
-	navigator, ok := s.records.(records.CustomNavigator)
+	reader, ok := s.records.(records.CustomMemberReader)
 	if !ok {
 		problem(w, 404, "Resource not found.")
 		return
@@ -135,7 +135,31 @@ func (s *server) serveCustomNavigation(w http.ResponseWriter, r *http.Request, p
 		_, onlySelect := parseCustomReadOptions(r.URL.RawQuery, true)
 		collectionOnly = !onlySelect || preferred
 	}
-	related, err := navigator.CustomRelatedRecord(r.Context(), p, source, name, query.selected, page, collectionOnly)
+	member, err := reader.CustomRecordMember(r.Context(), p, source, name, query.selected, page, collectionOnly)
+	if err == nil && member.Property != nil {
+		if member.Related != nil || !guid.MatchString(member.Property.SourceID) {
+			problem(w, 500, "Invalid record member.")
+			return
+		}
+		if count || r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values("Prefer")) > 0 || r.ContentLength != 0 {
+			problem(w, 400, "Unsupported property read options.")
+			return
+		}
+		if member.Property.Value.IsNull() {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		jsonReply(w, 200, map[string]any{
+			"@odata.context": "$metadata#" + source.EntitySet + "(" + member.Property.SourceID + ")/" + name,
+			"value":          member.Property.Value.Value(),
+		})
+		return
+	}
+	if err == nil && member.Related == nil {
+		problem(w, 500, "Invalid record member.")
+		return
+	}
+	related := member.Related
 	switch {
 	case errors.Is(err, records.ErrInvalidProjection):
 		problem(w, 400, "Invalid record projection.")

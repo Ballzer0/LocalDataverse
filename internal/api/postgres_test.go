@@ -994,6 +994,32 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			t.Fatalf("raw property exposed inaccessible content: %s", body)
 		}
 	}
+	// The JSON property route includes only the requested scalar and a
+	// canonical field-specific context, even when addressed by alternate key.
+	for _, tc := range []struct {
+		address, field, token, want string
+		status                      int
+	}{
+		{rawPath, "title", "reader", "Route fixture", 200}, {altPath, "title", "reader", "Route fixture", 200},
+		{compositePath, "id", "reader", routeRowID, 200}, {rawPath, "private", "admin", "Protected content", 200},
+		{altPath, "private", "reader", "", 404}, {rawPath, "internal_note", "admin", "", 404},
+		{rawPath, "unknown", "reader", "", 404}, {missingAlt, "title", "reader", "", 404},
+		{rawPath, "title", "unknown", "", 403},
+	} {
+		h, body := request("GET", tc.address+"/"+tc.field, tc.token, "", tc.status)
+		if tc.status == 200 {
+			assertJSONProperty(t, h, body, "$metadata#fixture_records("+routeRowID+")/"+tc.field, tc.want)
+		}
+		if tc.status != 200 && (strings.Contains(body, "Protected content") || strings.Contains(body, "Uncataloged content")) {
+			t.Fatalf("JSON property leak: %s", body)
+		}
+	}
+	request("GET", rawPath+"/title?$select=id", "reader", "", 400)
+	request("GET", rawPath+"/title/$count", "reader", "", 400)
+	request("GET", rawPath+"/title?$top=1", "reader", "", 400)
+	request("GET", rawPath+"/title", "reader", "", 400, "odata.maxpagesize=1")
+	requestWithHeaders("GET", rawPath+"/title", "reader", "", 200, http.Header{"If-None-Match": {"null"}})
+	requestWithHeaders("GET", rawPath+"/title", "reader", "", 501, http.Header{"If-None-Match": {"*"}})
 	requestWithHeaders("GET", rawPath+"/title/$value", "reader", "", 200, http.Header{"If-None-Match": {"null"}})
 	requestWithHeaders("GET", rawPath+"/title/$value", "reader", "", 501, http.Header{"If-None-Match": {"*"}})
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES($1,'fixture_records','private','read')`, role); err != nil {
@@ -1003,10 +1029,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if raw != "Protected content" {
 		t.Fatalf("granted raw property: %q", raw)
 	}
+	propertyHeader, propertyJSON := request("GET", rawPath+"/private", "reader", "", 200)
+	assertJSONProperty(t, propertyHeader, propertyJSON, "$metadata#fixture_records("+routeRowID+")/private", "Protected content")
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private' AND operation='read'`, role); err != nil {
 		t.Fatal(err)
 	}
 	request("GET", rawPath+"/private/$value", "reader", "", 404)
+	request("GET", rawPath+"/private", "reader", "", 404)
 	// Raw reads do not treat an empty string as a null value.
 	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET private='' WHERE id=$1`, routeRowID); err != nil {
 		t.Fatal(err)
@@ -1015,14 +1044,21 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if raw != "" {
 		t.Fatalf("empty raw string: %q", raw)
 	}
+	propertyHeader, propertyJSON = request("GET", rawPath+"/private", "admin", "", 200)
+	assertJSONProperty(t, propertyHeader, propertyJSON, "$metadata#fixture_records("+routeRowID+")/private", "")
 	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET private=NULL WHERE id=$1`, routeRowID); err != nil {
 		t.Fatal(err)
 	}
 	_, raw = request("GET", rawPath+"/private/$value", "admin", "", 204)
 	if raw != "" {
-		t.Fatalf("null raw property has body: %q", raw)
+		t.Fatalf("null raw property has propertyJSON: %q", raw)
+	}
+	_, propertyJSON = request("GET", rawPath+"/private", "admin", "", 204)
+	if propertyJSON != "" {
+		t.Fatalf("null JSON property: %q", propertyJSON)
 	}
 	request("GET", rawPath+"/private/$value", "reader", "", 404)
+	request("GET", rawPath+"/private", "reader", "", 404)
 	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET private='Protected content' WHERE id=$1`, routeRowID); err != nil {
 		t.Fatal(err)
 	}
@@ -2460,7 +2496,11 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkBinding(false)
-	request("GET", customRecordPath+"/title", "admin", "", 404)
+	propertyHeader, propertyJSON = request("GET", customRecordPath+"/title", "admin", "", 200)
+	var scalar map[string]any
+	if err := json.Unmarshal([]byte(propertyJSON), &scalar); err != nil || len(scalar) != 2 || scalar["@odata.context"] != "$metadata#fixture_records("+routeRowID+")/title" || scalar["value"] == nil {
+		t.Fatalf("structural property shadowed by relationship: %s", propertyJSON)
+	}
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET referencing_navigation='parentAccount' WHERE id=$1`, navRelationshipID); err != nil {
 		t.Fatal(err)
 	}
@@ -2495,6 +2535,32 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		!strings.Contains(raw, "$metadata#navigation_parents/$entity") || strings.Contains(raw, "Protected target data") {
 		t.Fatalf("wrong lookup result or destination projection: %s", raw)
 	}
+	// A catalog collision with a newly supported Boolean must not resolve
+	// to the related row, even if the caller has both navigation grants.
+	for _, q := range []string{
+		`ALTER TABLE record_data.fixture_records ADD COLUMN flag_collision boolean DEFAULT false`,
+		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_secured) VALUES(gen_random_uuid(),'` + routeTableID + `','flag_collision','FlagCollision','Boolean',true)`,
+		`UPDATE catalog_one_to_many_relationships SET referencing_navigation='flag_collision' WHERE id='` + navRelationshipID + `'`,
+	} {
+		if _, err := fixtures.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkBinding(false)
+	request("GET", customRecordPath+"/flag_collision", "reader", "", 404)
+	propertyHeader, propertyJSON = request("GET", customRecordPath+"/flag_collision", "admin", "", 200)
+	assertJSONProperty(t, propertyHeader, propertyJSON, "$metadata#fixture_records("+routeRowID+")/flag_collision", false)
+	request("GET", customRecordPath+"?$expand=flag_collision", "admin", "", 404)
+	for _, q := range []string{
+		`UPDATE catalog_one_to_many_relationships SET referencing_navigation='parentAccount' WHERE id='` + navRelationshipID + `'`,
+		`DELETE FROM catalog_attributes WHERE table_id='` + routeTableID + `' AND logical_name='flag_collision'`,
+		`ALTER TABLE record_data.fixture_records DROP COLUMN flag_collision`,
+	} {
+		if _, err := fixtures.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkBinding(true)
 	_, raw = request("GET", navigationPath+"?$select=private", "admin", "", 200)
 	if !strings.Contains(raw, "Protected target data") || strings.Contains(raw, "Navigation target") {
 		t.Fatalf("admin projection ignored: %s", raw)

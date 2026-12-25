@@ -1,6 +1,8 @@
 package api
 
 import (
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -32,5 +34,17 @@ func TestDecodePropertyWriteScalarContract(t *testing.T) {
 		if ok != tc.ok || (ok && (!changes.StructuralOnly || len(changes.Fields) != 1 || len(changes.References) != 0)) {
 			t.Fatalf("%s %s: %t %+v %s", tc.method, tc.body, ok, changes, w.Body.String())
 		}
+	}
+}
+
+// Verify exact native JSON values and the absence of extra record fields.
+func assertJSONProperty(t *testing.T, header http.Header, body, context string, want any) {
+	t.Helper()
+	var payload map[string]any
+	decoder := json.NewDecoder(strings.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil || len(payload) != 2 || payload["@odata.context"] != context || payload["value"] != want ||
+		!strings.HasPrefix(header.Get("Content-Type"), "application/json") || header.Get("ETag") != "" {
+		t.Fatalf("JSON property: %s, headers %v; want context %s and value %#v", body, header, context, want)
 	}
 }

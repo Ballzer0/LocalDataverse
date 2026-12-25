@@ -64,6 +64,15 @@ func testPostgresReadBatch(t *testing.T, ctx context.Context, srv *httptest.Serv
 	if len(raw) != 3 || raw[1].status != 204 || raw[1].body != "" {
 		t.Fatalf("administrator raw batch: %+v", raw)
 	}
+	jsonOps := []string{batchGET(recordPath + "/id"), batchGET(recordPath + "/private"), batchGET("WhoAmI")}
+	values := execute("reader", jsonOps...)
+	if len(values) != 3 || values[0].status != 200 || !strings.Contains(values[0].body, `"value":"`) || values[1].status != 404 || values[2].status != 200 {
+		t.Fatalf("JSON property batch: %+v", values)
+	}
+	values = execute("admin", jsonOps...)
+	if len(values) != 3 || values[1].status != 204 || values[1].body != "" {
+		t.Fatalf("administrator JSON property batch: %+v", values)
+	}
 	if _, err := fixtures.Exec(ctx, "DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'", role); err != nil {
 		t.Fatal(err)
 	}
@@ -75,6 +84,10 @@ func testPostgresReadBatch(t *testing.T, ctx context.Context, srv *httptest.Serv
 	raw = execute("reader", rawOps...)
 	if len(raw) != 3 || raw[0].status != 403 || raw[1].status != 403 || raw[2].status != 200 {
 		t.Fatalf("revoked raw batch: %+v", raw)
+	}
+	values = execute("reader", jsonOps...)
+	if len(values) != 3 || values[0].status != 403 || values[1].status != 403 || values[2].status != 200 {
+		t.Fatalf("revoked JSON property batch: %+v", values)
 	}
 	res = execute("reader", ops...)
 	if len(res) != len(ops) || res[0].status != 200 || res[1].status != 403 || res[2].status != 403 ||

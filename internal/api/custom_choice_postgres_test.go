@@ -74,6 +74,18 @@ func testCustomChoiceRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 			t.Fatalf("raw Choice: %q", body)
 		}
 	}
+	for _, tc := range []struct {
+		id     string
+		want   any
+		status int
+	}{{firstID, json.Number("10"), 200}, {third, json.Number("0"), 200}, {fourth, nil, 204}} {
+		h, body := request("GET", collection+"("+tc.id+")/local_choice", "reader", "", tc.status, nil)
+		if tc.status == 200 {
+			assertJSONProperty(t, h, body, "$metadata#fixture_records("+tc.id+")/local_choice", tc.want)
+		} else if body != "" {
+			t.Fatalf("null JSON property: %q", body)
+		}
+	}
 	read := func(address, token string) map[string]any {
 		t.Helper()
 		_, raw := request("GET", address+"?$select=local_choice,shared_choice", token, "", 200, nil)

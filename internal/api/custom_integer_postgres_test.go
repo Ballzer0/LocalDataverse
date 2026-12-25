@@ -63,6 +63,18 @@ func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 			t.Fatalf("raw Integer: %q", body)
 		}
 	}
+	for _, tc := range []struct {
+		id     string
+		want   any
+		status int
+	}{{firstID, json.Number("10"), 200}, {second, json.Number("-2"), 200}, {fourth, nil, 204}} {
+		h, body := request("GET", collection+"("+tc.id+")/quantity", "reader", "", tc.status, nil)
+		if tc.status == 200 {
+			assertJSONProperty(t, h, body, "$metadata#fixture_records("+tc.id+")/quantity", tc.want)
+		} else if body != "" {
+			t.Fatalf("null JSON property: %q", body)
+		}
+	}
 	read := func(address, token string) map[string]any {
 		t.Helper()
 		_, raw := request("GET", address+"?$select=quantity,private_quantity", token, "", 200, nil)

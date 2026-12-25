@@ -18,8 +18,21 @@ type RelatedRecord struct {
 	Record     *Record // nil for an authorized null lookup
 }
 
-type CustomNavigator interface {
-	CustomRelatedRecord(ctx context.Context, p security.Principal, source RecordReference, navigation string, selected map[string]bool, page PageRequest, collectionOnly bool) (RelatedRecord, error)
+// A direct member is either a scalar property or a relationship. The
+// store chooses its kind using the same snapshot as the authorized read;
+// a denied or missing scalar never falls through to relationship access.
+type StructuralProperty struct {
+	SourceID string
+	Value    Scalar
+}
+
+type RecordMember struct {
+	Property *StructuralProperty
+	Related  *RelatedRecord
+}
+
+type CustomMemberReader interface {
+	CustomRecordMember(ctx context.Context, p security.Principal, source RecordReference, name string, selected map[string]bool, page PageRequest, collectionOnly bool) (RecordMember, error)
 }
 
 const MaxRecordExpansions = 8

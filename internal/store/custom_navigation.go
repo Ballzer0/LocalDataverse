@@ -11,7 +11,7 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
 
-var _ records.CustomNavigator = (*Store)(nil)
+var _ records.CustomMemberReader = (*Store)(nil)
 var _ records.CustomExpander = (*Store)(nil)
 
 type lookupRoute struct {
@@ -51,7 +51,7 @@ const lookupMappings = `WITH ordinary AS (
 	SELECT d.*,t.entity_set_name AS target_set,count(*) OVER (PARTITION BY d.source_id,d.navigation) AS matches
 	FROM directions d JOIN catalog_tables t ON t.id=d.target_id
 	WHERE NOT EXISTS (SELECT 1 FROM catalog_attributes p WHERE p.table_id=d.source_id
-		AND p.logical_name=d.navigation AND p.attribute_type IN ('String','Uniqueidentifier'))
+		AND p.logical_name=d.navigation AND p.attribute_type IN ` + customScalarKindsSQL + `)
 )
 `
 
@@ -115,8 +115,8 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 	return rows.Err()
 }
 
-func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, address records.RecordReference, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
-	var out records.RelatedRecord
+func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, address records.RecordReference, name string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RecordMember, error) {
+	var out records.RecordMember
 	if address.EntitySet == "" || !validReferenceIdentity(address) {
 		return out, records.ErrInvalidUpdate
 	}
@@ -132,14 +132,67 @@ func (s *Store) CustomRelatedRecord(ctx context.Context, p security.Principal, a
 	if err != nil {
 		return out, err
 	}
-	out, err = readRelatedRecord(ctx, tx, p, source, address, navigation, selected, pageRequest, collectionOnly)
+	// Resolve by migration-owned metadata first, not by the success or
+	// failure of a field projection. This also reserves denied and null
+	// scalar properties against colliding navigation names.
+	var structural bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_attributes
+        WHERE table_id=$1::uuid AND logical_name=$2 AND attribute_type IN `+customScalarKindsSQL+`)`, source.tableID, name).Scan(&structural)
 	if err != nil {
-		return records.RelatedRecord{}, err
+		return out, err
+	}
+	if structural && recordIdentifier.MatchString(name) {
+		if collectionOnly || selected != nil || pageRequest.Top >= 0 || pageRequest.Filter != nil || len(pageRequest.Order) > 0 || pageRequest.Count || pageRequest.After != "" {
+			return out, records.ErrInvalidNavigationQuery
+		}
+		property, err := readStructuralProperty(ctx, tx, p, source, address, name)
+		if err != nil {
+			return out, err
+		}
+		out.Property = &property
+	} else {
+		related, err := readRelatedRecord(ctx, tx, p, source, address, name, selected, pageRequest, collectionOnly)
+		if err != nil {
+			return out, err
+		}
+		out.Related = &related
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return records.RelatedRecord{}, err
+		return records.RecordMember{}, err
 	}
 	return out, nil
+}
+
+// Use the existing projection and alternate-key resolver, in the same
+// transaction as member classification. No SQL identifier is taken from
+// the URL, and omission cannot be confused with a stored null.
+func readStructuralProperty(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, address records.RecordReference, name string) (records.StructuralProperty, error) {
+	var out records.StructuralProperty
+	var alternate *resolvedAlternateKey
+	if address.Alternate != nil {
+		resolved, err := resolveAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
+		if err != nil {
+			return out, err
+		}
+		alternate = &resolved
+	}
+	page, err := readCustomRouteByKey(ctx, tx, p, source, address.EntitySet, address.ID, alternate, map[string]bool{name: true}, records.PageRequest{}, nil)
+	if errors.Is(err, records.ErrInvalidProjection) {
+		return out, records.ErrNotFound
+	}
+	if err != nil {
+		return out, err
+	}
+	row := page.Rows[0]
+	value, ok := row.Values[name]
+	if !ok {
+		return out, records.ErrNotFound
+	}
+	id, ok := row.Values[source.primary].Text()
+	if !ok || !validCustomGUID(id) {
+		return out, fmt.Errorf("invalid structural property identity")
+	}
+	return records.StructuralProperty{SourceID: id, Value: value}, nil
 }
 
 func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, address records.RecordReference, selected map[string]bool, expands []records.RecordExpansion, pageSize int) (records.ExpandedRecord, error) {

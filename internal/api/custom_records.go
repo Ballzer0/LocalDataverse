@@ -53,7 +53,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	if prefix, tail, ok := strings.Cut(path, "/"); ok {
 		nav, count := strings.CutSuffix(tail, "/$count")
 		if source, valid := parseCustomRecordAddress(prefix); valid && customNavigationName.MatchString(nav) {
-			s.serveCustomNavigation(w, r, p, source, nav, count)
+			s.serveCustomMember(w, r, p, source, nav, count)
 			return
 		}
 	}
@@ -546,6 +546,9 @@ func isCustomReadCondition(r *http.Request, path, header string) bool {
 		return false
 	}
 	if _, _, ok := customRawPropertyPath(path); ok {
+		return nullCondition(r)
+	}
+	if _, _, ok := customPropertyPath(path); ok {
 		return nullCondition(r)
 	}
 	key := customKeyedPath.FindStringSubmatch(path)
