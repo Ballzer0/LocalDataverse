@@ -183,3 +183,37 @@ func TestContentIDBodyReferencesAreLimitedToEarlierCreatesInOneGroup(t *testing.
 		})
 	}
 }
+
+func TestContentIDRequestTargetsAreStrictAndScoped(t *testing.T) {
+	store := &mixedLargeStore{}
+	h := New(testVerifier{}, store, nil)
+	create := changePost("parents", `{"title":"parent"}`)
+	patch := func(target string) string {
+		return "PATCH " + target + " HTTP/1.1\r\nIf-Match: *\r\nContent-Type: application/json\r\n\r\n" + `{"title":"updated"}`
+	}
+	for _, tc := range []struct {
+		name   string
+		groups []mixedTestGroup
+		status int
+	}{
+		{"forward", []mixedTestGroup{{atomic: true, operations: []string{patch("$2"), create}}}, 400},
+		{"self", []mixedTestGroup{{atomic: true, operations: []string{patch("$1")}}}, 400},
+		{"missing", []mixedTestGroup{{atomic: true, operations: []string{create, patch("$9")}}}, 400},
+		{"prefix encoded", []mixedTestGroup{{atomic: true, operations: []string{create, patch("%241")}}}, 400},
+		{"digit encoded", []mixedTestGroup{{atomic: true, operations: []string{create, patch("$%31")}}}, 400},
+		{"absolute alias", []mixedTestGroup{{atomic: true, operations: []string{create, patch("http://example.com" + apiPath + "$1")}}}, 400},
+		{"traversal", []mixedTestGroup{{atomic: true, operations: []string{create, patch("$1/../parents")}}}, 400},
+		{"unsupported navigation", []mixedTestGroup{{atomic: true, operations: []string{create, patch("$1/name")}}}, 501},
+		{"cross group", []mixedTestGroup{{atomic: true, operations: []string{create}}, {atomic: true, operations: []string{patch("$1")}}}, 400},
+		{"independent", []mixedTestGroup{{atomic: true, operations: []string{create}}, {operations: []string{patch("$1")}}}, 400},
+		{"create only deferred", []mixedTestGroup{{atomic: true, operations: []string{create, strings.Replace(patch("$1"), "If-Match: *", "If-None-Match: *", 1)}}}, 501},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			media, body := mixedBatchBody(t, tc.groups...)
+			w := batchRequest(h, "admin", "", media, body)
+			if w.Code != tc.status || store.groups != 0 {
+				t.Fatalf("invalid deferred URI executed: %d %s groups=%d", w.Code, w.Body.String(), store.groups)
+			}
+		})
+	}
+}

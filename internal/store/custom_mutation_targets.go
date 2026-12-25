@@ -9,7 +9,7 @@ import (
 // Mutation references to earlier creates are not record IDs until the
 // transaction executes them. Preflight validates ordering and type against
 // the same typed group, including for callers other than the HTTP parser.
-func validPriorCreateTargets(changes []records.CustomMutation, i int) bool {
+func validPriorCreateReferences(changes []records.CustomMutation, i int) bool {
 	m := changes[i]
 	valid := func(ref *records.RecordReference) bool {
 		if ref == nil || ref.PriorCreate == 0 {
@@ -22,15 +22,23 @@ func validPriorCreateTargets(changes []records.CustomMutation, i int) bool {
 		return creator != nil && ref.EntitySet == creator.Source.EntitySet
 	}
 	if m.Collection != nil {
-		return valid(&m.Collection.Target)
+		return valid(&m.Collection.Source) && valid(&m.Collection.Target)
 	}
 	var updates records.RecordUpdate
 	switch {
 	case m.Create != nil:
 		updates = m.Create.Changes
 	case m.Patch != nil:
+		if !valid(&m.Patch.Source) {
+			return false
+		}
 		updates = m.Patch.Changes
+	case m.Delete != nil:
+		return valid(&m.Delete.Source)
 	case m.Upsert != nil:
+		if !valid(&m.Upsert.Source) {
+			return false
+		}
 		updates = m.Upsert.Changes
 	}
 	for _, target := range updates.References {
@@ -44,7 +52,7 @@ func validPriorCreateTargets(changes []records.CustomMutation, i int) bool {
 // Resolve using only results from this attempt, not from a prior aborted
 // transaction. Copy affected maps/operations; retries must preserve the
 // original plan. Resolved references take the ordinary authorization path.
-func resolvePriorCreateTargets(m records.CustomMutation, prior []records.MutationResult) (records.CustomMutation, error) {
+func resolvePriorCreateReferences(m records.CustomMutation, prior []records.MutationResult) (records.CustomMutation, error) {
 	resolve := func(ref *records.RecordReference) (*records.RecordReference, error) {
 		if ref == nil || ref.PriorCreate == 0 {
 			return ref, nil
@@ -76,8 +84,13 @@ func resolvePriorCreateTargets(m records.CustomMutation, prior []records.Mutatio
 	}
 	var err error
 	switch {
-	case m.Collection != nil && m.Collection.Target.PriorCreate != 0:
+	case m.Collection != nil:
 		copy := *m.Collection
+		source, err := resolve(&copy.Source)
+		if err != nil {
+			return records.CustomMutation{}, err
+		}
+		copy.Source = *source
 		target, err := resolve(&copy.Target)
 		if err != nil {
 			return records.CustomMutation{}, err
@@ -90,11 +103,35 @@ func resolvePriorCreateTargets(m records.CustomMutation, prior []records.Mutatio
 		m.Create = &copy
 	case m.Patch != nil:
 		copy := *m.Patch
+		source, err := resolve(&copy.Source)
+		if err != nil {
+			return records.CustomMutation{}, err
+		}
+		copy.Source = *source
 		copy.Changes, err = update(copy.Changes)
+		if err != nil {
+			return records.CustomMutation{}, err
+		}
 		m.Patch = &copy
+	case m.Delete != nil:
+		copy := *m.Delete
+		source, err := resolve(&copy.Source)
+		if err != nil {
+			return records.CustomMutation{}, err
+		}
+		copy.Source = *source
+		m.Delete = &copy
 	case m.Upsert != nil:
 		copy := *m.Upsert
+		source, err := resolve(&copy.Source)
+		if err != nil {
+			return records.CustomMutation{}, err
+		}
+		copy.Source = *source
 		copy.Changes, err = update(copy.Changes)
+		if err != nil {
+			return records.CustomMutation{}, err
+		}
 		m.Upsert = &copy
 	}
 	return m, err

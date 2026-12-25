@@ -18,13 +18,18 @@ func customReferencePath(path string) (source records.RecordReference, nav strin
 	if !found {
 		return
 	}
-	nav, found = strings.CutSuffix(tail, "/$ref")
-	if !found {
+	source, ok = parseCustomRecordAddress(prefix)
+	if !ok {
 		return
 	}
-	var valid bool
-	source, valid = parseCustomRecordAddress(prefix)
-	if !valid {
+	nav, child, ok = customReferenceTail(tail)
+	return
+}
+
+// Parse the navigation suffix independently of the source identity.
+func customReferenceTail(tail string) (nav string, child *records.RecordReference, ok bool) {
+	nav, found := strings.CutSuffix(tail, "/$ref")
+	if !found {
 		return
 	}
 	if name, predicate, keyed := strings.Cut(nav, "("); keyed {
@@ -44,12 +49,13 @@ func customReferencePath(path string) (source records.RecordReference, nav strin
 }
 
 func isReferenceCondition(r *http.Request, path, header string) bool {
-	if header != "If-None-Match" || !nullCondition(r) || len(r.Header.Values("If-Match")) != 0 ||
-		(r.Method != http.MethodPut && r.Method != http.MethodPost && r.Method != http.MethodDelete) {
-		return false
-	}
 	_, _, _, ok := customReferencePath(path)
-	return ok
+	return ok && isReferenceWriteCondition(r, header)
+}
+
+func isReferenceWriteCondition(r *http.Request, header string) bool {
+	return header == "If-None-Match" && nullCondition(r) && len(r.Header.Values("If-Match")) == 0 &&
+		(r.Method == http.MethodPut || r.Method == http.MethodPost || r.Method == http.MethodDelete)
 }
 
 func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p security.Principal, source records.RecordReference, nav string, child *records.RecordReference) {

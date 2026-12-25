@@ -45,7 +45,7 @@ func TestPriorCreateTargetValidationAndRetryIsolation(t *testing.T) {
 	create := records.CustomMutation{Create: &records.RecordCreate{Source: records.RecordReference{EntitySet: "parents"}}}
 	target := &records.RecordReference{EntitySet: "parents", PriorCreate: 1}
 	bind := records.CustomMutation{Create: &records.RecordCreate{Source: records.RecordReference{EntitySet: "children"}, Changes: records.RecordUpdate{References: map[string]*records.RecordReference{"parent": target}}}}
-	if !validPriorCreateTargets([]records.CustomMutation{create, bind}, 1) {
+	if !validPriorCreateReferences([]records.CustomMutation{create, bind}, 1) {
 		t.Fatal("valid prior create rejected")
 	}
 	for _, tc := range []records.RecordReference{
@@ -68,10 +68,39 @@ func TestPriorCreateTargetValidationAndRetryIsolation(t *testing.T) {
 		t.Fatal("unresolved reference accepted outside changeset")
 	}
 	for _, id := range []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"} {
-		resolved, err := resolvePriorCreateTargets(bind, []records.MutationResult{{RecordID: id}})
+		resolved, err := resolvePriorCreateReferences(bind, []records.MutationResult{{RecordID: id}})
 		if err != nil || resolved.Create.Changes.References["parent"].ID != id || resolved.Create.Changes.References["parent"].PriorCreate != 0 ||
 			target.ID != "" || target.PriorCreate != 1 {
 			t.Fatalf("mutation plan was changed: %+v %v", resolved, err)
+		}
+	}
+}
+
+func TestPriorCreateSourceValidationAndRetryIsolation(t *testing.T) {
+	s := &Store{}
+	create := records.CustomMutation{Create: &records.RecordCreate{Source: records.RecordReference{EntitySet: "parents"}}}
+	deferred := records.RecordReference{EntitySet: "parents", PriorCreate: 1}
+	patch := records.CustomMutation{Patch: &records.RecordPatch{Source: deferred}}
+	if !validPriorCreateReferences([]records.CustomMutation{create, patch}, 1) {
+		t.Fatal("valid source dependency rejected")
+	}
+	for _, ref := range []records.RecordReference{
+		{EntitySet: "parents", PriorCreate: 2},
+		{EntitySet: "other", PriorCreate: 1},
+		{EntitySet: "parents", PriorCreate: 1, ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+	} {
+		bad := records.CustomMutation{Patch: &records.RecordPatch{Source: ref}}
+		if results, index, err := s.ApplyCustomMutations(context.Background(), security.Principal{}, []records.CustomMutation{create, bad}); results != nil || index != 1 || !errors.Is(err, records.ErrInvalidUpdate) {
+			t.Fatalf("invalid prior source: %v %d %v", ref, index, err)
+		}
+	}
+	if results, index, err := s.ApplyCustomMutations(context.Background(), security.Principal{}, []records.CustomMutation{create, {Create: &records.RecordCreate{Source: deferred}}}); results != nil || index != 1 || !errors.Is(err, records.ErrInvalidUpdate) {
+		t.Fatal("create with deferred source accepted")
+	}
+	for _, id := range []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"} {
+		resolved, err := resolvePriorCreateReferences(patch, []records.MutationResult{{RecordID: id}})
+		if err != nil || resolved.Patch.Source.ID != id || resolved.Patch.Source.PriorCreate != 0 || patch.Patch.Source.PriorCreate != 1 || patch.Patch.Source.ID != "" {
+			t.Fatalf("source plan mutated: %+v %v", resolved, err)
 		}
 	}
 }

@@ -500,13 +500,16 @@ func weakHeaderVersion(r *http.Request, header string) *string {
 }
 
 func isCustomWriteCondition(r *http.Request, path, header string) bool {
+	source, ok := parseCustomRecordAddress(path)
+	return ok && isRecordWriteCondition(r, source.Alternate != nil, header)
+}
+
+func isRecordWriteCondition(r *http.Request, alternate bool, header string) bool {
 	if header != "If-Match" && header != "If-None-Match" {
 		return false
 	}
-	key := customKeyedPath.FindStringSubmatch(path)
-	if key == nil || key[1] == entity || !guid.MatchString(key[2]) {
-		set, _, ok := alternateKeyPath(path)
-		if !ok || set == entity || (r.Method != http.MethodPatch && r.Method != http.MethodDelete) {
+	if alternate {
+		if r.Method != http.MethodPatch && r.Method != http.MethodDelete {
 			return false
 		}
 		if r.Method == http.MethodPatch && header == "If-None-Match" && (wildcardCondition(r, header) || nullCondition(r)) && len(r.Header.Values("If-Match")) == 0 {

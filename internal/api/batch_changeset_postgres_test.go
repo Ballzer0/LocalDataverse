@@ -571,6 +571,60 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	countThird(1)
 	parentCount(1)
 	rowCount(14)
+	// Request-target Content-ID paths resolve both endpoints in the same
+	// transaction. The created child has no caller-supplied key.
+	createSourceParent := changePost(parentSet, `{"title":"Content-ID URI parent"}`)
+	createSourceChild := changePost(postPath, `{"title":"Content-ID URI child"}`)
+	patchSource := patchOp("$2", "*", `{"note":"URI patch","batchParent@odata.bind":"$1"}`)
+	putSource := "PUT $2/batchParent/$ref HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + `{"@odata.id":"$1"}`
+	linkSource := changePost("$2/batchSources/$ref", fmt.Sprintf(`{"@odata.id":%q}`, srv.URL+source))
+	sourceUpsert := upsert("$2", `{"note":"URI upsert","batchParent@odata.bind":"$1"}`, false)
+	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='write'", role)
+	expect("reader", false, 403, "3", createSourceParent, createSourceChild, patchSource)
+	rowCount(14)
+	sql("INSERT INTO role_grants VALUES ($1,'batch_targets','write','global')", role)
+	// N:N Append To is directional and remains required for a
+	// deferred source. The first four members are all authorized.
+	expect("reader", false, 403, "5", createSourceParent, createSourceChild, patchSource, putSource, linkSource)
+	sql("INSERT INTO role_grants VALUES ($1,'batch_targets','appendto','global')", role)
+	expect("reader", false, 403, "6", createSourceParent, createSourceChild, patchSource, putSource, linkSource, deniedPatch)
+	rowCount(14)
+	countThird(1)
+	ok, uriResults := exec("reader", createSourceParent, createSourceChild, patchSource, putSource, linkSource,
+		changeDelete("$2/batchParent/$ref"), sourceUpsert)
+	if !ok || len(uriResults) != 7 || uriResults[2].header.Get("OData-EntityId") != uriResults[1].header.Get("OData-EntityId") ||
+		uriResults[6].header.Get("OData-EntityId") != uriResults[1].header.Get("OData-EntityId") ||
+		uriResults[3].header.Get("OData-EntityId") != "" || uriResults[4].header.Get("OData-EntityId") != "" || uriResults[5].header.Get("OData-EntityId") != "" {
+		t.Fatalf("Content-ID URI response: %+v", uriResults)
+	}
+	uriParentPath := uriResults[0].header.Get("OData-EntityId")
+	uriChildPath := uriResults[1].header.Get("OData-EntityId")
+	uriParentGUID := strings.TrimSuffix(strings.TrimPrefix(uriParentPath, parentSet+"("), ")")
+	uriChildGUID := strings.TrimSuffix(strings.TrimPrefix(uriChildPath, postPath+"("), ")")
+	if _, body := readRecord(uriChildPath, 200); !strings.Contains(body, "URI upsert") {
+		t.Fatal("deferred PATCH/upsert did not update created source")
+	}
+	if _, body := readRecord(uriChildPath+"/batchParent", 200); !strings.Contains(body, uriParentGUID) {
+		t.Fatal("deferred source lookup did not resolve")
+	}
+	countThird(2)
+	rowCount(15)
+	// Delete and clear on deferred addresses are ordinary mutations. A
+	// later missing-row failure must roll back the newly inserted row.
+	disposable := changePost(postPath, `{"title":"Content-ID disposable"}`)
+	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='delete'", role)
+	expect("reader", false, 403, "2", disposable, changeDelete("$1"))
+	sql("INSERT INTO role_grants VALUES ($1,'batch_targets','delete','global')", role)
+	expect("reader", false, 404, "3", disposable, changeDelete("$1"), patchOp("$1", "*", `{"note":"missing"}`))
+	ok, deleteResults := exec("reader", disposable, changeDelete("$1"))
+	if !ok || len(deleteResults) != 2 {
+		t.Fatalf("deferred source delete: %+v", deleteResults)
+	}
+	readRecord(deleteResults[0].header.Get("OData-EntityId"), 404)
+	expect("reader", true, 204, "", changeDelete(source+"/batchTargets("+uriChildGUID+")/$ref"), changeDelete(uriChildPath))
+	sql("DELETE FROM record_data.navigation_parents WHERE id=$1", uriParentGUID)
+	rowCount(14)
+	countThird(1)
 	// Clean temporary rows and restore the surrounding navigation fixture.
 	expect("reader", true, 204, "", changeDelete(source+"/batchTargets("+childGUID+")/$ref"),
 		changeDelete(targetPath+"/batchParent/$ref"), changeDelete(newChildPath))

@@ -21,7 +21,7 @@ type changesetOperation struct {
 var changesetContentID = regexp.MustCompile(`^[0-9]{1,16}$`)
 
 // Each atomic group contains supported, explicitly typed mutations.
-// Only earlier creates in this changeset may be body reference targets.
+// Only earlier creates in this changeset may be deferred identities.
 func parseMutationChangeset(outer *http.Request, part *multipart.Part) ([]changesetOperation, error) {
 	_, params, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
 	if err != nil || len(part.Header) != 1 || len(params) != 1 ||
@@ -98,9 +98,35 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 	}
 	path := strings.TrimPrefix(req.URL.Path, base)
 	check := &batchResponseWriter{header: make(http.Header), body: boundedBatchBuffer{limit: batchPartResponseLimit}}
-	if source, nav, child, ok := customReferencePath(path); ok {
+	// Resolve the literal relative Content-ID segment to a typed ordinal,
+	// never a fabricated GUID or a substituted URI. Normal path parsing
+	// remains unchanged for actual record addresses.
+	var deferred records.RecordReference
+	refSource, nav, child, refPath := customReferencePath(path)
+	if strings.HasPrefix(path, "$") {
+		prefix, tail, hasTail := strings.Cut(path, "/")
+		line, _, _ := strings.Cut(string(raw), "\r\n")
+		_, wireTarget, _ := splitBatchRequestLine(line)
+		if wireTarget != prefix && !strings.HasPrefix(wireTarget, prefix+"/") && !strings.HasPrefix(wireTarget, prefix+"?") {
+			return changesetOperation{}, errBatchInvalid
+		}
+		var found bool
+		deferred, found = created[strings.TrimPrefix(prefix, "$")]
+		if !found {
+			return changesetOperation{}, errBatchInvalid
+		}
+		if hasTail {
+			nav, child, refPath = customReferenceTail(tail)
+			if !refPath {
+				return changesetOperation{}, errBatchUnsupported
+			}
+			refSource = deferred
+		}
+	}
+	if refPath {
+		source := refSource
 		for _, name := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
-			if len(req.Header.Values(name)) > 0 && !isReferenceCondition(req, path, name) {
+			if len(req.Header.Values(name)) > 0 && !isReferenceWriteCondition(req, name) {
 				return changesetOperation{}, errBatchUnsupported
 			}
 		}
@@ -133,15 +159,21 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 		return parseBatchCreate(check, req, id, records.RecordReference{EntitySet: path}, batchReferenceParser(created, parseBindReference))
 	}
 	source, ok := parseCustomRecordAddress(path)
+	if deferred.PriorCreate != 0 {
+		source, ok = deferred, true
+	}
 	if !ok {
 		return changesetOperation{}, errBatchUnsupported
 	}
 	for _, name := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
-		if len(req.Header.Values(name)) > 0 && !isCustomWriteCondition(req, path, name) {
+		if len(req.Header.Values(name)) > 0 && !isRecordWriteCondition(req, source.Alternate != nil, name) {
 			return changesetOperation{}, errBatchUnsupported
 		}
 	}
 	if req.Method == http.MethodPatch && wildcardCondition(req, "If-None-Match") && len(req.Header.Values("If-Match")) == 0 {
+		if source.PriorCreate != 0 {
+			return changesetOperation{}, errBatchUnsupported
+		}
 		return parseBatchCreate(check, req, id, source, batchReferenceParser(created, parseBindReference))
 	}
 	if req.Method == http.MethodDelete {

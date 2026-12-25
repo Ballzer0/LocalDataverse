@@ -14,20 +14,23 @@ import (
 var _ records.CustomMutationChangesetWriter = (*Store)(nil)
 
 func validCustomMutation(m records.CustomMutation) bool {
+	sourceIdentity := func(ref records.RecordReference) bool {
+		return ref.EntitySet != "" && (validReferenceIdentity(ref) || ref.PriorCreate != 0)
+	}
 	switch {
 	case m.Collection != nil && m.Patch == nil && m.Delete == nil && m.Create == nil && m.Upsert == nil:
 		c := m.Collection
-		return c.Source.EntitySet != "" && validReferenceIdentity(c.Source) && (validReferenceIdentity(c.Target) || (!c.Remove && c.Target.PriorCreate != 0)) && (c.Remove || c.Target.EntitySet != "")
+		return sourceIdentity(c.Source) && (validReferenceIdentity(c.Target) || (!c.Remove && c.Target.PriorCreate != 0)) && (c.Remove || c.Target.EntitySet != "")
 	case m.Patch != nil && m.Collection == nil && m.Delete == nil && m.Create == nil && m.Upsert == nil:
-		return m.Patch.Source.EntitySet != "" && validReferenceIdentity(m.Patch.Source)
+		return sourceIdentity(m.Patch.Source)
 	case m.Delete != nil && m.Collection == nil && m.Patch == nil && m.Create == nil && m.Upsert == nil:
-		return m.Delete.Source.EntitySet != "" && validReferenceIdentity(m.Delete.Source)
+		return sourceIdentity(m.Delete.Source)
 	case m.Create != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil && m.Upsert == nil:
 		source := m.Create.Source
 		return source.EntitySet != "" && ((source.ID == "" && source.Alternate == nil && source.PriorCreate == 0) || validReferenceIdentity(source))
 	case m.Upsert != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil && m.Create == nil:
 		source := m.Upsert.Source
-		return source.EntitySet != "" && validReferenceIdentity(source)
+		return sourceIdentity(source)
 	default:
 		return false
 	}
@@ -38,7 +41,7 @@ func (s *Store) ApplyCustomMutations(ctx context.Context, p security.Principal, 
 		return nil, -1, records.ErrInvalidUpdate
 	}
 	for i, change := range changes {
-		if !validCustomMutation(change) || !validPriorCreateTargets(changes, i) {
+		if !validCustomMutation(change) || !validPriorCreateReferences(changes, i) {
 			return nil, i, records.ErrInvalidUpdate
 		}
 	}
@@ -78,7 +81,7 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 	results := make([]records.MutationResult, len(changes))
 	hasInsert := false
 	for i, m := range changes {
-		m, err := resolvePriorCreateTargets(m, results[:i])
+		m, err := resolvePriorCreateReferences(m, results[:i])
 		if err != nil {
 			return nil, i, err
 		}
