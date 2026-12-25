@@ -14,7 +14,7 @@ import (
 var _ records.CustomCollectionReferenceWriter = (*Store)(nil)
 
 func (s *Store) ChangeCustomCollectionReference(ctx context.Context, p security.Principal, source records.RecordReference, navigation string, target records.RecordReference, remove bool) error {
-	_, err := s.ApplyCustomMutations(ctx, p, []records.CustomMutation{{Collection: &records.CollectionReferenceChange{Source: source, Navigation: navigation, Target: target, Remove: remove}}})
+	_, _, err := s.ApplyCustomMutations(ctx, p, []records.CustomMutation{{Collection: &records.CollectionReferenceChange{Source: source, Navigation: navigation, Target: target, Remove: remove}}})
 	return err
 }
 

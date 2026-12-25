@@ -26,8 +26,8 @@ func TestCustomMutationUnionRejectsMalformedGroupBeforeOpeningTransaction(t *tes
 		{[]records.CustomMutation{{Collection: collection, Delete: del}}, 0},
 		{[]records.CustomMutation{{Patch: patch}, {Delete: &records.RecordDelete{Source: records.RecordReference{EntitySet: "fixtures", ID: "bad"}}}}, 1},
 	} {
-		index, err := s.ApplyCustomMutations(context.Background(), security.Principal{}, tc.changes)
-		if index != tc.index || !errors.Is(err, records.ErrInvalidUpdate) {
+		results, index, err := s.ApplyCustomMutations(context.Background(), security.Principal{}, tc.changes)
+		if results != nil || index != tc.index || !errors.Is(err, records.ErrInvalidUpdate) {
 			t.Fatalf("malformed group: index=%d err=%v", index, err)
 		}
 	}

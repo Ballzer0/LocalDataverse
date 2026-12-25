@@ -37,23 +37,45 @@ func encodeBatchHTTP(id string, response *batchResponseWriter, limit int) (batch
 	return batchPartResult{changesetResponseHeader(id), buf.buf.Bytes(), response.status >= 400}, err
 }
 
-func preparedWriteSuccess(group batchGroup) (batchPartResult, error) {
-	if !group.atomic {
+// A fixed-length GUID placeholder gives an exact pre-execution bound.
+// The committed, typed IDs have the same encoded size; no user data
+// from an alternate key or record value is placed into response headers.
+const reservedMutationID = "00000000-0000-0000-0000-000000000000"
+
+func writeSuccess(group batchGroup, results []records.MutationResult, reserve bool) (batchPartResult, error) {
+	if !reserve && len(results) != len(group.changes) {
+		return batchPartResult{}, errBatchInvalid
+	}
+	responseFor := func(i int) (*batchResponseWriter, error) {
+		op := group.changes[i]
 		response := changesetResponse()
-		if group.changes[0].entityID != "" {
-			response.Header().Set("OData-EntityId", group.changes[0].entityID)
+		if op.entitySet != "" {
+			id := reservedMutationID
+			if !reserve {
+				id = results[i].RecordID
+				if !guid.MatchString(id) {
+					return nil, errBatchInvalid
+				}
+			}
+			response.Header().Set("OData-EntityId", base+op.entitySet+"("+id+")")
 		}
 		response.WriteHeader(http.StatusNoContent)
+		return response, nil
+	}
+	if !group.atomic {
+		response, err := responseFor(0)
+		if err != nil {
+			return batchPartResult{}, err
+		}
 		return encodeBatchHTTP("", response, mixedWriteWireLimit)
 	}
 	buf := &boundedBatchBuffer{limit: mixedWriteWireLimit * len(group.changes)}
 	nested := multipart.NewWriter(buf)
-	for _, op := range group.changes {
-		response := changesetResponse()
-		if op.entityID != "" {
-			response.Header().Set("OData-EntityId", op.entityID)
+	for i, op := range group.changes {
+		response, err := responseFor(i)
+		if err != nil {
+			return batchPartResult{}, err
 		}
-		response.WriteHeader(http.StatusNoContent)
 		part, err := nested.CreatePart(changesetResponseHeader(op.contentID))
 		if err == nil {
 			err = response.writeHTTP(part)
@@ -77,7 +99,7 @@ func prepareMixedBatch(groups []batchGroup) ([]batchPartResult, error) {
 		if group.read != nil {
 			reserve += mixedReadWireLimit + batchMIMEOverhead
 		} else {
-			result, err := preparedWriteSuccess(group)
+			result, err := writeSuccess(group, nil, true)
 			if err != nil {
 				return nil, err
 			}
@@ -136,7 +158,7 @@ func (s *server) serveMixedBatch(w http.ResponseWriter, r *http.Request, groups 
 				for j, op := range group.changes {
 					changes[j] = op.change
 				}
-				index, failure := writer.ApplyCustomMutations(r.Context(), principal, changes)
+				committed, index, failure := writer.ApplyCustomMutations(r.Context(), principal, changes)
 				if failure != nil {
 					id := ""
 					if index >= 0 && index < len(group.changes) {
@@ -145,6 +167,15 @@ func (s *server) serveMixedBatch(w http.ResponseWriter, r *http.Request, groups 
 					response := changesetResponse()
 					operationProblem(response, failure)
 					result, err = encodeBatchHTTP(id, response, mixedWriteWireLimit)
+				} else {
+					result, err = writeSuccess(group, committed, false)
+					// A committed transaction cannot roll back because response
+					// encoding failed. Report an explicit server error instead.
+					if err != nil || len(result.payload) > len(prepared[i].payload) {
+						response := changesetResponse()
+						problem(response, 500, "Mutation group committed but its response could not be encoded.")
+						result, err = encodeBatchHTTP("", response, mixedWriteWireLimit)
+					}
 				}
 			}
 		}

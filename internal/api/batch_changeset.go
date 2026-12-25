@@ -15,7 +15,7 @@ import (
 type changesetOperation struct {
 	contentID string
 	change    records.CustomMutation
-	entityID  string
+	entitySet string // direct PATCH response only; reference PATCH has no header
 }
 
 var changesetContentID = regexp.MustCompile(`^[0-9]{1,16}$`)
@@ -120,7 +120,7 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 			Source: source, Version: concreteVersion(req),
 		}}}, nil
 	}
-	if req.Method != http.MethodPatch || source.Alternate != nil ||
+	if req.Method != http.MethodPatch ||
 		(!wildcardCondition(req, "If-Match") && concreteVersion(req) == nil) {
 		return changesetOperation{}, errBatchUnsupported
 	}
@@ -128,9 +128,9 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 	if !ok {
 		return changesetOperation{}, errBatchInvalid
 	}
-	// GUID-only PATCH guarantees its ordinary entity-ID response header
-	// can be constructed and bounded before dispatch.
-	return changesetOperation{contentID: id, entityID: base + source.EntitySet + "(" + source.ID + ")", change: records.CustomMutation{Patch: &records.RecordPatch{
+	// The ordinary canonical GUID response is obtained from the committed
+	// transaction, never from a separate lookup of an alternate key.
+	return changesetOperation{contentID: id, entitySet: source.EntitySet, change: records.CustomMutation{Patch: &records.RecordPatch{
 		Source: source, Changes: changes, Version: concreteVersion(req),
 	}}}, nil
 }

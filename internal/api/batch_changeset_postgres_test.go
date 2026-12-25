@@ -95,15 +95,15 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 			}
 		}
 	}()
-	sql("CREATE TABLE record_data.batch_targets(id uuid PRIMARY KEY,title text NOT NULL, private text, parent_lookup uuid REFERENCES record_data.navigation_parents(id), _ldv_version uuid NOT NULL DEFAULT gen_random_uuid())")
+	sql("CREATE TABLE record_data.batch_targets(id uuid PRIMARY KEY,title text NOT NULL, note text, private text, parent_lookup uuid REFERENCES record_data.navigation_parents(id), _ldv_version uuid NOT NULL DEFAULT gen_random_uuid())")
 	sql("CREATE TRIGGER ldv_version BEFORE INSERT OR UPDATE ON record_data.batch_targets FOR EACH ROW EXECUTE FUNCTION record_data.refresh_record_version()")
 	sql("INSERT INTO record_data.batch_targets(id,title,private) VALUES ($1,'Batch target','Protected'),($2,'Delete target',NULL)", targetID, deleteID)
 	sql(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
 		VALUES ($1,'batch_target','BatchTarget','batch_targets','id','title','OrganizationOwned','batch_targets')`, tableID)
 	sql(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id)
-		SELECT gen_random_uuid(),$1,col,col,kind,col='id' FROM (VALUES ('id','Uniqueidentifier'),('title','String')) v(col,kind)`, tableID)
+		SELECT gen_random_uuid(),$1,col,col,kind,col='id' FROM (VALUES ('id','Uniqueidentifier'),('title','String'),('note','String')) v(col,kind)`, tableID)
 	sql("INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_secured,allow_custom_update) VALUES (gen_random_uuid(),$1,'private','Private','String',true,true)", tableID)
-	sql("UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='title'", tableID)
+	sql("UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name IN ('title','note')", tableID)
 	sql("ALTER TABLE record_data.batch_targets ADD UNIQUE(title)")
 	sql("INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES ($1,$2,'batch_title_key','BatchTitleKey',1)", deleteKeyID, tableID)
 	sql("INSERT INTO catalog_entity_key_attributes SELECT $1,$2,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='title'", deleteKeyID, tableID)
@@ -200,6 +200,62 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	expect("reader", true, 204, "", changeDelete(targetPath+"/batchParent/$ref"), removeFirst)
 	count(3)
 	readRecord(targetPath+"/batchParent", 204)
+	// Alternate-key PATCH resolves the canonical GUID inside the same
+	// transaction, including keys changed by an earlier member.
+	altPath := apiPath + "batch_targets(title='Batch%20updated')"
+	altTag, altBody := readRecord(targetPath, 200)
+	altPatch := patchOp(altPath, altTag, `{"note":"Alternate updated"}`)
+	expect("reader", false, 403, "2", altPatch, deniedPatch)
+	if version, body := readRecord(targetPath, 200); version != altTag || body != altBody {
+		t.Fatal("alternate-key update escaped rollback")
+	}
+	expect("reader", false, 412, "2", altPatch, altPatch)
+	expect("reader", false, 400, "2", altPatch, patchOp(altPath, "*", `{"title":"Rename forbidden"}`))
+	expect("reader", false, 404, "2", altPatch, patchOp(apiPath+"batch_targets(title='Absent')", "*", `{"note":"No insert"}`))
+	if version, body := readRecord(targetPath, 200); version != altTag || body != altBody {
+		t.Fatal("failed alternate-key update changed record")
+	}
+	// Read permission is independently required for key resolution.
+	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='read'", role)
+	expect("reader", false, 403, "2", first, altPatch)
+	count(3)
+	sql("INSERT INTO role_grants VALUES ($1,'batch_targets','read','global')", role)
+	// The first member renames the key through the GUID URL. The second
+	// must resolve the new key against the group's uncommitted state.
+	newAlt := apiPath + "batch_targets(title='Renamed%20in%20batch')"
+	ok, patchResults = exec("reader", patchOp(targetPath, altTag, `{"title":"Renamed in batch"}`),
+		patchOp(newAlt, "*", `{"note":"Resolved in transaction"}`),
+		patchOp(apiPath+"batch_targets(title='Delete%20target')", "*", `{"note":"Second canonical identity"}`))
+	if !ok || len(patchResults) != 3 || patchResults[0].header.Get("OData-EntityId") != targetPath ||
+		patchResults[1].header.Get("OData-EntityId") != targetPath || patchResults[2].header.Get("OData-EntityId") != deletePath {
+		t.Fatalf("canonical alternate-key responses: %+v", patchResults)
+	}
+	readRecord(altPath, 404)
+	newTag, newBody := readRecord(newAlt, 200)
+	if newTag == altTag || !strings.Contains(newBody, "Resolved in transaction") {
+		t.Fatal("alternate-key PATCH was not committed")
+	}
+	// Independent mutation and subsequent GET observe the same canonical ID.
+	media, requestBody := mixedBatchBody(t,
+		mixedTestGroup{operations: []string{patchOp(newAlt, newTag, `{"note":"Independent update"}`)}},
+		mixedTestGroup{operations: []string{batchGET(targetPath)}})
+	req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+apiPath+"$batch", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", media)
+	req.Header.Set("Authorization", "Bearer reader")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := readMixedResults(t, resp)
+	resp.Body.Close()
+	if len(mixed) != 2 || mixed[0].results[0].status != 204 ||
+		mixed[0].results[0].header.Get("OData-EntityId") != targetPath ||
+		mixed[1].results[0].status != 200 || !strings.Contains(mixed[1].results[0].body, "Independent update") {
+		t.Fatalf("independent alternate-key PATCH: %+v", mixed)
+	}
 	// Delete must roll back when a later write to the deleted row fails.
 	deleteTag, deleteBody := readRecord(deletePath, 200)
 	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='delete'", role)

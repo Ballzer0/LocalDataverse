@@ -92,8 +92,14 @@ type CustomMutation struct {
 	Delete     *RecordDelete
 }
 
+// MutationResult identifies the canonical record changed by a PATCH.
+// Other mutations have no result identity. Results are returned only on commit.
+type MutationResult struct {
+	RecordID string
+}
+
 type CustomMutationChangesetWriter interface {
 	// On failure, index identifies the failed operation (or -1 for a
 	// transaction-level failure). No successful prefix may be committed.
-	ApplyCustomMutations(ctx context.Context, p security.Principal, changes []CustomMutation) (index int, err error)
+	ApplyCustomMutations(ctx context.Context, p security.Principal, changes []CustomMutation) (results []MutationResult, index int, err error)
 }

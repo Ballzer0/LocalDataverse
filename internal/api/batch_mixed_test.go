@@ -139,12 +139,12 @@ type mixedLargeStore struct {
 	groups int
 }
 
-func (s *mixedLargeStore) ApplyCustomMutations(_ context.Context, p security.Principal, changes []records.CustomMutation) (int, error) {
+func (s *mixedLargeStore) ApplyCustomMutations(_ context.Context, p security.Principal, changes []records.CustomMutation) ([]records.MutationResult, int, error) {
 	if p.ID != adminID {
-		return 0, records.ErrForbidden
+		return nil, 0, records.ErrForbidden
 	}
 	s.groups++
-	return -1, nil
+	return make([]records.MutationResult, len(changes)), -1, nil
 }
 
 func TestMixedBatchReadOverflowPreservesEarlierWrite(t *testing.T) {
@@ -209,5 +209,40 @@ func TestMixedBatchRefreshesPrincipalAtEachTransactionBoundary(t *testing.T) {
 	if len(results) != 3 || !results[0].atomic || len(results[0].results) != 2 || results[1].results[0].status != 403 || results[2].results[0].status != 403 ||
 		store.groups != 1 || store.lookups != 4 {
 		t.Fatalf("unexpected group revocation results: %+v groups=%d lookups=%d", results, store.groups, store.lookups)
+	}
+}
+
+// Response reservation never depends on record data or alternate-key
+// lengths. Invalid store results cannot inject headers or emit a reserved ID.
+func TestMutationSuccessReservationUsesOnlyCanonicalIDs(t *testing.T) {
+	for _, atomic := range []bool{false, true} {
+		group := batchGroup{atomic: atomic, changes: []changesetOperation{{contentID: "1", entitySet: strings.Repeat("a", 63)}}}
+		if atomic {
+			group.changes = append(group.changes, changesetOperation{contentID: "2", entitySet: "targets"}, changesetOperation{contentID: "3"})
+		}
+		planned, err := writeSuccess(group, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results := make([]records.MutationResult, len(group.changes))
+		results[0].RecordID = rowID
+		if atomic {
+			results[1].RecordID = otherID
+		}
+		actual, err := writeSuccess(group, results, false)
+		if err != nil || len(actual.payload) != len(planned.payload) ||
+			!strings.Contains(string(actual.payload), "("+rowID+")") || strings.Contains(string(actual.payload), reservedMutationID) {
+			t.Fatalf("invalid response reservation: %s %v", actual.payload, err)
+		}
+		if atomic && !strings.Contains(string(actual.payload), "("+otherID+")") {
+			t.Fatal("second canonical ID missing")
+		}
+		if _, err := writeSuccess(group, nil, false); err == nil {
+			t.Fatal("missing committed identities accepted")
+		}
+		results[0].RecordID = "invalid\r\nInjected: header"
+		if _, err := writeSuccess(group, results, false); err == nil {
+			t.Fatal("invalid identity accepted")
+		}
 	}
 }

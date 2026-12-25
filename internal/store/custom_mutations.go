@@ -25,29 +25,30 @@ func validCustomMutation(m records.CustomMutation) bool {
 	}
 }
 
-func (s *Store) ApplyCustomMutations(ctx context.Context, p security.Principal, changes []records.CustomMutation) (int, error) {
+func (s *Store) ApplyCustomMutations(ctx context.Context, p security.Principal, changes []records.CustomMutation) ([]records.MutationResult, int, error) {
 	if len(changes) == 0 || len(changes) > 1000 {
-		return -1, records.ErrInvalidUpdate
+		return nil, -1, records.ErrInvalidUpdate
 	}
 	for i, change := range changes {
 		if !validCustomMutation(change) {
-			return i, records.ErrInvalidUpdate
+			return nil, i, records.ErrInvalidUpdate
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		index, err := s.applyCustomMutations(ctx, p, changes)
+		results, index, err := s.applyCustomMutations(ctx, p, changes)
 		if attempt == 2 || ctx.Err() != nil || !customSerializationFailure(err) {
-			return index, err
+			return results, index, err
 		}
 	}
 }
 
-func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, changes []records.CustomMutation) (int, error) {
+func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, changes []records.CustomMutation) ([]records.MutationResult, int, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
-		return -1, err
+		return nil, -1, err
 	}
 	defer tx.Rollback(ctx)
+	results := make([]records.MutationResult, len(changes))
 	for i, m := range changes {
 		var err error
 		switch {
@@ -56,7 +57,7 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 			err = changeCustomCollectionReference(ctx, tx, p, c.Source, c.Navigation, c.Target, c.Remove)
 		case m.Patch != nil:
 			c := m.Patch
-			_, err = updateCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Changes, c.Version)
+			results[i].RecordID, err = updateCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Changes, c.Version)
 		case m.Delete != nil:
 			c := m.Delete
 			err = deleteCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Version)
@@ -64,8 +65,11 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 			err = records.ErrInvalidUpdate
 		}
 		if err != nil {
-			return i, err
+			return nil, i, err
 		}
 	}
-	return -1, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return nil, -1, err
+	}
+	return results, -1, nil
 }
