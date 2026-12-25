@@ -34,6 +34,13 @@ type ChoiceSet struct {
 	Options  []ChoiceOption
 }
 
+// BooleanOptionSet is the local two-option definition. Unlike a
+// Picklist, the values are intrinsic, not configurable integers.
+type BooleanOptionSet struct {
+	ID, Name              string
+	FalseLabel, TrueLabel []LocalizedLabel
+}
+
 // RequiredLevel is the Dataverse managed-property metadata shape. A nil
 // pointer on Attribute means the migration has not configured the facet.
 type RequiredLevel struct {
@@ -55,6 +62,8 @@ type Attribute struct {
 	IntegerMinValue          *int32
 	IntegerMaxValue          *int32
 	IntegerFormat            *string
+	BooleanDefault           *bool
+	BooleanOptions           *BooleanOptionSet
 	LookupTargets            []string
 	LocalChoice              *ChoiceSet
 	GlobalChoice             *ChoiceSet

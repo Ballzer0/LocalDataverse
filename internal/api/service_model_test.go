@@ -125,6 +125,19 @@ func TestMetadataServiceModel(t *testing.T) {
 	if !formatNameOK {
 		t.Fatal("missing StringFormatName complex type")
 	}
+	var correctBooleanEnum bool
+	for _, enum := range doc.Schema.Enums {
+		if enum.Name == "OptionSetType" {
+			for _, member := range enum.Members {
+				if member.Name == "Boolean" && member.Value == 3 {
+					correctBooleanEnum = true
+				}
+			}
+		}
+	}
+	if !correctBooleanEnum {
+		t.Fatal("missing Boolean OptionSetType")
+	}
 	sets := map[string]string{}
 	for _, entry := range doc.Schema.Container.Sets {
 		sets[entry.Name] = entry.Type
@@ -145,6 +158,8 @@ func TestMetadataServiceModel(t *testing.T) {
 		"EntityMetadata":                    tableProperties(catalog.Table{}, 0),
 		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, 0, ""),
 		"IntegerAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, integerAttributeCast),
+		"BooleanAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, booleanAttributeCast),
+		"BooleanOptionSetMetadata":          booleanOptionProperties(&catalog.BooleanOptionSet{}, 0),
 		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),
 		"UniqueIdentifierAttributeMetadata": attributeProperties(catalog.Attribute{}, 0, guidAttributeCast),
 		"PicklistAttributeMetadata":         attributeProperties(catalog.Attribute{}, 0, picklistAttributeCast),
@@ -168,6 +183,24 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 			if typ.Name == "LookupAttributeMetadata" && field.Name == "Targets" && field.Type != "Collection(Edm.String)" {
 				t.Errorf("unexpected Targets CSDL type: %s", field.Type)
+			}
+		}
+		if typ.Name == "BooleanAttributeMetadata" {
+			if len(typ.Properties) != 1 || typ.Properties[0].Name != "DefaultValue" || typ.Properties[0].Type != "Edm.Boolean" ||
+				len(typ.Navigation) != 1 || typ.Navigation[0].Name != "OptionSet" || typ.Navigation[0].Type != crmTypeNamespace+"BooleanOptionSetMetadata" {
+				t.Fatalf("invalid Boolean attribute model: %#v", typ)
+			}
+		}
+		if typ.Name == "BooleanOptionSetMetadata" {
+			want := map[string]string{"FalseOption": crmTypeNamespace + "OptionMetadata", "TrueOption": crmTypeNamespace + "OptionMetadata"}
+			for _, field := range typ.Properties {
+				if field.Type != want[field.Name] {
+					t.Fatalf("invalid Boolean option model: %#v", field)
+				}
+				delete(want, field.Name)
+			}
+			if len(want) != 0 {
+				t.Fatalf("missing Boolean options: %v", want)
 			}
 		}
 		if typ.Name == "StringAttributeMetadata" {
@@ -222,7 +255,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		if typ.Name == "PicklistAttributeMetadata" {
 			expectedBase = crmTypeNamespace + "EnumAttributeMetadata"
 		}
-		if typ.Name == "OptionSetMetadata" {
+		if typ.Name == "OptionSetMetadata" || typ.Name == "BooleanOptionSetMetadata" {
 			expectedBase = crmTypeNamespace + "OptionSetMetadataBase"
 			for name := range typeProperties["OptionSetMetadataBase"] {
 				names[name] = true

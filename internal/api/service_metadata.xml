@@ -99,6 +99,10 @@
   <Member Name="Json" Value="8"/>
   <Member Name="RichText" Value="9"/>
 </EnumType>
+<EntityType Name="BooleanAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
+  <Property Name="DefaultValue" Type="Edm.Boolean"/>
+  <NavigationProperty Name="OptionSet" Type="Microsoft.Dynamics.CRM.BooleanOptionSetMetadata" ContainsTarget="true"/>
+</EntityType>
 <EntityType Name="IntegerAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="MinValue" Type="Edm.Int32"/>
   <Property Name="MaxValue" Type="Edm.Int32"/>
@@ -128,11 +132,15 @@
 <EntityType Name="OptionSetMetadata" BaseType="Microsoft.Dynamics.CRM.OptionSetMetadataBase">
   <Property Name="Options" Type="Collection(Microsoft.Dynamics.CRM.OptionMetadata)" Nullable="false"/>
 </EntityType>
+<EntityType Name="BooleanOptionSetMetadata" BaseType="Microsoft.Dynamics.CRM.OptionSetMetadataBase">
+  <Property Name="FalseOption" Type="Microsoft.Dynamics.CRM.OptionMetadata"/>
+  <Property Name="TrueOption" Type="Microsoft.Dynamics.CRM.OptionMetadata"/>
+</EntityType>
 <ComplexType Name="OptionMetadata">
   <Property Name="Value" Type="Edm.Int32" Nullable="false"/>
   <Property Name="Label" Type="Microsoft.Dynamics.CRM.Label" Nullable="false"/>
 </ComplexType>
-<EnumType Name="OptionSetType"><Member Name="Picklist" Value="0"/></EnumType>
+<EnumType Name="OptionSetType"><Member Name="Picklist" Value="0"/><Member Name="Boolean" Value="3"/></EnumType>
 <EnumType Name="OwnershipTypes">
   <Member Name="UserOwned" Value="1"/>
   <Member Name="OrganizationOwned" Value="8"/>

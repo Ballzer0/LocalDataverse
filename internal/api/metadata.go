@@ -69,6 +69,7 @@ func tableProperties(t catalog.Table, language int) map[string]any {
 const (
 	crmTypeNamespace      = "Microsoft.Dynamics.CRM."
 	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
+	booleanAttributeCast  = crmTypeNamespace + "BooleanAttributeMetadata"
 	integerAttributeCast  = crmTypeNamespace + "IntegerAttributeMetadata"
 	guidAttributeCast     = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
 	lookupAttributeCast   = crmTypeNamespace + "LookupAttributeMetadata"
@@ -76,7 +77,7 @@ const (
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == integerAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
+	return cast == stringAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
 }
 
 func matchesAttributeCast(cast, attributeType string) bool {
@@ -85,6 +86,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return true
 	case stringAttributeCast:
 		return attributeType == "String"
+	case booleanAttributeCast:
+		return attributeType == "Boolean"
 	case integerAttributeCast:
 		return attributeType == "Integer"
 	case guidAttributeCast:
@@ -105,6 +108,8 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 	case stringAttributeCast:
 		row["MaxLength"] = a.StringMaxLength
 		row["Format"], row["FormatName"] = stringFormatProperties(a.StringFormatName)
+	case booleanAttributeCast:
+		row["DefaultValue"] = a.BooleanDefault
 	case integerAttributeCast:
 		row["MinValue"], row["MaxValue"], row["Format"] = a.IntegerMinValue, a.IntegerMaxValue, a.IntegerFormat
 	case lookupAttributeCast:
@@ -268,7 +273,19 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 				continue
 			}
 		}
+		if query.booleanDefault != nil && (a.BooleanDefault == nil || *query.booleanDefault != *a.BooleanDefault) {
+			continue
+		}
 		row := metadataProjection(attributeProperties(a, query.language, query.cast), query.selected)
+		if query.booleanOptionExpand {
+			options := booleanOptionProperties(a.BooleanOptions, query.language)
+			if options == nil {
+				row["OptionSet"] = nil
+			} else {
+				row["OptionSet"] = metadataProjection(options, query.booleanOptionSelect)
+			}
+		}
+
 		for name, optionsOnly := range query.choiceExpands {
 			definition := a.LocalChoice
 			if name == "GlobalOptionSet" {
@@ -283,6 +300,19 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 		out = append(out, row)
 	}
 	return out, nil
+}
+
+func booleanOptionProperties(c *catalog.BooleanOptionSet, language int) map[string]any {
+	if c == nil {
+		return nil
+	}
+	type option struct {
+		Value int32
+		Label metadataLabel
+	}
+	return map[string]any{"MetadataId": c.ID, "Name": c.Name, "IsGlobal": false, "OptionSetType": "Boolean",
+		"FalseOption": option{Value: 0, Label: labelProperty(c.FalseLabel, language)},
+		"TrueOption":  option{Value: 1, Label: labelProperty(c.TrueLabel, language)}}
 }
 
 func choiceProperties(c *catalog.ChoiceSet, language int, concrete bool) map[string]any {

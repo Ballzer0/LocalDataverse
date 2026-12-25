@@ -10,6 +10,7 @@ import (
 )
 
 var (
+	booleanDefaultFilter   = regexp.MustCompile(`^DefaultValue +eq +(true|false)$`)
 	stringFormatFilter     = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.StringFormat'(Email|Text|TextArea|Url|TickerSymbol|PhoneticGuide|VersionNumber|Phone|Json|RichText)'$`)
 	stringFormatNameFilter = regexp.MustCompile(`^FormatName/Value +eq +'(Text|Email|TextArea|Url|TickerSymbol|VersionNumber|Phone|Json|RichText)'$`)
 
@@ -47,6 +48,9 @@ type metadataQuery struct {
 	stringFormatName                         string
 	optimisticConcurrency                    *bool
 	tableExpands                             []tableExpand
+	booleanDefault                           *bool
+	booleanOptionExpand                      bool
+	booleanOptionSelect                      map[string]bool
 	choiceExpands                            map[string]bool // true requests only Options and the key
 }
 
@@ -149,6 +153,9 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				out.stringFormat = m[1]
 			} else if m := stringFormatNameFilter.FindStringSubmatch(value); isAttribute && cast == stringAttributeCast && m != nil {
 				out.stringFormatName = m[1]
+			} else if m := booleanDefaultFilter.FindStringSubmatch(value); isAttribute && cast == booleanAttributeCast && m != nil {
+				enabled := m[1] == "true"
+				out.booleanDefault = &enabled
 			} else if m := requiredLevelFilter.FindStringSubmatch(value); isAttribute && m != nil {
 				out.requiredLevel = m[1]
 			} else if m := optimisticConcurrencyFilter.FindStringSubmatch(value); scope == tableCollection && m != nil {
@@ -158,6 +165,14 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				return metadataQuery{}, false
 			}
 		case "$expand":
+			if isAttribute && cast == booleanAttributeCast {
+				out.booleanOptionSelect, ok = parseBooleanOptionExpand(value)
+				if !ok {
+					return metadataQuery{}, false
+				}
+				out.booleanOptionExpand = true
+				continue
+			}
 			if isAttribute && cast == picklistAttributeCast {
 				out.choiceExpands, ok = parseChoiceExpands(value)
 				if !ok {
@@ -196,4 +211,32 @@ func parseChoiceExpands(value string) (map[string]bool, bool) {
 		out[name] = name != item
 	}
 	return out, true
+}
+
+// Boolean metadata exposes a local two-option set; global option sets
+// and arbitrary nested navigation queries are not implemented.
+func parseBooleanOptionExpand(value string) (map[string]bool, bool) {
+	value = strings.TrimSpace(value)
+	if value == "OptionSet" {
+		return nil, true
+	}
+	inner, ok := strings.CutPrefix(value, "OptionSet($select=")
+	if !ok {
+		return nil, false
+	}
+	inner, ok = strings.CutSuffix(inner, ")")
+	if !ok {
+		return nil, false
+	}
+	sample := booleanOptionProperties(&catalog.BooleanOptionSet{}, 0)
+	selected := map[string]bool{}
+	for _, part := range strings.Split(inner, ",") {
+		field := strings.TrimSpace(part)
+		if _, exists := sample[field]; !exists || selected[field] {
+			return nil, false
+		}
+		selected[field] = true
+	}
+	selected["MetadataId"] = true
+	return selected, true
 }

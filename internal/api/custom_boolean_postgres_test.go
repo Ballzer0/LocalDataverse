@@ -41,6 +41,7 @@ func testCustomBooleanReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`INSERT INTO record_data.fixture_records(id,title,active,private_flag)
         VALUES($1,'Boolean false',false,true),($2,'Boolean null',NULL,NULL)`, second, third)
 
+	testBooleanMetadata(t, ctx, db, request, base, tableID)
 	_, raw := request("GET", base+"$metadata", "reader", "", 200)
 	if !strings.Contains(raw, `Name="active" Type="Edm.Boolean"`) ||
 		!strings.Contains(raw, `EnumMember="Org.OData.Core.V1.Permission/Read"`) {
