@@ -160,20 +160,20 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 			return
 		}
 	}
-	var attrKey, cast string
+	var attrKey, cast, optionNav string
 	scope := tableCollection
 	switch {
 	case len(parts) == 1:
 		if key != "" {
 			scope = keyedTable
 		}
-	case (len(parts) == 2 || len(parts) == 3) && key != "":
+	case (len(parts) >= 2 && len(parts) <= 4) && key != "":
 		attrKey, ok = metadataKey(parts[1], "Attributes")
 		if !ok {
 			problem(w, 404, "Metadata resource not found.")
 			return
 		}
-		if len(parts) == 3 {
+		if len(parts) >= 3 {
 			cast = parts[2]
 			if !supportedAttributeCast(cast) {
 				problem(w, 404, "Metadata type not found.")
@@ -183,6 +183,14 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		scope = attributeCollection
 		if attrKey != "" {
 			scope = keyedAttribute
+		}
+		if len(parts) == 4 {
+			optionNav = parts[3]
+			if attrKey == "" || !validOptionNavigation(cast, optionNav) {
+				problem(w, 404, "Metadata resource not found.")
+				return
+			}
+			scope = attributeOptionSet
 		}
 	default:
 		problem(w, 404, "Metadata resource not found.")
@@ -230,6 +238,10 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		return
 	}
 	tableID := tables[0].ID
+	if optionNav != "" {
+		s.serveAttributeOptionSet(w, r, tableID, attrKey, query, optionNav)
+		return
+	}
 	out, err := s.metadataAttributes(r, tableID, attrKey, query)
 	if err != nil {
 		operationProblem(w, err)
@@ -287,11 +299,7 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 		}
 
 		for name, optionsOnly := range query.choiceExpands {
-			definition := a.LocalChoice
-			if name == "GlobalOptionSet" {
-				definition = a.GlobalChoice
-			}
-			choice := choiceProperties(definition, query.language, true)
+			choice := choiceProperties(attributeChoice(a), query.language, true)
 			if choice != nil && optionsOnly {
 				choice = metadataProjection(choice, map[string]bool{"MetadataId": true, "Options": true})
 			}

@@ -705,6 +705,32 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if !strings.Contains(raw, `"LogicalName":"unconfigured","MetadataId":`) || !strings.Contains(raw, `"OptionSet":null`) {
 		t.Fatalf("missing option set must be represented as null: %s", raw)
 	}
+	for _, nav := range []string{"OptionSet", "GlobalOptionSet"} {
+		request("GET", customAttrs+"(LogicalName='unconfigured')/"+picklistAttributeCast+"/"+nav, "reader", "", 204)
+	}
+	for _, address := range []string{picklist, customAttrs + "(" + pick.ID + ")/" + picklistAttributeCast} {
+		for _, nav := range []string{"OptionSet", "GlobalOptionSet"} {
+			_, raw = request("GET", address+"/"+nav+"?$select=Options&LabelLanguages=1044", "reader", "", 200)
+			var direct map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &direct); err != nil || len(direct) != 3 ||
+				string(direct["MetadataId"]) != `"`+choiceID+`"` ||
+				!strings.Contains(string(direct["Options"]), `"Label":"Rød"`) ||
+				!strings.Contains(string(direct["Options"]), `"Value":40`) ||
+				!strings.Contains(string(direct["@odata.context"]), "/Attributes("+pick.ID+")/"+picklistAttributeCast+"/"+nav+"/$entity") {
+				t.Fatalf("direct local choice projection: %s", raw)
+			}
+		}
+	}
+	for _, bad := range []string{"?$select=Unknown", "?$select=Options,Options", "?$filter=Name+eq+'x'", "?$expand=OptionSet", "?LabelLanguages=0", "?$select=Options&$select=Name"} {
+		request("GET", picklist+"/OptionSet"+bad, "reader", "", 400)
+	}
+	for _, bad := range []string{customAttrs + "/" + picklistAttributeCast + "/OptionSet", customAttrs + "(LogicalName='label')/" + picklistAttributeCast + "/OptionSet", customAttrs + "(LogicalName='missing')/" + picklistAttributeCast + "/OptionSet", picklist + "/OptionSet/$ref", picklist + "/Unknown"} {
+		request("GET", bad, "reader", "", 404)
+	}
+	request("GET", picklist+"/OptionSet", "unknown", "", 403)
+	for _, method := range []string{"POST", "PATCH", "PUT", "DELETE"} {
+		request(method, picklist+"/OptionSet", "admin", `{"Name":"changed"}`, 405)
+	}
 	request("GET", customAttrs+"?$expand=OptionSet", "reader", "", 400)
 	request("GET", picklist+"?$expand=OptionSet($select=Unknown)", "reader", "", 400)
 	request("GET", picklist+"?$expand=OptionSet", "unknown", "", 403)
@@ -769,18 +795,28 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := expandedChoice.GlobalOptionSet
-	if expandedChoice.OptionSet != nil || g == nil || g.ID != globalID || !g.IsGlobal ||
+	if expandedChoice.OptionSet == nil || g == nil || g.ID != globalID || !g.IsGlobal ||
 		len(g.Options) != 1 || g.Options[0].Value != 100 || len(g.Options[0].Label.LocalizedLabels) != 1 ||
 		g.Options[0].Label.LocalizedLabels[0].Label != "Grønn" {
 		t.Fatalf("unexpected expanded global choice: %s", raw)
 	}
 	_, raw = request("GET", picklist+"?$expand=GlobalOptionSet,OptionSet($select=Options)", "reader", "", 200)
-	if !strings.Contains(raw, `"GlobalOptionSet":null`) || !strings.Contains(raw, choiceID) || strings.Contains(raw, `"IsGlobal"`) {
-		t.Fatalf("local choice must retain its own option set: %s", raw)
+	if strings.Contains(raw, `"GlobalOptionSet":null`) || strings.Count(raw, choiceID) != 2 {
+		t.Fatalf("both local navigation names must resolve the same option set: %s", raw)
 	}
 	_, raw = request("GET", customAttrs+"/"+picklistAttributeCast+"?$expand=GlobalOptionSet($select=Options)", "reader", "", 200)
-	if !strings.Contains(raw, globalID) || !strings.Contains(raw, `"GlobalOptionSet":null`) || strings.Contains(raw, `"IsGlobal"`) {
+	if !strings.Contains(raw, globalID) || !strings.Contains(raw, choiceID) || strings.Contains(raw, `"IsGlobal"`) {
 		t.Fatalf("unexpected collection expansion: %s", raw)
+	}
+	var expandedLocal struct{ MetadataId string }
+	if err := json.Unmarshal(*expandedChoice.OptionSet, &expandedLocal); err != nil || expandedLocal.MetadataId != globalID {
+		t.Fatalf("global choice alias did not resolve same definition: %+v", expandedLocal)
+	}
+	for _, nav := range []string{"OptionSet", "GlobalOptionSet"} {
+		_, raw = request("GET", globalAttr+"/"+nav+"?$select=Options,IsGlobal&LabelLanguages=1044", "reader", "", 200)
+		if !strings.Contains(raw, globalID) || !strings.Contains(raw, `"IsGlobal":true`) || !strings.Contains(raw, `"Label":"Grønn"`) || strings.Contains(raw, `"Name":`) {
+			t.Fatalf("direct global definition: %s", raw)
+		}
 	}
 	request("GET", globalAttr+"?$expand=OptionSet,OptionSet", "reader", "", 400)
 	request("GET", globalAttr+"?$expand=GlobalOptionSet($select=Unknown)", "reader", "", 400)

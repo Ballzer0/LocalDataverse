@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/Ballzer0/LocalDataverse/internal/catalog"
 )
 
 const optionSetCast = crmTypeNamespace + "OptionSetMetadata"
@@ -62,4 +64,47 @@ func (s *server) serveGlobalChoices(w http.ResponseWriter, r *http.Request, path
 		contextURL += "/" + cast
 	}
 	replyMetadata(w, contextURL, key != "", out)
+}
+
+// Both Picklist navigation names expose the configured definition, whether
+// local or global. The catalog still stores only one definition and keeps its
+// real identity and IsGlobal flag. This is the documented Dataverse read behavior.
+func attributeChoice(a catalog.Attribute) *catalog.ChoiceSet {
+	if a.LocalChoice != nil {
+		return a.LocalChoice
+	}
+	return a.GlobalChoice
+}
+
+func validOptionNavigation(cast, nav string) bool {
+	return (cast == picklistAttributeCast && (nav == "OptionSet" || nav == "GlobalOptionSet")) ||
+		(cast == booleanAttributeCast && nav == "OptionSet")
+}
+
+// The caller has already authenticated, validated the keyed path and parsed
+// the projection using the concrete option set type. No record privileges
+// are obtained by discovering an option definition.
+func (s *server) serveAttributeOptionSet(w http.ResponseWriter, r *http.Request, tableID, key string, query metadataQuery, nav string) {
+	attrs, err := s.catalog.Attributes(r.Context(), tableID, key)
+	if err != nil {
+		operationProblem(w, err)
+		return
+	}
+	if len(attrs) != 1 || !matchesAttributeCast(query.cast, attrs[0].Type) {
+		problem(w, 404, "Metadata resource not found.")
+		return
+	}
+	a := attrs[0]
+	var row map[string]any
+	if query.cast == booleanAttributeCast {
+		row = booleanOptionProperties(a.BooleanOptions, query.language)
+	} else {
+		row = choiceProperties(attributeChoice(a), query.language, true)
+	}
+	if row == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	contextURL := "$metadata#" + entityDefinitionsSet + "(" + tableID + ")/Attributes(" + a.ID + ")/" + query.cast + "/" + nav
+	replyMetadata(w, contextURL, true, []map[string]any{metadataProjection(row, query.selected)})
 }

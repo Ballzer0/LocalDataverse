@@ -37,6 +37,7 @@ func testBooleanMetadata(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	if err := json.Unmarshal([]byte(raw), &unknown); err != nil || unknown.DefaultValue != nil || unknown.OptionSet != nil || !strings.Contains(raw, `"DefaultValue":null`) || !strings.Contains(raw, `"OptionSet":null`) {
 		t.Fatalf("unknown Boolean metadata: %s", raw)
 	}
+	request("GET", path+"/OptionSet", "reader", "", 204)
 	exec(`UPDATE catalog_attributes SET boolean_default_value=(logical_name='private_flag') WHERE table_id=$1 AND logical_name IN ('active','private_flag')`, tableID)
 	exec(`INSERT INTO catalog_boolean_options(id,attribute_id,name,false_label,true_label)
         VALUES($1,$2,'fixture_active_options','[{"Label":"Inactive","LanguageCode":1033},{"Label":"Inaktiv","LanguageCode":1044}]',
@@ -73,6 +74,22 @@ func testBooleanMetadata(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 			t.Fatalf("Boolean options or label languages: %s", raw)
 		}
 	}
+	for _, address := range []string{path, root + "(" + activeID + ")/" + booleanAttributeCast} {
+		_, raw = request("GET", address+"/OptionSet?$select=TrueOption,FalseOption&LabelLanguages=1044", "reader", "", 200)
+		var direct map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &direct); err != nil || len(direct) != 4 ||
+			string(direct["MetadataId"]) != `"`+optionID+`"` ||
+			!strings.Contains(string(direct["TrueOption"]), `"Label":"Aktiv"`) ||
+			!strings.Contains(string(direct["FalseOption"]), `"Label":"Inaktiv"`) {
+			t.Fatalf("direct Boolean options: %s", raw)
+		}
+	}
+	request("GET", path+"/GlobalOptionSet", "reader", "", 404)
+	request("GET", path+"/OptionSet?$select=Options", "reader", "", 400)
+	request("GET", path+"/OptionSet?$expand=TrueOption", "reader", "", 400)
+	request("GET", path+"/OptionSet", "unknown", "", 403)
+	request("DELETE", path+"/OptionSet", "admin", "", 405)
+	request("GET", root+"(LogicalName='private_flag')/"+booleanAttributeCast+"/OptionSet", "reader", "", 204)
 	_, raw = request("GET", cast+"?$select=LogicalName,DefaultValue&$filter="+url.QueryEscape("DefaultValue eq true")+"&$expand=OptionSet", "reader", "", 200)
 	var rows struct {
 		Value []struct {

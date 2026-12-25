@@ -33,6 +33,7 @@ const (
 	keyedRelationship
 	entityKeyCollection
 	keyedEntityKey
+	attributeOptionSet
 )
 
 type metadataQuery struct {
@@ -75,6 +76,12 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 		sample = entityKeyProperties(catalog.EntityKey{}, 0)
 	} else if isAttribute {
 		sample = attributeProperties(catalog.Attribute{}, 0, cast)
+	} else if scope == attributeOptionSet {
+		if cast == booleanAttributeCast {
+			sample = booleanOptionProperties(&catalog.BooleanOptionSet{}, 0)
+		} else {
+			sample = choiceProperties(&catalog.ChoiceSet{}, 0, true)
+		}
 	} else if scope == globalChoices {
 		sample = choiceProperties(&catalog.ChoiceSet{}, 0, cast != "")
 	}
@@ -140,7 +147,7 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				}
 				continue
 			}
-			if scope == keyedTable || scope == keyedAttribute || scope == globalChoices || scope == keyedEntityKey {
+			if scope == keyedTable || scope == keyedAttribute || scope == globalChoices || scope == keyedEntityKey || scope == attributeOptionSet {
 				return metadataQuery{}, false
 			}
 			if m := schemaNameFilter.FindStringSubmatch(value); isEntityKey && m != nil {
