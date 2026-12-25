@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -256,6 +257,116 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 		mixed[1].results[0].status != 200 || !strings.Contains(mixed[1].results[0].body, "Independent update") {
 		t.Fatalf("independent alternate-key PATCH: %+v", mixed)
 	}
+	// Create-only operations have their own migration opt-ins and grants.
+	// A failed group must leave neither new rows nor related edge changes.
+	postPath := apiPath + "batch_targets"
+	const createID = "c872237d-249a-43d4-9e05-bd80e3cda511"
+	const conditionalID = "c872237d-249a-43d4-9e05-bd80e3cda512"
+	createPath := postPath + "(" + createID + ")"
+	conditionalPath := postPath + "(" + conditionalID + ")"
+	conditionalCreate := func(path, body string) string {
+		return "PATCH " + path + " HTTP/1.1\r\nIf-None-Match: *\r\nContent-Type: application/json\r\n\r\n" + body
+	}
+	postExplicit := changePost(postPath, fmt.Sprintf(`{"id":%q,"title":"Explicit create"}`, createID))
+	postGenerated := changePost(postPath, `{"title":"Generated create","note":"POST body"}`)
+	byID := conditionalCreate(conditionalPath, `{"title":"Conditional GUID"}`)
+	byAlias := conditionalCreate(postPath+"(title='Conditional%20alias')", `{"note":"Alias body"}`)
+	rowCount := func(want int) {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(ctx, "SELECT count(*) FROM record_data.batch_targets").Scan(&n); err != nil || n != want {
+			t.Fatalf("batch target rows: %d want %d: %v", n, want, err)
+		}
+	}
+	rowCount(2)
+	expect("admin", false, 404, "1", postExplicit)
+	sql("UPDATE catalog_record_routes SET allow_create=true WHERE table_id=$1", tableID)
+	sql("UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=$1 AND logical_name IN ('title','note','private')", tableID)
+	sql("UPDATE catalog_one_to_many_relationships SET allow_reference_create=true WHERE id=$1", lookupRelationship)
+	expect("reader", false, 403, "2", first, postExplicit)
+	count(3)
+	sql("INSERT INTO role_grants VALUES ($1,'batch_targets','create','global')", role)
+	expect("reader", false, 403, "2", postExplicit, changePost(postPath, `{"title":"Denied create","private":"Secret"}`))
+	expect("reader", false, 409, "2", postExplicit, postExplicit)
+	expect("reader", false, 412, "2", byID, byID)
+	expect("reader", false, 412, "2", byAlias, byAlias)
+	expect("reader", false, 400, "2", postExplicit, conditionalCreate(postPath+"(title='Different')", `{"title":"Mismatch"}`))
+	expect("reader", false, 404, "2", postExplicit, patchOp(postPath+"(title='Absent')", "*", `{"note":"No row"}`))
+	rowCount(2)
+	readRecord(createPath, 404)
+	// Write and Create grants are independent. A plain POST with a
+	// caller-supplied GUID does not require global Write or Read.
+	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation IN ('write','read')", role)
+	expect("reader", false, 403, "2", postExplicit, byAlias)
+	rowCount(2)
+	expect("reader", true, 204, "", postExplicit)
+	readRecord(createPath, 200)
+	sql("INSERT INTO role_grants VALUES ($1,'batch_targets','write','global'),($1,'batch_targets','read','global')", role)
+	// The group can subsequently patch or associate records created by
+	// an earlier member when using a known GUID or declared alternate key.
+	// firstBody names the actual parent; decode its known JSON envelope.
+	var parentRef struct {
+		ID string `json:"@odata.id"`
+	}
+	if err := json.Unmarshal([]byte(firstBody), &parentRef); err != nil {
+		t.Fatal(err)
+	}
+	bindCreate := changePost(postPath, fmt.Sprintf(`{"title":"Bound create","batchParent@odata.bind":%q}`, parentRef.ID))
+	ok, created := exec("reader", postGenerated, byID, byAlias, bindCreate,
+		patchOp(conditionalPath, "*", `{"note":"Patched in batch"}`),
+		patchOp(postPath+"(title='Conditional%20alias')", "*", `{"note":"Alias patched"}`))
+	if !ok || len(created) != 6 || created[1].header.Get("OData-EntityId") != conditionalPath ||
+		created[4].header.Get("OData-EntityId") != conditionalPath ||
+		created[2].header.Get("OData-EntityId") != created[5].header.Get("OData-EntityId") {
+		t.Fatalf("unexpected create results: %+v", created)
+	}
+	for _, i := range []int{0, 2, 3} {
+		path := created[i].header.Get("OData-EntityId")
+		if !strings.HasPrefix(path, postPath+"(") || !guid.MatchString(strings.TrimSuffix(strings.TrimPrefix(path, postPath+"("), ")")) {
+			t.Fatalf("invalid generated entity identity: %s", path)
+		}
+		if tag, _ := readRecord(path, 200); tag == "" {
+			t.Fatal("created row missing ETag")
+		}
+	}
+	if _, body := readRecord(conditionalPath, 200); !strings.Contains(body, "Patched in batch") {
+		t.Fatal("GUID-created row was not patched")
+	}
+	if _, body := readRecord(created[2].header.Get("OData-EntityId"), 200); !strings.Contains(body, "Alias patched") {
+		t.Fatal("alias-created row was not patched")
+	}
+	readRecord(created[3].header.Get("OData-EntityId")+"/batchParent", 200)
+	rowCount(7)
+	expect("reader", false, 412, "1", byID)
+	expect("reader", false, 412, "1", byAlias)
+	expect("reader", false, 409, "1", postExplicit)
+	rowCount(7)
+	// Independent creates are committed before the next group, even if
+	// a later atomic group fails. A subsequent read sees the new row.
+	media, requestBody = mixedBatchBody(t,
+		mixedTestGroup{operations: []string{changePost(postPath, `{"title":"Independent create"}`)}},
+		mixedTestGroup{atomic: true, operations: []string{changePost(postPath, `{"title":"Discarded create"}`), byID}},
+		mixedTestGroup{operations: []string{batchGET(postPath + "(title='Independent%20create')")}})
+	req, err = http.NewRequestWithContext(ctx, "POST", srv.URL+apiPath+"$batch", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", media)
+	req.Header.Set("Authorization", "Bearer reader")
+	req.Header.Set("Prefer", "odata.continue-on-error")
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed = readMixedResults(t, resp)
+	resp.Body.Close()
+	if len(mixed) != 3 || mixed[0].results[0].status != 204 || mixed[1].results[0].status != 412 ||
+		mixed[2].results[0].status != 200 || !strings.Contains(mixed[2].results[0].body, "Independent create") {
+		t.Fatalf("independent create boundary: %+v", mixed)
+	}
+	readRecord(mixed[0].results[0].header.Get("OData-EntityId"), 200)
+	readRecord(postPath+"(title='Discarded%20create')", 404)
+	rowCount(8)
 	// Delete must roll back when a later write to the deleted row fails.
 	deleteTag, deleteBody := readRecord(deletePath, 200)
 	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='delete'", role)

@@ -84,15 +84,23 @@ type RecordDelete struct {
 	Version *string
 }
 
+// RecordCreate inserts only: a collection POST has no source key,
+// while a conditional PATCH supplies exactly one GUID or alternate key.
+type RecordCreate struct {
+	Source  RecordReference
+	Changes RecordUpdate
+}
+
 // CustomMutation is a closed union at the transaction boundary. Exactly
 // one member must be supplied. No raw request or SQL crosses this port.
 type CustomMutation struct {
 	Collection *CollectionReferenceChange
 	Patch      *RecordPatch
 	Delete     *RecordDelete
+	Create     *RecordCreate
 }
 
-// MutationResult identifies the canonical record changed by a PATCH.
+// MutationResult identifies the canonical record created or changed by a record mutation.
 // Other mutations have no result identity. Results are returned only on commit.
 type MutationResult struct {
 	RecordID string

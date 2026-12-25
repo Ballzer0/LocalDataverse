@@ -493,12 +493,23 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 }
 
 func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, entitySet, urlKey string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
-	values := changes.Fields
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback(ctx)
+	created, err := insertCustomRecordInTx(ctx, tx, p, entitySet, urlKey, alternate, changes)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", customCreateError(err)
+	}
+	return created, nil
+}
+
+func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, urlKey string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
+	values := changes.Fields
 	route, err := loadCustomRoute(ctx, tx, p, entitySet, "create")
 	if err != nil {
 		return "", err
@@ -569,9 +580,6 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 		if err := requireAlternateIdentity(ctx, tx, route, resolved, created); err != nil {
 			return "", err
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", customCreateError(err)
 	}
 	return created, nil
 }

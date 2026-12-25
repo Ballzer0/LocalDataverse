@@ -13,6 +13,7 @@ func TestCustomMutationUnionRejectsMalformedGroupBeforeOpeningTransaction(t *tes
 	s := &Store{} // no pool: validation must precede transaction acquisition
 	source := records.RecordReference{EntitySet: "fixtures", ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
 	patch := &records.RecordPatch{Source: source}
+	create := &records.RecordCreate{Source: source}
 	del := &records.RecordDelete{Source: source}
 	collection := &records.CollectionReferenceChange{Source: source, Target: source, Navigation: "links"}
 	for _, tc := range []struct {
@@ -23,6 +24,9 @@ func TestCustomMutationUnionRejectsMalformedGroupBeforeOpeningTransaction(t *tes
 		{make([]records.CustomMutation, 1001), -1},
 		{[]records.CustomMutation{{}}, 0},
 		{[]records.CustomMutation{{Patch: patch, Delete: del}}, 0},
+		{[]records.CustomMutation{{Create: create, Patch: patch}}, 0},
+		{[]records.CustomMutation{{Create: &records.RecordCreate{Source: records.RecordReference{EntitySet: "fixtures", ID: "bad"}}}}, 0},
+		{[]records.CustomMutation{{Create: &records.RecordCreate{Source: records.RecordReference{EntitySet: "fixtures", Alternate: records.AlternateKey{}}}}}, 0},
 		{[]records.CustomMutation{{Collection: collection, Delete: del}}, 0},
 		{[]records.CustomMutation{{Patch: patch}, {Delete: &records.RecordDelete{Source: records.RecordReference{EntitySet: "fixtures", ID: "bad"}}}}, 1},
 	} {

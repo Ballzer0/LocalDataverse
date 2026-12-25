@@ -15,7 +15,7 @@ import (
 type changesetOperation struct {
 	contentID string
 	change    records.CustomMutation
-	entitySet string // direct PATCH response only; reference PATCH has no header
+	entitySet string // direct create/PATCH response only; reference PATCH has no header
 }
 
 var changesetContentID = regexp.MustCompile(`^[0-9]{1,16}$`)
@@ -103,6 +103,16 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 			Source: source, Changes: records.RecordUpdate{References: map[string]*records.RecordReference{nav: target}},
 		}}}, nil
 	}
+	// Collection POST is an ordinary create, not a keyed write or schema
+	// mutation. Special service paths and legacy Accounts are excluded.
+	if req.Method == http.MethodPost && customProperty.MatchString(path) && path != entity {
+		for _, name := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
+			if len(req.Header.Values(name)) > 0 {
+				return changesetOperation{}, errBatchUnsupported
+			}
+		}
+		return parseBatchCreate(check, req, id, records.RecordReference{EntitySet: path})
+	}
 	source, ok := parseCustomRecordAddress(path)
 	if !ok {
 		return changesetOperation{}, errBatchUnsupported
@@ -111,6 +121,9 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 		if len(req.Header.Values(name)) > 0 && !isCustomWriteCondition(req, path, name) {
 			return changesetOperation{}, errBatchUnsupported
 		}
+	}
+	if req.Method == http.MethodPatch && wildcardCondition(req, "If-None-Match") && len(req.Header.Values("If-Match")) == 0 {
+		return parseBatchCreate(check, req, id, source)
 	}
 	if req.Method == http.MethodDelete {
 		if req.URL.RawQuery != "" || req.ContentLength != 0 {
@@ -132,6 +145,22 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 	// transaction, never from a separate lookup of an alternate key.
 	return changesetOperation{contentID: id, entitySet: source.EntitySet, change: records.CustomMutation{Patch: &records.RecordPatch{
 		Source: source, Changes: changes, Version: concreteVersion(req),
+	}}}, nil
+}
+
+func parseBatchCreate(check http.ResponseWriter, req *http.Request, id string, source records.RecordReference) (changesetOperation, error) {
+	if len(req.Header.Values("Prefer")) > 0 {
+		return changesetOperation{}, errBatchUnsupported
+	}
+	if req.URL.RawQuery != "" {
+		return changesetOperation{}, errBatchInvalid
+	}
+	changes, ok := parseCustomMutation(check, req, true, false)
+	if !ok {
+		return changesetOperation{}, errBatchInvalid
+	}
+	return changesetOperation{contentID: id, entitySet: source.EntitySet, change: records.CustomMutation{Create: &records.RecordCreate{
+		Source: source, Changes: changes,
 	}}}, nil
 }
 

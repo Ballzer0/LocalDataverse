@@ -124,6 +124,13 @@ func TestChangesetPreflight(t *testing.T) {
 	}{
 		{"unsupported GET", batchGET("WhoAmI"), 501},
 		{"unsupported write", changePost("accounts", `{"name":"invalid"}`), 501},
+		{"schema POST", changePost("EntityDefinitions", `{"LogicalName":"invalid"}`), 501},
+		{"POST condition", strings.Replace(changePost("customs", `{}`), "Content-Type:", "If-None-Match: *\r\nContent-Type:", 1), 501},
+		{"POST representation", strings.Replace(changePost("customs", `{}`), "Content-Type:", "Prefer: return=representation\r\nContent-Type:", 1), 501},
+		{"POST query", changePost("customs?$select=id", `{}`), 400},
+		{"POST null binding", changePost("customs", `{"parent@odata.bind":null}`), 400},
+		{"POST Content-ID binding", changePost("customs", `{"parent@odata.bind":"$1"}`), 400},
+
 		{"unconditional PATCH", "PATCH customs(" + rowID + ") HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{}", 501},
 		{"authorization override", strings.Replace(post, "Content-Type:", "Authorization: Bearer admin\r\nContent-Type:", 1), 400},
 		{"foreign target", strings.Replace(post, "example.com", "outside.example", 1), 400},
