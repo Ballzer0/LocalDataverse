@@ -70,9 +70,17 @@ func updateCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
 	}
-	changes, err = resolveNullReferences(ctx, tx, route, changes)
-	if err != nil {
-		return "", err
+	if changes.StructuralOnly {
+		if len(changes.Fields) != 1 || len(changes.References) != 0 {
+			return "", records.ErrInvalidUpdate
+		}
+		// A property DELETE must not reinterpret a bare null as a
+		// navigation clear; only the scalar column path is permitted.
+	} else {
+		changes, err = resolveNullReferences(ctx, tx, route, changes)
+		if err != nil {
+			return "", err
+		}
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields)
 	if err != nil {
@@ -401,7 +409,7 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 }
 
 func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
-	if len(changes.Fields)+len(changes.References) == 0 || len(changes.References) > records.MaxReferenceChanges {
+	if changes.StructuralOnly || len(changes.Fields)+len(changes.References) == 0 || len(changes.References) > records.MaxReferenceChanges {
 		return "", records.ErrInvalidUpdate
 	}
 	// Require both migration opt-ins and grants before probing existence.
@@ -521,6 +529,9 @@ func (s *Store) insertCustomRecord(ctx context.Context, p security.Principal, en
 }
 
 func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, urlKey string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
+	if changes.StructuralOnly {
+		return "", records.ErrInvalidUpdate
+	}
 	values := changes.Fields
 	route, err := loadCustomRoute(ctx, tx, p, entitySet, "create")
 	if err != nil {

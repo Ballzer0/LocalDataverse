@@ -47,6 +47,9 @@ type CustomUpdater interface {
 type RecordUpdate struct {
 	Fields     map[string]Scalar
 	References map[string]*RecordReference
+	// StructuralOnly denotes a property-segment write: exactly one
+	// structural field, never a navigation or primary ID.
+	StructuralOnly bool
 }
 
 const MaxReferenceChanges = 8

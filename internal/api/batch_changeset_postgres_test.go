@@ -635,6 +635,99 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	rowCount(13)
 	countThird(0)
 	parentCount(0)
+	// Structural property PUT and DELETE use update-only authorization,
+	// the normal weak row version, and never reinterpret null as a lookup.
+	propertyRequest := func(token, method, path, body, version string, want int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if version != "" {
+			req.Header.Set("If-Match", version)
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != want || (want == 204 && (len(raw) != 0 || res.Header.Get("OData-EntityId") != "")) {
+			t.Fatalf("property %s %s: %d %s %v", method, path, res.StatusCode, raw, err)
+		}
+	}
+	propertyVersion, propertyBody := readRecord(targetPath, 200)
+	propertyRequest("reader", "PUT", targetPath+"/private", `{"value":"Denied"}`, propertyVersion, 403)
+	propertyRequest("reader", "DELETE", targetPath+"/private", "", "", 403)
+	propertyRequest("reader", "DELETE", targetPath+"/title", "", "", 400)
+	propertyRequest("admin", "PUT", targetPath+"/id", `{"value":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}`, "", 400)
+	propertyRequest("admin", "PUT", targetPath+"/note", `{"value":true}`, "", 400)
+	propertyRequest("admin", "DELETE", targetPath+"/unknown", "", "", 400)
+	propertyRequest("admin", "DELETE", targetPath+"/parent_lookup", "", "", 400)
+	if version, body := readRecord(targetPath, 200); version != propertyVersion || body != propertyBody {
+		t.Fatal("denied property operations changed row or version")
+	}
+	propertyRequest("reader", "PUT", targetPath+"/note", `{"value":"Standalone property"}`, propertyVersion, 204)
+	propertyRequest("reader", "DELETE", targetPath+"/note", "", propertyVersion, 412)
+	currentPropertyVersion, propertyBody := readRecord(targetPath, 200)
+	if currentPropertyVersion == propertyVersion || !strings.Contains(propertyBody, "Standalone property") {
+		t.Fatal("property update did not rotate version")
+	}
+	propertyAlias := postPath + "(title='Renamed%20in%20batch')"
+	propertyRequest("reader", "PUT", propertyAlias+"/title", `{"value":"Rename forbidden"}`, "", 400)
+	propertyRequest("reader", "DELETE", propertyAlias+"/note", "", currentPropertyVersion, 204)
+	if _, body := readRecord(targetPath, 200); !strings.Contains(body, `"note":null`) {
+		t.Fatal("property clear did not persist null")
+	}
+	propertyRequest("reader", "PUT", postPath+"(title='Nonexistent')/note", `{"value":"No insert"}`, "", 404)
+	propertyRequest("admin", "PUT", targetPath+"/private", `{"value":"Administrator property"}`, "", 204)
+	// A lowercase navigation name is syntactically a property segment,
+	// but its deletion is not permitted as a structural write.
+	sql("UPDATE catalog_one_to_many_relationships SET referencing_navigation='batchparent' WHERE id=$1", lookupRelationship)
+	lowerRef := "PUT " + targetPath + "/batchparent/$ref HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + firstBody
+	expect("reader", true, 204, "", lowerRef)
+	propertyRequest("reader", "DELETE", targetPath+"/batchparent", "", "", 400)
+	readRecord(targetPath+"/batchparent", 200)
+	expect("reader", true, 204, "", changeDelete(targetPath+"/batchparent/$ref"))
+	sql("UPDATE catalog_one_to_many_relationships SET referencing_navigation='batchParent' WHERE id=$1", lookupRelationship)
+	propertyPut := func(path, body, version string) string {
+		header := ""
+		if version != "" {
+			header = "If-Match: " + version + "\r\n"
+		}
+		return "PUT " + path + " HTTP/1.1\r\n" + header + "Content-Type: application/json\r\n\r\n" + body
+	}
+	propTag, propBody := readRecord(targetPath, 200)
+	expect("reader", false, 403, "2", propertyPut(targetPath+"/note", `{"value":"Rollback"}`, propTag), changeDelete(targetPath+"/private"))
+	expect("reader", false, 412, "2", propertyPut(targetPath+"/note", `{"value":"Rollback"}`, propTag), propertyPut(targetPath+"/note", `{"value":"Stale"}`, propTag))
+	if version, body := readRecord(targetPath, 200); version != propTag || body != propBody {
+		t.Fatal("failed property changeset did not rollback")
+	}
+	// Dataverse documents property PUT on a Content-ID-created record.
+	propertyCreate := changePost(postPath, `{"title":"Property dependency","note":"Before"}`)
+	ok, propertyResults := exec("reader", propertyCreate, propertyPut("$1/note", `{"value":"After"}`, "*"),
+		propertyPut(propertyAlias+"/note", `{"value":"Alias property"}`, "*"))
+	if !ok || len(propertyResults) != 3 || propertyResults[1].header.Get("OData-EntityId") != "" ||
+		propertyResults[2].header.Get("OData-EntityId") != "" {
+		t.Fatalf("property changeset: %+v", propertyResults)
+	}
+	propertyCreatedPath := propertyResults[0].header.Get("OData-EntityId")
+	if _, body := readRecord(propertyCreatedPath, 200); !strings.Contains(body, "After") {
+		t.Fatal("deferred property source did not update")
+	}
+	if _, body := readRecord(propertyAlias, 200); !strings.Contains(body, "Alias property") {
+		t.Fatal("alternate property source did not update")
+	}
+	expect("reader", true, 204, "", changeDelete(propertyCreatedPath+"/note"))
+	if _, body := readRecord(propertyCreatedPath, 200); !strings.Contains(body, `"note":null`) {
+		t.Fatal("batch property DELETE did not clear field")
+	}
+	expect("reader", true, 204, "", changeDelete(propertyCreatedPath))
+	rowCount(13)
 	// Delete must roll back when a later write to the deleted row fails.
 	deleteTag, deleteBody := readRecord(deletePath, 200)
 	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='delete'", role)

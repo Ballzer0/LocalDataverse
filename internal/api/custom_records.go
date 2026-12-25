@@ -30,6 +30,10 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		s.serveCustomReference(w, r, p, source, nav, child)
 		return
 	}
+	if source, property, ok := customPropertyPath(path); ok && isPropertyWriteMethod(r.Method) {
+		s.serveCustomPropertyWrite(w, r, p, source, property)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodDelete && r.Method != http.MethodPatch && r.Method != http.MethodPost {
 		problem(w, 404, "Resource not found.")
 		return
@@ -500,6 +504,9 @@ func weakHeaderVersion(r *http.Request, header string) *string {
 }
 
 func isCustomWriteCondition(r *http.Request, path, header string) bool {
+	if _, _, ok := customPropertyPath(path); ok && isPropertyWriteMethod(r.Method) {
+		return isPropertyWriteCondition(r, header)
+	}
 	source, ok := parseCustomRecordAddress(path)
 	return ok && isRecordWriteCondition(r, source.Alternate != nil, header)
 }

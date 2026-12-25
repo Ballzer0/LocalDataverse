@@ -103,6 +103,7 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 	// remains unchanged for actual record addresses.
 	var deferred records.RecordReference
 	refSource, nav, child, refPath := customReferencePath(path)
+	propertySource, property, propertyPath := customPropertyPath(path)
 	if strings.HasPrefix(path, "$") {
 		prefix, tail, hasTail := strings.Cut(path, "/")
 		line, _, _ := strings.Cut(string(raw), "\r\n")
@@ -117,10 +118,13 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 		}
 		if hasTail {
 			nav, child, refPath = customReferenceTail(tail)
-			if !refPath {
+			if refPath {
+				refSource = deferred
+			} else if customProperty.MatchString(tail) && isPropertyWriteMethod(req.Method) {
+				propertyPath, propertySource, property = true, deferred, tail
+			} else {
 				return changesetOperation{}, errBatchUnsupported
 			}
-			refSource = deferred
 		}
 	}
 	if refPath {
@@ -146,6 +150,20 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 		// update used by the standalone SetCustomReference path.
 		return changesetOperation{contentID: id, change: records.CustomMutation{Patch: &records.RecordPatch{
 			Source: source, Changes: records.RecordUpdate{References: map[string]*records.RecordReference{nav: target}},
+		}}}, nil
+	}
+	if propertyPath && isPropertyWriteMethod(req.Method) {
+		for _, name := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
+			if len(req.Header.Values(name)) > 0 && !isPropertyWriteCondition(req, name) {
+				return changesetOperation{}, errBatchUnsupported
+			}
+		}
+		changes, ok := decodeCustomPropertyWrite(check, req, property)
+		if !ok {
+			return changesetOperation{}, errBatchInvalid
+		}
+		return changesetOperation{contentID: id, change: records.CustomMutation{Patch: &records.RecordPatch{
+			Source: propertySource, Changes: changes, Version: concreteVersion(req),
 		}}}, nil
 	}
 	// Collection POST is an ordinary create, not a keyed write or schema
