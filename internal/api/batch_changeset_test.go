@@ -131,7 +131,9 @@ func TestChangesetPreflight(t *testing.T) {
 		{"POST null binding", changePost("customs", `{"parent@odata.bind":null}`), 400},
 		{"POST Content-ID binding", changePost("customs", `{"parent@odata.bind":"$1"}`), 400},
 
-		{"unconditional PATCH", "PATCH customs(" + rowID + ") HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{}", 501},
+		{"upsert null binding", "PATCH customs(" + rowID + ") HTTP/1.1\r\nIf-None-Match: null\r\nContent-Type: application/json\r\n\r\n" + `{"parent@odata.bind":null}`, 400},
+		{"upsert unsupported condition", "PATCH customs(" + rowID + ") HTTP/1.1\r\nIf-None-Match: invalid\r\nContent-Type: application/json\r\n\r\n" + `{"name":"x"}`, 501},
+		{"empty unconditional PATCH", "PATCH customs(" + rowID + ") HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{}", 400},
 		{"authorization override", strings.Replace(post, "Content-Type:", "Authorization: Bearer admin\r\nContent-Type:", 1), 400},
 		{"foreign target", strings.Replace(post, "example.com", "outside.example", 1), 400},
 		{"invalid payload", post + "\r\n" + batchGET("WhoAmI"), 400},

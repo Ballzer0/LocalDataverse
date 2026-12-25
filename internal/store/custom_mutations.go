@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
@@ -14,16 +15,19 @@ var _ records.CustomMutationChangesetWriter = (*Store)(nil)
 
 func validCustomMutation(m records.CustomMutation) bool {
 	switch {
-	case m.Collection != nil && m.Patch == nil && m.Delete == nil && m.Create == nil:
+	case m.Collection != nil && m.Patch == nil && m.Delete == nil && m.Create == nil && m.Upsert == nil:
 		c := m.Collection
 		return c.Source.EntitySet != "" && validReferenceIdentity(c.Source) && validReferenceIdentity(c.Target) && (c.Remove || c.Target.EntitySet != "")
-	case m.Patch != nil && m.Collection == nil && m.Delete == nil && m.Create == nil:
+	case m.Patch != nil && m.Collection == nil && m.Delete == nil && m.Create == nil && m.Upsert == nil:
 		return m.Patch.Source.EntitySet != "" && validReferenceIdentity(m.Patch.Source)
-	case m.Delete != nil && m.Collection == nil && m.Patch == nil && m.Create == nil:
+	case m.Delete != nil && m.Collection == nil && m.Patch == nil && m.Create == nil && m.Upsert == nil:
 		return m.Delete.Source.EntitySet != "" && validReferenceIdentity(m.Delete.Source)
-	case m.Create != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil:
+	case m.Create != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil && m.Upsert == nil:
 		source := m.Create.Source
 		return source.EntitySet != "" && ((source.ID == "" && source.Alternate == nil) || validReferenceIdentity(source))
+	case m.Upsert != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil && m.Create == nil:
+		source := m.Upsert.Source
+		return source.EntitySet != "" && validReferenceIdentity(source)
 	default:
 		return false
 	}
@@ -40,11 +44,26 @@ func (s *Store) ApplyCustomMutations(ctx context.Context, p security.Principal, 
 	}
 	for attempt := 0; ; attempt++ {
 		results, index, err := s.applyCustomMutations(ctx, p, changes)
-		// The same overlapping-unique-constraint retry used by
-		// standalone alternate-key insertion must repeat the whole group.
-		overlapping := index >= 0 && index < len(changes) && changes[index].Create != nil &&
-			changes[index].Create.Source.Alternate != nil && errors.Is(err, records.ErrCreateConflict)
-		if attempt == 2 || ctx.Err() != nil || (!customSerializationFailure(err) && !overlapping) {
+		// Retry the entire group, never a successful prefix. Create-only
+		// duplicate keys still fail; an unconditional upsert may retry its
+		// competing insert and update the now-existing authorized row.
+		retry := customSerializationFailure(err)
+		upsertContention := false
+		if index >= 0 && index < len(changes) {
+			change := changes[index]
+			switch {
+			case change.Upsert != nil:
+				var overlapping bool
+				retry, overlapping = customUpsertRetry(err, change.Upsert.Source.Alternate != nil)
+				upsertContention = retry && !overlapping
+			case change.Create != nil && change.Create.Source.Alternate != nil:
+				retry = retry || errors.Is(err, records.ErrCreateConflict)
+			}
+		}
+		if !retry || attempt == 2 || ctx.Err() != nil {
+			if upsertContention {
+				return nil, index, fmt.Errorf("custom upsert contention: retry budget exhausted")
+			}
 			return results, index, err
 		}
 	}
@@ -57,7 +76,7 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 	}
 	defer tx.Rollback(ctx)
 	results := make([]records.MutationResult, len(changes))
-	hasCreate := false
+	hasInsert := false
 	for i, m := range changes {
 		var err error
 		switch {
@@ -69,8 +88,12 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 			results[i].RecordID, err = updateCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Changes, c.Version)
 		case m.Create != nil:
 			c := m.Create
-			hasCreate = true
+			hasInsert = true
 			results[i].RecordID, err = insertCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Changes)
+		case m.Upsert != nil:
+			c := m.Upsert
+			hasInsert = true
+			results[i].RecordID, err = upsertCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Changes)
 		case m.Delete != nil:
 			c := m.Delete
 			err = deleteCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Version)
@@ -82,7 +105,7 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		if hasCreate {
+		if hasInsert {
 			err = customCreateError(err)
 		}
 		return nil, -1, err

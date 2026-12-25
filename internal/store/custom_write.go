@@ -361,16 +361,10 @@ func (s *Store) UpsertCustomRecordByAlternateKey(ctx context.Context, p security
 }
 
 func (s *Store) retryCustomUpsert(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
-	if len(changes.Fields)+len(changes.References) == 0 || len(changes.References) > records.MaxReferenceChanges {
-		return "", records.ErrInvalidUpdate
-	}
 	for attempt := 0; ; attempt++ {
 		key, err := s.upsertCustomRecord(ctx, p, entitySet, id, alternate, changes)
-		conflict := errors.Is(err, records.ErrRecordExists)
-		// A concurrent insert can conflict with another index before the
-		// alternate-key arbiter. Retry the complete authorized transaction.
-		overlapping := alternate != nil && errors.Is(err, records.ErrCreateConflict)
-		if !customSerializationFailure(err) && !conflict && !overlapping {
+		retry, overlapping := customUpsertRetry(err, alternate != nil)
+		if !retry {
 			return key, err
 		}
 		if attempt == 2 || ctx.Err() != nil {
@@ -382,13 +376,34 @@ func (s *Store) retryCustomUpsert(ctx context.Context, p security.Principal, ent
 	}
 }
 
+// A concurrent insert can conflict at the primary or alternate-key
+// arbiter, or at an overlapping unique constraint. Both standalone and
+// grouped writes retry only the complete authorized transaction.
+func customUpsertRetry(err error, alternate bool) (retry, overlapping bool) {
+	overlapping = alternate && errors.Is(err, records.ErrCreateConflict)
+	return customSerializationFailure(err) || errors.Is(err, records.ErrRecordExists) || overlapping, overlapping
+}
+
 func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback(ctx)
+	key, err := upsertCustomRecordInTx(ctx, tx, p, entitySet, id, alternate, changes)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", customCreateError(err)
+	}
+	return key, nil
+}
 
+func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
+	if len(changes.Fields)+len(changes.References) == 0 || len(changes.References) > records.MaxReferenceChanges {
+		return "", records.ErrInvalidUpdate
+	}
 	// Require both migration opt-ins and grants before probing existence.
 	route, err := loadCustomRoute(ctx, tx, p, entitySet, "create")
 	if err != nil {
@@ -485,9 +500,6 @@ func (s *Store) upsertCustomRecord(ctx context.Context, p security.Principal, en
 		if err := requireAlternateIdentity(ctx, tx, route, resolved, id); err != nil {
 			return "", err
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", customCreateError(err)
 	}
 	return id, nil
 }

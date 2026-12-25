@@ -91,6 +91,13 @@ type RecordCreate struct {
 	Changes RecordUpdate
 }
 
+// RecordUpsert chooses insert or update inside the authorized transaction.
+// It requires a keyed source and both branches of the ordinary write policy.
+type RecordUpsert struct {
+	Source  RecordReference
+	Changes RecordUpdate
+}
+
 // CustomMutation is a closed union at the transaction boundary. Exactly
 // one member must be supplied. No raw request or SQL crosses this port.
 type CustomMutation struct {
@@ -98,6 +105,7 @@ type CustomMutation struct {
 	Patch      *RecordPatch
 	Delete     *RecordDelete
 	Create     *RecordCreate
+	Upsert     *RecordUpsert
 }
 
 // MutationResult identifies the canonical record created or changed by a record mutation.

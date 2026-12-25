@@ -367,6 +367,147 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	readRecord(mixed[0].results[0].header.Get("OData-EntityId"), 200)
 	readRecord(postPath+"(title='Discarded%20create')", 404)
 	rowCount(8)
+	// Unconditional upserts require both Create and Write before checking
+	// existence, even when the actual branch would only need one grant.
+	const upsertID = "c872237d-249a-43d4-9e05-bd80e3cda513"
+	upsertPath := postPath + "(" + upsertID + ")"
+	upsertAlias := postPath + "(title='Upsert%20alias')"
+	upsert := func(path, body string, cacheBypass bool) string {
+		header := ""
+		if cacheBypass {
+			header = "If-None-Match: null\r\n"
+		}
+		return "PATCH " + path + " HTTP/1.1\r\n" + header + "Content-Type: application/json\r\n\r\n" + body
+	}
+	guidInsert := upsert(upsertPath, `{"title":"Upsert GUID","note":"First"}`, false)
+	aliasInsert := upsert(upsertAlias, fmt.Sprintf(`{"note":"First alias","batchParent@odata.bind":%q}`, parentRef.ID), true)
+	existingUpdate := upsert(conditionalPath, `{"note":"Changed by upsert"}`, true)
+	existingVersion, existingBody := readRecord(conditionalPath, 200)
+	for _, operation := range []string{"create", "write"} {
+		sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation=$2", role, operation)
+		expect("reader", false, 403, "2", first, guidInsert)
+		expect("reader", false, 403, "2", first, existingUpdate)
+		count(3)
+		rowCount(8)
+		if version, body := readRecord(conditionalPath, 200); version != existingVersion || body != existingBody {
+			t.Fatal("denied upsert changed existing record")
+		}
+		sql("INSERT INTO role_grants VALUES ($1,'batch_targets',$2,'global')", role, operation)
+	}
+	sql("UPDATE catalog_attributes SET allow_custom_create=false WHERE table_id=$1 AND logical_name='note'", tableID)
+	expect("reader", false, 400, "1", existingUpdate)
+	sql("UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=$1 AND logical_name='note'", tableID)
+	sql("UPDATE catalog_attributes SET allow_custom_update=false WHERE table_id=$1 AND logical_name='note'", tableID)
+	expect("reader", false, 400, "1", guidInsert)
+	sql("UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='note'", tableID)
+	// Alternate-key resolution has its independent Read gate and URL
+	// key members cannot be changed by inconsistent payload values.
+	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='read'", role)
+	expect("reader", false, 403, "1", aliasInsert)
+	sql("INSERT INTO role_grants VALUES ($1,'batch_targets','read','global')", role)
+	expect("reader", false, 400, "2", guidInsert, upsert(upsertAlias, `{"title":"Mismatch","note":"Invalid"}`, false))
+	expect("reader", false, 403, "2", guidInsert, upsert(conditionalPath, `{"private":"Denied"}`, false))
+	expect("reader", false, 412, "3", guidInsert, existingUpdate, byID)
+	rowCount(8)
+	readRecord(upsertPath, 404)
+	if version, body := readRecord(conditionalPath, 200); version != existingVersion || body != existingBody {
+		t.Fatal("upsert update or version escaped rollback")
+	}
+	// Both branches execute in order against the group's uncommitted rows.
+	ok, upserted := exec("reader", guidInsert, aliasInsert, existingUpdate,
+		upsert(upsertPath, `{"note":"Second GUID"}`, true),
+		upsert(upsertAlias, `{"note":"Second alias"}`, false))
+	if !ok || len(upserted) != 5 || upserted[0].header.Get("OData-EntityId") != upsertPath ||
+		upserted[3].header.Get("OData-EntityId") != upsertPath ||
+		upserted[2].header.Get("OData-EntityId") != conditionalPath ||
+		upserted[1].header.Get("OData-EntityId") != upserted[4].header.Get("OData-EntityId") {
+		t.Fatalf("upsert response identities: %+v", upserted)
+	}
+	aliasCanonical := upserted[1].header.Get("OData-EntityId")
+	if version, body := readRecord(conditionalPath, 200); version == existingVersion || !strings.Contains(body, "Changed by upsert") {
+		t.Fatal("existing upsert did not update ETag and body")
+	}
+	if _, body := readRecord(upsertPath, 200); !strings.Contains(body, "Second GUID") {
+		t.Fatal("GUID upsert failed")
+	}
+	if _, body := readRecord(aliasCanonical, 200); !strings.Contains(body, "Second alias") {
+		t.Fatal("alternate-key upsert failed")
+	}
+	readRecord(aliasCanonical+"/batchParent", 200)
+	rowCount(10)
+	// Independent upsert returns the same GUID and a later GET sees it.
+	media, requestBody = mixedBatchBody(t,
+		mixedTestGroup{operations: []string{upsert(upsertAlias, `{"note":"Independent upsert"}`, true)}},
+		mixedTestGroup{operations: []string{batchGET(upsertAlias)}})
+	req, err = http.NewRequestWithContext(ctx, "POST", srv.URL+apiPath+"$batch", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", media)
+	req.Header.Set("Authorization", "Bearer reader")
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed = readMixedResults(t, resp)
+	resp.Body.Close()
+	if len(mixed) != 2 || mixed[0].results[0].status != 204 ||
+		mixed[0].results[0].header.Get("OData-EntityId") != aliasCanonical ||
+		mixed[1].results[0].status != 200 || !strings.Contains(mixed[1].results[0].body, "Independent upsert") {
+		t.Fatalf("independent upsert: %+v", mixed)
+	}
+	rowCount(10)
+	// Two concurrent changesets contend for one absent alternate key.
+	// Each creates a distinct companion before the upsert, so a retry
+	// must restart the entire transaction without a duplicated prefix.
+	type concurrentResponse struct {
+		resp *http.Response
+		err  error
+	}
+	startRace := make(chan struct{})
+	completions := make(chan concurrentResponse, 2)
+	raceAlias := postPath + "(title='Contended%20upsert')"
+	for i := 0; i < 2; i++ {
+		media, body := changesetBody(t,
+			changePost(postPath, fmt.Sprintf(`{"title":"Companion %d"}`, i)),
+			upsert(raceAlias, fmt.Sprintf(`{"note":"Group %d"}`, i), false))
+		req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+apiPath+"$batch", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", media)
+		req.Header.Set("Authorization", "Bearer reader")
+		go func(req *http.Request) {
+			<-startRace
+			resp, err := srv.Client().Do(req)
+			completions <- concurrentResponse{resp, err}
+		}(req)
+	}
+	close(startRace)
+	// Collect both responses before asserting, so no writer remains active
+	// during fixture cleanup if one fails.
+	responses := []concurrentResponse{<-completions, <-completions}
+	raceCanonical := ""
+	for _, outcome := range responses {
+		if outcome.resp != nil {
+			defer outcome.resp.Body.Close()
+		}
+		if outcome.err != nil {
+			t.Fatal(outcome.err)
+		}
+		ok, group := readChangesetResults(t, outcome.resp)
+		if !ok || len(group) != 2 || group[0].status != 204 || group[1].status != 204 {
+			t.Fatalf("contending upsert group: %+v", group)
+		}
+		identity := group[1].header.Get("OData-EntityId")
+		if identity == "" || (raceCanonical != "" && identity != raceCanonical) {
+			t.Fatalf("contended upserts resolved different identities: %s %s", identity, raceCanonical)
+		}
+		raceCanonical = identity
+		readRecord(group[0].header.Get("OData-EntityId"), 200)
+	}
+	rowCount(13)
+	readRecord(raceCanonical, 200)
 	// Delete must roll back when a later write to the deleted row fails.
 	deleteTag, deleteBody := readRecord(deletePath, 200)
 	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='delete'", role)

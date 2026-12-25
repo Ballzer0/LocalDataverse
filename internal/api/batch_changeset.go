@@ -133,13 +133,24 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 			Source: source, Version: concreteVersion(req),
 		}}}, nil
 	}
-	if req.Method != http.MethodPatch ||
-		(!wildcardCondition(req, "If-Match") && concreteVersion(req) == nil) {
+	if req.Method != http.MethodPatch {
 		return changesetOperation{}, errBatchUnsupported
 	}
-	changes, ok := decodeCustomPatch(check, req, true)
+	updateOnly := wildcardCondition(req, "If-Match") || concreteVersion(req) != nil
+	// All other accepted PATCH conditions are the ordinary unconditional
+	// upsert (no conditions or the single If-None-Match: null convention).
+	if !updateOnly && (len(req.Header.Values("If-Match")) != 0 ||
+		(len(req.Header.Values("If-None-Match")) != 0 && !nullCondition(req))) {
+		return changesetOperation{}, errBatchUnsupported
+	}
+	changes, ok := decodeCustomPatch(check, req, updateOnly)
 	if !ok {
 		return changesetOperation{}, errBatchInvalid
+	}
+	if !updateOnly {
+		return changesetOperation{contentID: id, entitySet: source.EntitySet, change: records.CustomMutation{Upsert: &records.RecordUpsert{
+			Source: source, Changes: changes,
+		}}}, nil
 	}
 	// The ordinary canonical GUID response is obtained from the committed
 	// transaction, never from a separate lookup of an alternate key.
