@@ -60,6 +60,20 @@ func testCustomChoiceRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	exec(`UPDATE record_data.fixture_records SET local_choice=10,shared_choice=100 WHERE id=$1`, firstID)
 	exec(`INSERT INTO record_data.fixture_records(id,title,local_choice,shared_choice)
         VALUES($1,'Choice fixture smaller',2,200),($2,'Choice fixture zero',0,100),($3,'Choice fixture null',NULL,NULL)`, second, third, fourth)
+
+	for _, tc := range []struct {
+		address, field, token, want string
+		status                      int
+	}{
+		{first, "local_choice", "reader", "10", 200}, {path(third), "local_choice", "reader", "0", 200},
+		{path(fourth), "local_choice", "reader", "", 204}, {first, "shared_choice", "reader", "", 404},
+		{first, "shared_choice", "admin", "100", 200},
+	} {
+		_, body := request("GET", tc.address+"/"+tc.field+"/$value", tc.token, "", tc.status, nil)
+		if tc.status != 404 && body != tc.want {
+			t.Fatalf("raw Choice: %q", body)
+		}
+	}
 	read := func(address, token string) map[string]any {
 		t.Helper()
 		_, raw := request("GET", address+"?$select=local_choice,shared_choice", token, "", 200, nil)

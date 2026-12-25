@@ -968,6 +968,64 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			t.Fatalf("alternate key diverges from GUID: %s", body)
 		}
 	}
+
+	rawPath := base + "fixture_records(" + routeRowID + ")"
+	for _, tc := range []struct {
+		path, token, want string
+		status            int
+	}{
+		{rawPath + "/title/$value", "reader", "Route fixture", 200},
+		{rawPath + "/id/$value", "reader", routeRowID, 200},
+		{altPath + "/title/$value", "reader", "Route fixture", 200},
+		{compositePath + "/id/$value", "reader", routeRowID, 200},
+		{altPath + "/private/$value", "admin", "Protected content", 200},
+		{altPath + "/private/$value", "reader", "", 404},
+		{rawPath + "/internal_note/$value", "admin", "", 404},
+		{rawPath + "/unknown/$value", "reader", "", 404},
+		{missingAlt + "/title/$value", "reader", "", 404},
+		{rawPath + "/title/$value", "unknown", "", 403},
+		{rawPath + "/title/$value?$select=id", "reader", "", 400},
+	} {
+		header, body := request("GET", tc.path, tc.token, "", tc.status)
+		if tc.status == 200 && (body != tc.want || !strings.HasPrefix(header.Get("Content-Type"), "text/plain") || header.Get("ETag") != "") {
+			t.Fatalf("raw property %s: %q %v", tc.path, body, header)
+		}
+		if tc.status != 200 && (strings.Contains(body, "Protected content") || strings.Contains(body, "Uncataloged content")) {
+			t.Fatalf("raw property exposed inaccessible content: %s", body)
+		}
+	}
+	requestWithHeaders("GET", rawPath+"/title/$value", "reader", "", 200, http.Header{"If-None-Match": {"null"}})
+	requestWithHeaders("GET", rawPath+"/title/$value", "reader", "", 501, http.Header{"If-None-Match": {"*"}})
+	if _, err := fixtures.Exec(ctx, `INSERT INTO role_field_grants VALUES($1,'fixture_records','private','read')`, role); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", rawPath+"/private/$value", "reader", "", 200)
+	if raw != "Protected content" {
+		t.Fatalf("granted raw property: %q", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private' AND operation='read'`, role); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", rawPath+"/private/$value", "reader", "", 404)
+	// Raw reads do not treat an empty string as a null value.
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET private='' WHERE id=$1`, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", rawPath+"/private/$value", "admin", "", 200)
+	if raw != "" {
+		t.Fatalf("empty raw string: %q", raw)
+	}
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET private=NULL WHERE id=$1`, routeRowID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = request("GET", rawPath+"/private/$value", "admin", "", 204)
+	if raw != "" {
+		t.Fatalf("null raw property has body: %q", raw)
+	}
+	request("GET", rawPath+"/private/$value", "reader", "", 404)
+	if _, err := fixtures.Exec(ctx, `UPDATE record_data.fixture_records SET private='Protected content' WHERE id=$1`, routeRowID); err != nil {
+		t.Fatal(err)
+	}
 	_, raw = request("GET", altPath+"?$select=private", "admin", "", 200)
 	if !strings.Contains(raw, "Protected content") || !strings.Contains(raw, routeRowID) {
 		t.Fatalf("admin alternate read: %s", raw)

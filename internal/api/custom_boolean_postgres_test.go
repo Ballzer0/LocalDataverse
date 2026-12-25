@@ -58,6 +58,19 @@ func testCustomBooleanReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 			t.Fatalf("Boolean metadata: %s", raw)
 		}
 	}
+
+	for _, tc := range []struct {
+		id, field, want string
+		status          int
+	}{
+		{firstID, "active", "true", 200}, {second, "active", "false", 200}, {third, "active", "", 204},
+		{firstID, "private_flag", "", 404}, {third, "private_flag", "", 404},
+	} {
+		_, body := request("GET", collection+"("+tc.id+")/"+tc.field+"/$value", "reader", "", tc.status)
+		if tc.status != 404 && body != tc.want {
+			t.Fatalf("raw Boolean: %q", body)
+		}
+	}
 	read := func(id, token string) map[string]any {
 		t.Helper()
 		_, raw := request("GET", collection+"("+id+")?$select=active,private_flag", token, "", 200)

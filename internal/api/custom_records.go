@@ -26,6 +26,10 @@ var customProperty = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 var customTop = regexp.MustCompile(`^[0-9]+$`)
 
 func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, path string) {
+	if source, property, ok := customRawPropertyPath(path); ok {
+		s.serveCustomRawProperty(w, r, p, source, property)
+		return
+	}
 	if source, nav, child, ok := customReferencePath(path); ok {
 		s.serveCustomReference(w, r, p, source, nav, child)
 		return
@@ -540,6 +544,9 @@ func isCustomReadCondition(r *http.Request, path, header string) bool {
 	if r.Method != http.MethodGet || header != "If-None-Match" ||
 		len(r.Header.Values("If-Match")) != 0 {
 		return false
+	}
+	if _, _, ok := customRawPropertyPath(path); ok {
+		return nullCondition(r)
 	}
 	key := customKeyedPath.FindStringSubmatch(path)
 	valid := key != nil && key[1] != entity && guid.MatchString(key[2])

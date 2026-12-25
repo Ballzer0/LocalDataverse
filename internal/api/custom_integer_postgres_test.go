@@ -49,6 +49,20 @@ func testCustomIntegerRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 	exec(`UPDATE record_data.fixture_records SET quantity=10,private_quantity=-2147483648 WHERE id=$1`, firstID)
 	exec(`INSERT INTO record_data.fixture_records(id,title,quantity,private_quantity)
         VALUES($1,'Integer fixture negative',-2,2147483647),($2,'Integer fixture smaller',2,0),($3,'Integer fixture null',NULL,NULL)`, second, third, fourth)
+
+	for _, tc := range []struct {
+		address, field, token, want string
+		status                      int
+	}{
+		{first, "quantity", "reader", "10", 200}, {path(second), "quantity", "reader", "-2", 200},
+		{path(fourth), "quantity", "reader", "", 204}, {first, "private_quantity", "reader", "", 404},
+		{first, "private_quantity", "admin", "-2147483648", 200},
+	} {
+		_, body := request("GET", tc.address+"/"+tc.field+"/$value", tc.token, "", tc.status, nil)
+		if tc.status != 404 && body != tc.want {
+			t.Fatalf("raw Integer: %q", body)
+		}
+	}
 	read := func(address, token string) map[string]any {
 		t.Helper()
 		_, raw := request("GET", address+"?$select=quantity,private_quantity", token, "", 200, nil)

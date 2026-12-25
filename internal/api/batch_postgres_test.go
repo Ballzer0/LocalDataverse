@@ -53,6 +53,17 @@ func testPostgresReadBatch(t *testing.T, ctx context.Context, srv *httptest.Serv
 	if len(admin) != len(ops) || admin[1].status != 200 || !strings.Contains(admin[1].body, "\"private\":") || admin[3].status != 200 {
 		t.Fatalf("administrator batch did not follow normal grants: %+v", admin)
 	}
+
+	rawOps := []string{batchGET(recordPath + "/id/$value"), batchGET(recordPath + "/private/$value"), batchGET("WhoAmI")}
+	raw := execute("reader", rawOps...)
+	if len(raw) != 3 || raw[0].status != 200 || !strings.HasPrefix(raw[0].header.Get("Content-Type"), "text/plain") ||
+		!guid.MatchString(raw[0].body) || raw[1].status != 404 || raw[2].status != 200 {
+		t.Fatalf("raw property batch: %+v", raw)
+	}
+	raw = execute("admin", rawOps...)
+	if len(raw) != 3 || raw[1].status != 204 || raw[1].body != "" {
+		t.Fatalf("administrator raw batch: %+v", raw)
+	}
 	if _, err := fixtures.Exec(ctx, "DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'", role); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +72,10 @@ func testPostgresReadBatch(t *testing.T, ctx context.Context, srv *httptest.Serv
 			t.Error(err)
 		}
 	}()
+	raw = execute("reader", rawOps...)
+	if len(raw) != 3 || raw[0].status != 403 || raw[1].status != 403 || raw[2].status != 200 {
+		t.Fatalf("revoked raw batch: %+v", raw)
+	}
 	res = execute("reader", ops...)
 	if len(res) != len(ops) || res[0].status != 200 || res[1].status != 403 || res[2].status != 403 ||
 		res[3].status != 403 || res[4].status != 200 || res[5].status != 403 {
