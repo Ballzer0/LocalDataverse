@@ -25,6 +25,9 @@ func (s *Store) SetCustomReference(ctx context.Context, p security.Principal, so
 }
 
 func validReferenceIdentity(ref records.RecordReference) bool {
+	if ref.PriorCreate != 0 {
+		return false
+	}
 	if ref.Alternate == nil {
 		return validCustomGUID(ref.ID)
 	}

@@ -39,3 +39,39 @@ func TestCustomMutationUnionRejectsMalformedGroupBeforeOpeningTransaction(t *tes
 		}
 	}
 }
+
+func TestPriorCreateTargetValidationAndRetryIsolation(t *testing.T) {
+	s := &Store{}
+	create := records.CustomMutation{Create: &records.RecordCreate{Source: records.RecordReference{EntitySet: "parents"}}}
+	target := &records.RecordReference{EntitySet: "parents", PriorCreate: 1}
+	bind := records.CustomMutation{Create: &records.RecordCreate{Source: records.RecordReference{EntitySet: "children"}, Changes: records.RecordUpdate{References: map[string]*records.RecordReference{"parent": target}}}}
+	if !validPriorCreateTargets([]records.CustomMutation{create, bind}, 1) {
+		t.Fatal("valid prior create rejected")
+	}
+	for _, tc := range []records.RecordReference{
+		{EntitySet: "parents", PriorCreate: 2},
+		{EntitySet: "other", PriorCreate: 1},
+		{EntitySet: "parents", PriorCreate: 1, ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+		{EntitySet: "parents", PriorCreate: -1},
+	} {
+		bad := bind
+		c := *bad.Create
+		c.Changes.References = map[string]*records.RecordReference{"parent": &tc}
+		bad.Create = &c
+		if results, index, err := s.ApplyCustomMutations(context.Background(), security.Principal{}, []records.CustomMutation{create, bad}); results != nil || index != 1 || !errors.Is(err, records.ErrInvalidUpdate) {
+			t.Fatalf("invalid dependency accepted: %v %d %v", tc, index, err)
+		}
+	}
+	// The exact same immutable plan resolves different generated keys on
+	// retries. A plain record reference never accepts the deferred marker.
+	if validReferenceIdentity(*target) {
+		t.Fatal("unresolved reference accepted outside changeset")
+	}
+	for _, id := range []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"} {
+		resolved, err := resolvePriorCreateTargets(bind, []records.MutationResult{{RecordID: id}})
+		if err != nil || resolved.Create.Changes.References["parent"].ID != id || resolved.Create.Changes.References["parent"].PriorCreate != 0 ||
+			target.ID != "" || target.PriorCreate != 1 {
+			t.Fatalf("mutation plan was changed: %+v %v", resolved, err)
+		}
+	}
+}

@@ -508,6 +508,79 @@ func testPostgresReferenceChangesets(t *testing.T, ctx context.Context, srv *htt
 	}
 	rowCount(13)
 	readRecord(raceCanonical, 200)
+	// Content-ID binding targets use the generated identity of an earlier
+	// create, not a client-supplied GUID or a post-commit alias lookup.
+	parentSet := apiPath + "navigation_parents"
+	sql("UPDATE catalog_record_routes SET allow_create=true WHERE relation_name='navigation_parents'")
+	sql("UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=(SELECT id FROM catalog_tables WHERE entity_set_name='navigation_parents') AND logical_name='title'")
+	sql("INSERT INTO role_grants VALUES ($1,'navigation_parents','create','global')", role)
+	createParent := changePost(parentSet, `{"title":"Content-ID parent"}`)
+	createChild := changePost(postPath, `{"title":"Content-ID child","batchParent@odata.bind":"$1"}`)
+	bindExisting := patchOp(targetPath, "*", `{"batchParent@odata.bind":"$1"}`)
+	putPrior := "PUT " + targetPath + "/batchParent/$ref HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + `{"@odata.id":"$1"}`
+	linkPrior := changePost(thirdPath, `{"@odata.id":"$2"}`)
+	parentCount := func(want int) {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(ctx, "SELECT count(*) FROM record_data.navigation_parents WHERE title='Content-ID parent'").Scan(&n); err != nil || n != want {
+			t.Fatalf("Content-ID parent count %d want %d: %v", n, want, err)
+		}
+	}
+	beforeTag, beforeBody := readRecord(targetPath, 200)
+	for _, grant := range []string{"read", "appendto"} {
+		sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation=$2", role, grant)
+		expect("reader", false, 403, "2", createParent, createChild)
+		parentCount(0)
+		rowCount(13)
+		sql("INSERT INTO role_grants VALUES ($1,'navigation_parents',$2,'global')", role, grant)
+	}
+	// A real created record of the wrong entity type is not a valid
+	// lookup target; deny and roll back the entire group.
+	expect("reader", false, 400, "2", changePost(postPath, `{"title":"Wrong target type"}`), bindExisting)
+	expect("reader", false, 403, "5", createParent, createChild, bindExisting, linkPrior, deniedPatch)
+	parentCount(0)
+	rowCount(13)
+	countThird(0)
+	if tag, body := readRecord(targetPath, 200); tag != beforeTag || body != beforeBody {
+		t.Fatal("Content-ID group rollback changed existing record")
+	}
+	ok, contentResults := exec("reader", createParent, createChild, bindExisting, putPrior, linkPrior,
+		upsert(targetPath, `{"batchParent@odata.bind":"$1","note":"$1"}`, true))
+	if !ok || len(contentResults) != 6 {
+		t.Fatalf("Content-ID group failed: %+v", contentResults)
+	}
+	newParentPath := contentResults[0].header.Get("OData-EntityId")
+	newChildPath := contentResults[1].header.Get("OData-EntityId")
+	if !strings.HasPrefix(newParentPath, parentSet+"(") || !strings.HasPrefix(newChildPath, postPath+"(") ||
+		contentResults[2].header.Get("OData-EntityId") != targetPath ||
+		contentResults[3].header.Get("OData-EntityId") != "" || contentResults[4].header.Get("OData-EntityId") != "" ||
+		contentResults[5].header.Get("OData-EntityId") != targetPath {
+		t.Fatalf("Content-ID group identities: %+v", contentResults)
+	}
+	parentGUID := strings.TrimSuffix(strings.TrimPrefix(newParentPath, parentSet+"("), ")")
+	childGUID := strings.TrimSuffix(strings.TrimPrefix(newChildPath, postPath+"("), ")")
+	for _, path := range []string{newChildPath, targetPath} {
+		_, body := readRecord(path+"/batchParent", 200)
+		if !strings.Contains(body, parentGUID) {
+			t.Fatalf("Content-ID lookup did not resolve generated ID: %s", body)
+		}
+	}
+	if _, body := readRecord(targetPath, 200); !strings.Contains(body, `"note":"$1"`) {
+		t.Fatal("scalar content-ID-like string was incorrectly substituted")
+	}
+	countThird(1)
+	parentCount(1)
+	rowCount(14)
+	// Clean temporary rows and restore the surrounding navigation fixture.
+	expect("reader", true, 204, "", changeDelete(source+"/batchTargets("+childGUID+")/$ref"),
+		changeDelete(targetPath+"/batchParent/$ref"), changeDelete(newChildPath))
+	sql("DELETE FROM record_data.navigation_parents WHERE id=$1", parentGUID)
+	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='create'", role)
+	sql("UPDATE catalog_record_routes SET allow_create=false WHERE relation_name='navigation_parents'")
+	sql("UPDATE catalog_attributes SET allow_custom_create=false WHERE table_id=(SELECT id FROM catalog_tables WHERE entity_set_name='navigation_parents') AND logical_name='title'")
+	rowCount(13)
+	countThird(0)
+	parentCount(0)
 	// Delete must roll back when a later write to the deleted row fails.
 	deleteTag, deleteBody := readRecord(deletePath, 200)
 	sql("DELETE FROM role_grants WHERE role_id=$1 AND entity='batch_targets' AND operation='delete'", role)

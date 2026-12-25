@@ -48,6 +48,10 @@ type CustomExpander interface {
 type RecordReference struct {
 	EntitySet, ID string
 	Alternate     AlternateKey // mutually exclusive with ID
+	// PriorCreate is a one-based earlier operation ordinal, only allowed
+	// on a changeset target until resolved inside the transaction.
+	// It is mutually exclusive with ID and Alternate.
+	PriorCreate int
 }
 
 // CustomReferenceWriter replaces or clears (nil) a single-valued lookup.

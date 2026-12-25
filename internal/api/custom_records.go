@@ -575,7 +575,7 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 404, "Resource not found.")
 		return
 	}
-	changes, ok := decodeCustomPatch(w, r, updateOnly)
+	changes, ok := decodeCustomPatch(w, r, updateOnly, parseBindReference)
 	if !ok {
 		return
 	}
@@ -608,7 +608,7 @@ func (s *server) updateCustomRecord(w http.ResponseWriter, r *http.Request, p se
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func decodeCustomPatch(w http.ResponseWriter, r *http.Request, updateOnly bool) (records.RecordUpdate, bool) {
+func decodeCustomPatch(w http.ResponseWriter, r *http.Request, updateOnly bool, resolve referenceParser) (records.RecordUpdate, bool) {
 	if len(r.Header.Values("Prefer")) > 0 {
 		problem(w, 501, "Custom PATCH response preferences are not implemented.")
 		return records.RecordUpdate{}, false
@@ -617,7 +617,7 @@ func decodeCustomPatch(w http.ResponseWriter, r *http.Request, updateOnly bool) 
 		problem(w, 400, "Update takes no query options.")
 		return records.RecordUpdate{}, false
 	}
-	changes, ok := parseCustomMutation(w, r, false, updateOnly)
+	changes, ok := parseCustomMutation(w, r, false, updateOnly, resolve)
 	if !ok {
 		problem(w, 400, "Expected a non-empty JSON object of supported properties or lookup bindings.")
 		return records.RecordUpdate{}, false
@@ -625,7 +625,7 @@ func decodeCustomPatch(w http.ResponseWriter, r *http.Request, updateOnly bool) 
 	return changes, true
 }
 
-func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, allowClear bool) (records.RecordUpdate, bool) {
+func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, allowClear bool, resolve referenceParser) (records.RecordUpdate, bool) {
 	raw, ok := parseCustomObject(w, r, allowEmpty)
 	if !ok {
 		return records.RecordUpdate{}, false
@@ -654,7 +654,7 @@ func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, all
 		if !isText {
 			return records.RecordUpdate{}, false
 		}
-		ref := parseBindReference(r, text)
+		ref := resolve(r, text)
 		if ref == nil {
 			return records.RecordUpdate{}, false
 		}
@@ -746,7 +746,7 @@ func (s *server) createCustomRecord(w http.ResponseWriter, r *http.Request, p se
 		problem(w, 400, "Create takes no query options.")
 		return
 	}
-	changes, ok := parseCustomMutation(w, r, true, false)
+	changes, ok := parseCustomMutation(w, r, true, false, parseBindReference)
 	if !ok {
 		problem(w, 400, "Expected a JSON object of supported properties or non-null lookup bindings.")
 		return

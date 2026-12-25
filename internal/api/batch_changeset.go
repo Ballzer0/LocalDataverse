@@ -21,7 +21,7 @@ type changesetOperation struct {
 var changesetContentID = regexp.MustCompile(`^[0-9]{1,16}$`)
 
 // Each atomic group contains supported, explicitly typed mutations.
-// Content-ID URI substitution is not supported.
+// Only earlier creates in this changeset may be body reference targets.
 func parseMutationChangeset(outer *http.Request, part *multipart.Part) ([]changesetOperation, error) {
 	_, params, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
 	if err != nil || len(part.Header) != 1 || len(params) != 1 ||
@@ -31,6 +31,7 @@ func parseMutationChangeset(outer *http.Request, part *multipart.Part) ([]change
 	reader := multipart.NewReader(part, params["boundary"])
 	var changes []changesetOperation
 	ids := make(map[string]bool)
+	created := make(map[string]records.RecordReference)
 	for {
 		p, err := reader.NextRawPart()
 		if err == io.EOF {
@@ -60,11 +61,14 @@ func parseMutationChangeset(outer *http.Request, part *multipart.Part) ([]change
 		if err != nil {
 			return nil, errBatchInvalid
 		}
-		change, err := parseBatchMutation(outer, raw, id)
+		change, err := parseBatchMutation(outer, raw, id, created)
 		if err != nil {
 			return nil, err
 		}
 		changes = append(changes, change)
+		if change.change.Create != nil {
+			created[id] = records.RecordReference{EntitySet: change.change.Create.Source.EntitySet, PriorCreate: len(changes)}
+		}
 	}
 	if len(changes) == 0 {
 		return nil, errBatchUnsupported
@@ -72,7 +76,22 @@ func parseMutationChangeset(outer *http.Request, part *multipart.Part) ([]change
 	return changes, nil
 }
 
-func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOperation, error) {
+// Only exact "$<Content-ID>" decoded body values may address a prior
+// create. Ordinary URLs retain the standalone parser and same-origin rules.
+// A missing/forward/cross-group ID is rejected during whole-batch preflight.
+func batchReferenceParser(created map[string]records.RecordReference, ordinary referenceParser) referenceParser {
+	return func(r *http.Request, value string) *records.RecordReference {
+		if strings.HasPrefix(value, "$") {
+			if ref, ok := created[strings.TrimPrefix(value, "$")]; ok {
+				return &ref
+			}
+			return nil
+		}
+		return ordinary(r, value)
+	}
+}
+
+func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[string]records.RecordReference) (changesetOperation, error) {
 	req, err := parseBatchOperation(outer, raw, true)
 	if err != nil {
 		return changesetOperation{}, err
@@ -85,7 +104,7 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 				return changesetOperation{}, errBatchUnsupported
 			}
 		}
-		target, collection, ok := decodeCustomReference(check, req, child)
+		target, collection, ok := decodeCustomReference(check, req, child, batchReferenceParser(created, parseLocalReference))
 		if !ok {
 			return changesetOperation{}, errBatchInvalid
 		}
@@ -111,7 +130,7 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 				return changesetOperation{}, errBatchUnsupported
 			}
 		}
-		return parseBatchCreate(check, req, id, records.RecordReference{EntitySet: path})
+		return parseBatchCreate(check, req, id, records.RecordReference{EntitySet: path}, batchReferenceParser(created, parseBindReference))
 	}
 	source, ok := parseCustomRecordAddress(path)
 	if !ok {
@@ -123,7 +142,7 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 		}
 	}
 	if req.Method == http.MethodPatch && wildcardCondition(req, "If-None-Match") && len(req.Header.Values("If-Match")) == 0 {
-		return parseBatchCreate(check, req, id, source)
+		return parseBatchCreate(check, req, id, source, batchReferenceParser(created, parseBindReference))
 	}
 	if req.Method == http.MethodDelete {
 		if req.URL.RawQuery != "" || req.ContentLength != 0 {
@@ -143,7 +162,7 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 		(len(req.Header.Values("If-None-Match")) != 0 && !nullCondition(req))) {
 		return changesetOperation{}, errBatchUnsupported
 	}
-	changes, ok := decodeCustomPatch(check, req, updateOnly)
+	changes, ok := decodeCustomPatch(check, req, updateOnly, batchReferenceParser(created, parseBindReference))
 	if !ok {
 		return changesetOperation{}, errBatchInvalid
 	}
@@ -159,14 +178,14 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string) (changesetOp
 	}}}, nil
 }
 
-func parseBatchCreate(check http.ResponseWriter, req *http.Request, id string, source records.RecordReference) (changesetOperation, error) {
+func parseBatchCreate(check http.ResponseWriter, req *http.Request, id string, source records.RecordReference, resolve referenceParser) (changesetOperation, error) {
 	if len(req.Header.Values("Prefer")) > 0 {
 		return changesetOperation{}, errBatchUnsupported
 	}
 	if req.URL.RawQuery != "" {
 		return changesetOperation{}, errBatchInvalid
 	}
-	changes, ok := parseCustomMutation(check, req, true, false)
+	changes, ok := parseCustomMutation(check, req, true, false, resolve)
 	if !ok {
 		return changesetOperation{}, errBatchInvalid
 	}

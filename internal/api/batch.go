@@ -188,7 +188,7 @@ func parseBatch(w http.ResponseWriter, outer *http.Request) ([]batchGroup, error
 			}
 			groups = append(groups, batchGroup{read: inner})
 		} else {
-			operation, err := parseBatchMutation(outer, body, "")
+			operation, err := parseBatchMutation(outer, body, "", nil)
 			if err != nil {
 				return nil, err
 			}

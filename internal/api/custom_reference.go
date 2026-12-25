@@ -53,7 +53,7 @@ func isReferenceCondition(r *http.Request, path, header string) bool {
 }
 
 func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p security.Principal, source records.RecordReference, nav string, child *records.RecordReference) {
-	target, collection, valid := decodeCustomReference(w, r, child)
+	target, collection, valid := decodeCustomReference(w, r, child, parseLocalReference)
 	if !valid {
 		return
 	}
@@ -81,7 +81,7 @@ func (s *server) serveCustomReference(w http.ResponseWriter, r *http.Request, p 
 }
 
 // Shared request validation for standalone and atomic collection reference writes.
-func decodeCustomReference(w http.ResponseWriter, r *http.Request, child *records.RecordReference) (*records.RecordReference, bool, bool) {
+func decodeCustomReference(w http.ResponseWriter, r *http.Request, child *records.RecordReference, resolve referenceParser) (*records.RecordReference, bool, bool) {
 	if r.Method != http.MethodPut && r.Method != http.MethodPost && r.Method != http.MethodDelete {
 		unsupported(w, "PUT, POST, DELETE")
 		return nil, false, false
@@ -99,7 +99,7 @@ func decodeCustomReference(w http.ResponseWriter, r *http.Request, child *record
 			return nil, false, false
 		}
 		collection = r.Method == http.MethodPost
-		target = parseReferenceBody(w, r)
+		target = parseReferenceBody(w, r, resolve)
 		if target == nil {
 			problem(w, 400, "Expected one absolute same-service @odata.id record reference.")
 			return nil, false, false
@@ -137,7 +137,9 @@ func decodeCustomReference(w http.ResponseWriter, r *http.Request, child *record
 	return target, collection, true
 }
 
-func parseReferenceBody(w http.ResponseWriter, r *http.Request) *records.RecordReference {
+type referenceParser func(*http.Request, string) *records.RecordReference
+
+func parseReferenceBody(w http.ResponseWriter, r *http.Request, resolve referenceParser) *records.RecordReference {
 	if len(r.Header.Values("Content-Type")) != 1 {
 		return nil
 	}
@@ -166,7 +168,7 @@ func parseReferenceBody(w http.ResponseWriter, r *http.Request) *records.RecordR
 	if _, err := d.Token(); err != io.EOF {
 		return nil
 	}
-	return parseLocalReference(r, reference)
+	return resolve(r, reference)
 }
 
 // Decode the URI path exactly once. A literal fragment is never part of a

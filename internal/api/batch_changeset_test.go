@@ -155,3 +155,31 @@ func TestChangesetPreflight(t *testing.T) {
 		t.Fatalf("backend missing transactional capability: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestContentIDBodyReferencesAreLimitedToEarlierCreatesInOneGroup(t *testing.T) {
+	store := &mixedLargeStore{}
+	h := New(testVerifier{}, store, nil)
+	create := changePost("parents", `{"title":"parent"}`)
+	binding := changePost("children", `{"parent@odata.bind":"$1"}`)
+	for _, tc := range []struct {
+		name   string
+		groups []mixedTestGroup
+	}{
+		{"forward", []mixedTestGroup{{atomic: true, operations: []string{binding, create}}}},
+		{"non-create", []mixedTestGroup{{atomic: true, operations: []string{"PATCH parents(" + rowID + ") HTTP/1.1\r\nIf-Match: *\r\nContent-Type: application/json\r\n\r\n" + `{"title":"updated"}`, binding}}}},
+		{"missing", []mixedTestGroup{{atomic: true, operations: []string{create, strings.ReplaceAll(binding, "$1", "$9")}}}},
+		{"self", []mixedTestGroup{{atomic: true, operations: []string{create, strings.ReplaceAll(binding, "$1", "$2")}}}},
+		{"cross group", []mixedTestGroup{{atomic: true, operations: []string{create}}, {atomic: true, operations: []string{binding}}}},
+		{"independent", []mixedTestGroup{{atomic: true, operations: []string{create}}, {operations: []string{binding}}}},
+		{"encoded", []mixedTestGroup{{atomic: true, operations: []string{create, strings.ReplaceAll(binding, "$1", "%241")}}}},
+		{"suffix", []mixedTestGroup{{atomic: true, operations: []string{create, strings.ReplaceAll(binding, "$1", "$1/other")}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			media, body := mixedBatchBody(t, tc.groups...)
+			w := batchRequest(h, "admin", "", media, body)
+			if w.Code != 400 || store.groups != 0 {
+				t.Fatalf("invalid reference executed: %d %s groups=%d", w.Code, w.Body.String(), store.groups)
+			}
+		})
+	}
+}

@@ -17,14 +17,14 @@ func validCustomMutation(m records.CustomMutation) bool {
 	switch {
 	case m.Collection != nil && m.Patch == nil && m.Delete == nil && m.Create == nil && m.Upsert == nil:
 		c := m.Collection
-		return c.Source.EntitySet != "" && validReferenceIdentity(c.Source) && validReferenceIdentity(c.Target) && (c.Remove || c.Target.EntitySet != "")
+		return c.Source.EntitySet != "" && validReferenceIdentity(c.Source) && (validReferenceIdentity(c.Target) || (!c.Remove && c.Target.PriorCreate != 0)) && (c.Remove || c.Target.EntitySet != "")
 	case m.Patch != nil && m.Collection == nil && m.Delete == nil && m.Create == nil && m.Upsert == nil:
 		return m.Patch.Source.EntitySet != "" && validReferenceIdentity(m.Patch.Source)
 	case m.Delete != nil && m.Collection == nil && m.Patch == nil && m.Create == nil && m.Upsert == nil:
 		return m.Delete.Source.EntitySet != "" && validReferenceIdentity(m.Delete.Source)
 	case m.Create != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil && m.Upsert == nil:
 		source := m.Create.Source
-		return source.EntitySet != "" && ((source.ID == "" && source.Alternate == nil) || validReferenceIdentity(source))
+		return source.EntitySet != "" && ((source.ID == "" && source.Alternate == nil && source.PriorCreate == 0) || validReferenceIdentity(source))
 	case m.Upsert != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil && m.Create == nil:
 		source := m.Upsert.Source
 		return source.EntitySet != "" && validReferenceIdentity(source)
@@ -38,7 +38,7 @@ func (s *Store) ApplyCustomMutations(ctx context.Context, p security.Principal, 
 		return nil, -1, records.ErrInvalidUpdate
 	}
 	for i, change := range changes {
-		if !validCustomMutation(change) {
+		if !validCustomMutation(change) || !validPriorCreateTargets(changes, i) {
 			return nil, i, records.ErrInvalidUpdate
 		}
 	}
@@ -78,7 +78,10 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 	results := make([]records.MutationResult, len(changes))
 	hasInsert := false
 	for i, m := range changes {
-		var err error
+		m, err := resolvePriorCreateTargets(m, results[:i])
+		if err != nil {
+			return nil, i, err
+		}
 		switch {
 		case m.Collection != nil:
 			c := m.Collection
