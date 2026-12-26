@@ -20,7 +20,7 @@ func TestDecodePropertyWriteScalarContract(t *testing.T) {
 		{"PUT", `{"value":2147483648}`, true},
 		{"PUT", `{"value":9223372036854775807}`, true},
 		{"PUT", `{"value":9223372036854775808}`, false},
-		{"PUT", `{"value":1.25}`, false},
+		{"PUT", `{"value":1.25}`, true},
 		{"PUT", `{"value":[]}`, false},
 		{"PUT", `{"value":{}}`, false},
 		{"PUT", `{"value":null,"value":true}`, false},

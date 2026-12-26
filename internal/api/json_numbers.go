@@ -1,6 +1,7 @@
 package api
 
 import (
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"mime"
 	"net/http"
 	"strconv"
@@ -50,6 +51,13 @@ func wantsStringNumbers(accepts []string) bool {
 // metadata navigation. Copy them to avoid mutating an application result.
 func stringNumberPayload(value any) any {
 	switch v := value.(type) {
+	case decimal.Value:
+		return v.String()
+	case *decimal.Value:
+		if v == nil {
+			return nil
+		}
+		return v.String()
 	case int64:
 		return strconv.FormatInt(v, 10)
 	case *int64:

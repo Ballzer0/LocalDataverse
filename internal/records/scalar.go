@@ -1,6 +1,9 @@
 package records
 
-import "strconv"
+import (
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
+	"strconv"
+)
 
 // Scalar is a structural record value. Its zero value represents explicit
 // null; absence is represented by omission from the containing field map.
@@ -11,13 +14,15 @@ type Scalar struct {
 	flag                  bool
 	integer               int32
 	bigint                int64
+	decimal               decimal.Value
 	stringIntegerEncoding bool
 }
 
-func TextValue(value string) Scalar   { return Scalar{kind: StringLiteral, text: value} }
-func BooleanValue(value bool) Scalar  { return Scalar{kind: BooleanLiteral, flag: value} }
-func IntegerValue(value int32) Scalar { return Scalar{kind: IntegerLiteral, integer: value} }
-func BigIntValue(value int64) Scalar  { return Scalar{kind: bigIntLiteral, bigint: value} }
+func TextValue(value string) Scalar           { return Scalar{kind: StringLiteral, text: value} }
+func BooleanValue(value bool) Scalar          { return Scalar{kind: BooleanLiteral, flag: value} }
+func IntegerValue(value int32) Scalar         { return Scalar{kind: IntegerLiteral, integer: value} }
+func BigIntValue(value int64) Scalar          { return Scalar{kind: bigIntLiteral, bigint: value} }
+func DecimalValue(value decimal.Value) Scalar { return Scalar{kind: DecimalLiteral, decimal: value} }
 
 // WithStringIntegerEncoding records the negotiated input representation.
 // The catalog, not the parser, decides whether a string is text or Int64.
@@ -51,6 +56,27 @@ func (v Scalar) BigInt() (int64, bool) {
 	}
 	return v.bigint, v.kind == bigIntLiteral
 }
+
+// Decimal resolves the exact numeric representation only for a Decimal
+// property. Text or exponent notation never implicitly becomes a number.
+func (v Scalar) Decimal() (decimal.Value, bool) {
+	if v.stringIntegerEncoding {
+		if v.kind != StringLiteral {
+			return decimal.Value{}, false
+		}
+		return decimal.Parse(v.text)
+	}
+	switch v.kind {
+	case DecimalLiteral:
+		return v.decimal, v.decimal.String() != ""
+	case IntegerLiteral:
+		return decimal.Parse(strconv.FormatInt(int64(v.integer), 10))
+	case bigIntLiteral:
+		return decimal.Parse(strconv.FormatInt(v.bigint, 10))
+	default:
+		return decimal.Value{}, false
+	}
+}
 func (v Scalar) Integer() (int32, bool) { return v.integer, v.kind == IntegerLiteral }
 func (v Scalar) IsNull() bool           { return v.kind == 0 }
 func (v Scalar) Text() (string, bool)   { return v.text, v.kind == StringLiteral }
@@ -67,6 +93,8 @@ func (v Scalar) Value() any {
 		return v.integer
 	case bigIntLiteral:
 		return v.bigint
+	case DecimalLiteral:
+		return v.decimal
 	default:
 		return nil
 	}

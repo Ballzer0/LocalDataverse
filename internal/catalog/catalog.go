@@ -1,7 +1,10 @@
 // Package catalog defines the read-only schema discovery boundary.
 package catalog
 
-import "context"
+import (
+	"context"
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
+)
 
 // LocalizedLabel is a versioned translation, keyed by the Dataverse LCID.
 type LocalizedLabel struct {
@@ -62,6 +65,9 @@ type Attribute struct {
 	RequiredLevel            *RequiredLevel
 	StringMaxLength          *int32
 	StringFormatName         *string
+	DecimalMinValue          *decimal.Value
+	DecimalMaxValue          *decimal.Value
+	DecimalPrecision         *int32
 	BigIntMinValue           *int64
 	BigIntMaxValue           *int64
 	IntegerMinValue          *int32

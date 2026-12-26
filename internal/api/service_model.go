@@ -39,6 +39,7 @@ type csdlRecordProperty struct {
 	Name        string                   `xml:"Name,attr"`
 	Type        string                   `xml:"Type,attr"`
 	Nullable    string                   `xml:"Nullable,attr,omitempty"`
+	Scale       string                   `xml:"Scale,attr,omitempty"`
 	Annotations []csdlPropertyAnnotation `xml:"Annotation"`
 }
 
@@ -112,6 +113,9 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 				d.Type = "Edm.Guid"
 			case "Boolean":
 				d.Type = "Edm.Boolean"
+			case "Decimal":
+				d.Type = "Edm.Decimal"
+				d.Scale = "variable"
 			case "BigInt":
 				d.Type = "Edm.Int64"
 			case "Integer", "Picklist":
@@ -119,7 +123,7 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			default:
 				return "", fmt.Errorf("unsupported record model property kind")
 			}
-			if prop.ReadOnly && (prop.Kind == "Boolean" || prop.Kind == "Integer" || prop.Kind == "Picklist" || prop.Kind == "Memo" || prop.Kind == "BigInt") {
+			if prop.ReadOnly && (prop.Kind == "Boolean" || prop.Kind == "Integer" || prop.Kind == "Picklist" || prop.Kind == "Memo" || prop.Kind == "BigInt" || prop.Kind == "Decimal") {
 				d.Annotations = []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}
 			}
 			if prop.Name == set.PrimaryKey {

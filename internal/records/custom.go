@@ -93,6 +93,7 @@ const (
 	NullLiteral
 	BooleanLiteral
 	IntegerLiteral
+	DecimalLiteral
 	bigIntLiteral // Scalar tag; filter operands are resolved against the catalog.
 )
 

@@ -52,6 +52,8 @@ func authorizeCustomOrder(p security.Principal, entitySet, primary string, colum
 			} else if c.kind == "Boolean" {
 				// Cursor anchors are read as text; explicitly bind text before converting.
 				cast = "::text::boolean"
+			} else if c.kind == "Decimal" {
+				cast = "::text::numeric"
 			} else if c.kind == "BigInt" {
 				cast = "::text::bigint"
 			} else if c.kind == "Integer" || c.kind == "Picklist" {

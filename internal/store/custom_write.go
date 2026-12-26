@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
@@ -159,7 +160,7 @@ func updateCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, id st
 	args := []any{id}
 	assignments := make([]string, 0, len(fields))
 	for _, f := range fields {
-		args = append(args, f.value.Value())
+		args = append(args, f.parameter())
 		assignments = append(assignments, f.column+fmt.Sprintf("=$%d", len(args))+f.cast)
 	}
 
@@ -201,27 +202,40 @@ type customWriteField struct {
 	value        records.Scalar
 }
 
+func (f customWriteField) parameter() any {
+	if d, ok := f.value.Value().(decimal.Value); ok {
+		return d.String()
+	}
+	return f.value.Value()
+}
+
 // Both write paths allow only explicitly enabled catalog fields and enforce
 // the matching field privilege before assembling SQL from catalog identifiers.
 func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, changes map[string]records.Scalar) ([]customWriteField, error) {
 
 	type writableColumn struct {
 		customColumn
-		maxLength           *int
-		minValue, maxValue  *int32
-		bigMin, bigMax      *int64
-		physicalTypeMatches bool
-		choiceID            *string
+		maxLength                       *int
+		minValue, maxValue              *int32
+		bigMin, bigMax                  *int64
+		decimalMin, decimalMax          *string
+		decimalPrecision, physicalScale *int32
+		physicalTypeMatches             bool
+		choiceID                        *string
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,
+		CASE WHEN a.attribute_type='Decimal' THEN (
+			SELECT c.numeric_scale FROM information_schema.columns c JOIN catalog_record_routes r ON r.table_id=a.table_id
+			WHERE c.table_schema='record_data' AND c.table_name=r.relation_name AND c.column_name=a.logical_name
+		) END,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
 	if err != nil {
 		return nil, err
 	}
 	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c writableColumn, e error) {
-		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.bigMin, &c.bigMax, &c.physicalTypeMatches, &c.choiceID)
+		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.bigMin, &c.bigMax, &c.decimalMin, &c.decimalMax, &c.decimalPrecision, &c.physicalScale, &c.physicalTypeMatches, &c.choiceID)
 		return
 	})
 	if err != nil {
@@ -244,6 +258,31 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		cast := "::text"
 		text, isText := value.Text()
 		switch c.kind {
+		case "Decimal":
+			if !c.physicalTypeMatches {
+				return nil, fmt.Errorf("custom Decimal attribute does not match its physical PostgreSQL type")
+			}
+			if !value.IsNull() {
+				d, ok := value.Decimal()
+				if !ok || !d.FitsDataverse() ||
+					(c.decimalPrecision != nil && d.Scale() > int(*c.decimalPrecision)) ||
+					(c.physicalScale != nil && d.Scale() > int(*c.physicalScale)) {
+					return nil, records.ErrInvalidUpdate
+				}
+				lo, err := nullableDecimal(c.decimalMin)
+				if err != nil {
+					return nil, err
+				}
+				hi, err := nullableDecimal(c.decimalMax)
+				if err != nil {
+					return nil, err
+				}
+				if (lo != nil && d.Compare(*lo) < 0) || (hi != nil && d.Compare(*hi) > 0) {
+					return nil, records.ErrInvalidUpdate
+				}
+				value = records.DecimalValue(d)
+			}
+			cast = "::text::numeric"
 		case "BigInt":
 			if !c.physicalTypeMatches {
 				return nil, fmt.Errorf("custom BigInt attribute does not match its physical PostgreSQL type")
@@ -318,7 +357,7 @@ func customWriteError(err error) error {
 		var dbErr *pgconn.PgError
 		if errors.As(err, &dbErr) {
 			switch dbErr.Code {
-			case "23502", "23514", "22001":
+			case "23502", "23514", "22001", "22003":
 				return records.ErrInvalidUpdate
 			}
 		}
@@ -636,7 +675,7 @@ func insertCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, suppl
 	}
 	for _, f := range fields {
 		columns = append(columns, f.column)
-		args = append(args, f.value.Value())
+		args = append(args, f.parameter())
 		params = append(params, fmt.Sprintf("$%d", len(args))+f.cast)
 	}
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()

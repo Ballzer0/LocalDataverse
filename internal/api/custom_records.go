@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
@@ -734,7 +735,12 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 		case json.Number:
 			parsed, err := strconv.ParseInt(string(v), 10, 64)
 			if err != nil {
-				return nil, false
+				d, ok := decimal.Parse(string(v))
+				if !ok || !strings.Contains(string(v), ".") {
+					return nil, false
+				}
+				value = records.DecimalValue(d)
+				break
 			}
 			if parsed >= -2147483648 && parsed <= 2147483647 {
 				value = records.IntegerValue(int32(parsed))

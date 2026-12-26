@@ -6,6 +6,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
@@ -125,6 +126,13 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 			}
 			*args = append(*args, match.Value == "true")
 			return column + op + placeholder + "::boolean", nil
+		case (match.Kind == records.IntegerLiteral || match.Kind == records.DecimalLiteral) && c.kind == "Decimal":
+			d, ok := decimal.Parse(match.Value)
+			if !ok {
+				return "", records.ErrInvalidFilter
+			}
+			*args = append(*args, d.String())
+			return column + op + placeholder + "::text::numeric", nil
 		case match.Kind == records.IntegerLiteral && c.kind == "BigInt":
 			parsed, err := strconv.ParseInt(match.Value, 10, 64)
 			if err != nil {
@@ -149,11 +157,11 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 }
 
 // numericRangeSQL implements the OData 4.0 relational truth table for the
-// supported integral property types. A null compared to a numeric literal is
+// supported numeric property types. A null compared to a numeric literal is
 // false, not SQL unknown; inclusive comparisons to null match only null.
 // This distinction is observable under logical negation.
 func numericRangeSQL(c customColumn, match records.ComparisonFilter, kind records.FilterOperator, column, placeholder string, args *[]any) (string, error) {
-	if c.kind != "Integer" && c.kind != "Picklist" && c.kind != "BigInt" {
+	if c.kind != "Integer" && c.kind != "Picklist" && c.kind != "BigInt" && c.kind != "Decimal" {
 		return "", records.ErrInvalidFilter
 	}
 	var op string
@@ -174,6 +182,17 @@ func numericRangeSQL(c customColumn, match records.ComparisonFilter, kind record
 			return column + " IS NULL", nil
 		}
 		return "FALSE", nil
+	}
+	if c.kind == "Decimal" {
+		if match.Kind != records.IntegerLiteral && match.Kind != records.DecimalLiteral {
+			return "", records.ErrInvalidFilter
+		}
+		d, ok := decimal.Parse(match.Value)
+		if !ok {
+			return "", records.ErrInvalidFilter
+		}
+		*args = append(*args, d.String())
+		return "(" + column + " IS NOT NULL AND " + column + op + placeholder + "::text::numeric)", nil
 	}
 	if match.Kind != records.IntegerLiteral {
 		return "", records.ErrInvalidFilter
