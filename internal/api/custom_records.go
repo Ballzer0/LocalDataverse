@@ -736,10 +736,16 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 			parsed, err := strconv.ParseInt(string(v), 10, 64)
 			if err != nil {
 				d, ok := decimal.Parse(string(v))
-				if !ok || !strings.Contains(string(v), ".") {
+				if ok && strings.Contains(string(v), ".") {
+					value = records.DecimalValue(d)
+				} else if len(v) <= 64 && strings.ContainsAny(string(v), "eE") {
+					// JSON already validated the number grammar. Keep exponent
+					// tokens exact until the catalog chooses Double; do not
+					// widen Int32, Int64, or Decimal input representations.
+					value = records.DoubleInput(string(v))
+				} else {
 					return nil, false
 				}
-				value = records.DecimalValue(d)
 				break
 			}
 			if parsed >= -2147483648 && parsed <= 2147483647 {

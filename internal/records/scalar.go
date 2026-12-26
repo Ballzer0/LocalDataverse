@@ -27,6 +27,7 @@ func TextValue(value string) Scalar           { return Scalar{kind: StringLitera
 func BooleanValue(value bool) Scalar          { return Scalar{kind: BooleanLiteral, flag: value} }
 func IntegerValue(value int32) Scalar         { return Scalar{kind: IntegerLiteral, integer: value} }
 func BigIntValue(value int64) Scalar          { return Scalar{kind: bigIntLiteral, bigint: value} }
+func DoubleInput(raw string) Scalar           { return Scalar{kind: doubleInputLiteral, text: raw} }
 func DoubleValue(value float64) Scalar        { return Scalar{kind: DoubleLiteral, double: value} }
 func DecimalValue(value decimal.Value) Scalar { return Scalar{kind: DecimalLiteral, decimal: value} }
 
@@ -81,6 +82,24 @@ func (v Scalar) Decimal() (decimal.Value, bool) {
 		return decimal.Parse(strconv.FormatInt(v.bigint, 10))
 	default:
 		return decimal.Value{}, false
+	}
+}
+
+// DoubleNumericText retains exact JSON numeric input until precision and
+// platform range validation. IEEE754Compatible applies to Decimal and Int64,
+// not Double; quoted strings are never numeric Double input.
+func (v Scalar) DoubleNumericText() (string, bool) {
+	switch v.kind {
+	case IntegerLiteral:
+		return strconv.FormatInt(int64(v.integer), 10), true
+	case bigIntLiteral:
+		return strconv.FormatInt(v.bigint, 10), true
+	case DecimalLiteral:
+		return v.decimal.String(), v.decimal.String() != ""
+	case doubleInputLiteral:
+		return v.text, v.text != ""
+	default:
+		return "", false
 	}
 }
 func (v Scalar) Integer() (int32, bool) { return v.integer, v.kind == IntegerLiteral }

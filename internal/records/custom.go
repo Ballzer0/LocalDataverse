@@ -97,7 +97,8 @@ const (
 	DoubleLiteral
 	DateLiteral
 	DateTimeOffsetLiteral
-	bigIntLiteral // Scalar tag; filter operands are resolved against the catalog.
+	doubleInputLiteral // Unconverted JSON exponent numeric token.
+	bigIntLiteral      // Scalar tag; filter operands are resolved against the catalog.
 )
 
 type ComparisonFilter struct {

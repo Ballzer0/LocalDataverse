@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
+	"github.com/Ballzer0/LocalDataverse/internal/doublenum"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 	"github.com/Ballzer0/LocalDataverse/internal/temporal"
@@ -222,13 +223,15 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		bigMin, bigMax                  *int64
 		decimalMin, decimalMax          *string
 		decimalPrecision, physicalScale *int32
+		doubleMin, doubleMax            *float64
+		doublePrecision                 *int32
 		physicalTypeMatches             bool
 		temporalMin, temporalMax        *time.Time
 		temporalPrecision               *int32
 		choiceID                        *string
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,a.double_min_value,a.double_max_value,a.double_precision,
 		CASE WHEN a.attribute_type='Decimal' THEN (
 			SELECT c.numeric_scale FROM information_schema.columns c JOIN catalog_record_routes r ON r.table_id=a.table_id
 			WHERE c.table_schema='record_data' AND c.table_name=r.relation_name AND c.column_name=a.logical_name
@@ -244,7 +247,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		return nil, err
 	}
 	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c writableColumn, e error) {
-		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.bigMin, &c.bigMax, &c.decimalMin, &c.decimalMax, &c.decimalPrecision, &c.physicalScale, &c.temporalMin, &c.temporalMax, &c.temporalPrecision, &c.physicalTypeMatches, &c.choiceID)
+		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.bigMin, &c.bigMax, &c.decimalMin, &c.decimalMax, &c.decimalPrecision, &c.doubleMin, &c.doubleMax, &c.doublePrecision, &c.physicalScale, &c.temporalMin, &c.temporalMax, &c.temporalPrecision, &c.physicalTypeMatches, &c.choiceID)
 		return
 	})
 	if err != nil {
@@ -289,6 +292,22 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 			case temporal.TimeZoneIndependent:
 				cast = "::text::timestamp"
 			}
+		case "Double":
+			if !c.physicalTypeMatches {
+				return nil, fmt.Errorf("custom Double attribute does not match its physical PostgreSQL type")
+			}
+			if !value.IsNull() {
+				raw, valid := value.DoubleNumericText()
+				if !valid {
+					return nil, records.ErrInvalidUpdate
+				}
+				n, ok := doublenum.ParseWrite(raw, c.doublePrecision, c.doubleMin, c.doubleMax)
+				if !ok {
+					return nil, records.ErrInvalidUpdate
+				}
+				value = records.DoubleValue(n)
+			}
+			cast = "::double precision"
 		case "Decimal":
 			if !c.physicalTypeMatches {
 				return nil, fmt.Errorf("custom Decimal attribute does not match its physical PostgreSQL type")
@@ -371,6 +390,8 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 				(c.maxLength != nil && utf8.RuneCountInString(text) > *c.maxLength)) {
 				return nil, records.ErrInvalidUpdate
 			}
+		default:
+			return nil, records.ErrInvalidUpdate
 		}
 		out = append(out, customWriteField{pgx.Identifier{c.name}.Sanitize(), cast, value})
 	}
