@@ -1,6 +1,9 @@
 package temporal
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestCanonicalTemporalPredicates(t *testing.T) {
 	for _, tc := range []struct {
@@ -25,6 +28,32 @@ func TestCanonicalTemporalPredicates(t *testing.T) {
 		got, ok := Predicate(tc.behavior, tc.raw)
 		if got != tc.want || ok != tc.valid {
 			t.Errorf("%s %s: %q/%v want %q/%v", tc.behavior, tc.raw, got, ok, tc.want, tc.valid)
+		}
+	}
+}
+
+func TestTemporalWriteParameters(t *testing.T) {
+	precision := int32(3)
+	minimum, _ := time.Parse(time.RFC3339, "2026-10-25T00:00:00Z")
+	maximum, _ := time.Parse(time.RFC3339, "2026-10-26T00:00:00Z")
+	for _, tc := range []struct {
+		behavior, raw, want string
+		precision           *int32
+		valid               bool
+	}{
+		{DateOnly, "2026-10-25", "2026-10-25", nil, true},
+		{DateOnly, "2026-10-24", "", nil, false},
+		{UserLocal, "2026-10-25T02:30:00.123000+02:00", "2026-10-25T00:30:00.123Z", &precision, true},
+		{UserLocal, "2026-10-25T02:30:00.123001+02:00", "", &precision, false},
+		{UserLocal, "2026-10-25T00:15:00+02:00", "", &precision, false},
+		{UserLocal, "2026-10-25T02:30:00Z", "", nil, false},
+		{TimeZoneIndependent, "2026-10-25T02:30:00.123000Z", "2026-10-25T02:30:00.123", &precision, true},
+		{TimeZoneIndependent, "2026-10-25T02:30:00.123001Z", "", &precision, false},
+		{TimeZoneIndependent, "2026-10-25T02:30:00+02:00", "", &precision, false},
+	} {
+		got, ok := WriteParameter(tc.behavior, tc.raw, tc.precision, &minimum, &maximum)
+		if got != tc.want || ok != tc.valid {
+			t.Errorf("%s %s got %q/%v want %q/%v", tc.behavior, tc.raw, got, ok, tc.want, tc.valid)
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,7 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/Ballzer0/LocalDataverse/internal/temporal"
 )
 
 var _ records.CustomUpdater = (*Store)(nil)
@@ -221,21 +223,28 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		decimalMin, decimalMax          *string
 		decimalPrecision, physicalScale *int32
 		physicalTypeMatches             bool
+		temporalMin, temporalMax        *time.Time
+		temporalPrecision               *int32
 		choiceID                        *string
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,
 		CASE WHEN a.attribute_type='Decimal' THEN (
 			SELECT c.numeric_scale FROM information_schema.columns c JOIN catalog_record_routes r ON r.table_id=a.table_id
 			WHERE c.table_schema='record_data' AND c.table_name=r.relation_name AND c.column_name=a.logical_name
-		) END,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
+		) END,
+        a.datetime_min_supported_value,a.datetime_max_supported_value,
+        CASE WHEN a.attribute_type='DateTime' AND a.datetime_behavior IN ('UserLocal','TimeZoneIndependent') THEN (
+            SELECT c.datetime_precision FROM information_schema.columns c JOIN catalog_record_routes r ON r.table_id=a.table_id
+            WHERE c.table_schema='record_data' AND c.table_name=r.relation_name AND c.column_name=a.logical_name
+        ) END,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
 	if err != nil {
 		return nil, err
 	}
 	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c writableColumn, e error) {
-		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.bigMin, &c.bigMax, &c.decimalMin, &c.decimalMax, &c.decimalPrecision, &c.physicalScale, &c.physicalTypeMatches, &c.choiceID)
+		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.bigMin, &c.bigMax, &c.decimalMin, &c.decimalMax, &c.decimalPrecision, &c.physicalScale, &c.temporalMin, &c.temporalMax, &c.temporalPrecision, &c.physicalTypeMatches, &c.choiceID)
 		return
 	})
 	if err != nil {
@@ -258,6 +267,28 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		cast := "::text"
 		text, isText := value.Text()
 		switch c.kind {
+		case temporal.DateOnly, temporal.UserLocal, temporal.TimeZoneIndependent:
+			if !c.physicalTypeMatches || (c.kind != temporal.DateOnly && (c.temporalPrecision == nil || *c.temporalPrecision < 0 || *c.temporalPrecision > 6)) {
+				return nil, fmt.Errorf("custom DateTime attribute does not match its physical PostgreSQL type or precision")
+			}
+			if !value.IsNull() {
+				if !isText {
+					return nil, records.ErrInvalidUpdate
+				}
+				parameter, ok := temporal.WriteParameter(c.kind, text, c.temporalPrecision, c.temporalMin, c.temporalMax)
+				if !ok {
+					return nil, records.ErrInvalidUpdate
+				}
+				value = records.TextValue(parameter)
+			}
+			switch c.kind {
+			case temporal.DateOnly:
+				cast = "::text::date"
+			case temporal.UserLocal:
+				cast = "::text::timestamptz"
+			case temporal.TimeZoneIndependent:
+				cast = "::text::timestamp"
+			}
 		case "Decimal":
 			if !c.physicalTypeMatches {
 				return nil, fmt.Errorf("custom Decimal attribute does not match its physical PostgreSQL type")

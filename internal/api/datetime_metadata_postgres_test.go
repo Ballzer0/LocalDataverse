@@ -12,7 +12,7 @@ import (
 )
 
 // Discovery and temporal record reads share migration-defined behavior.
-// The reader in this fixture has no record privileges on fixture_records.
+// The reader initially has no record privileges on fixture_records.
 func testDateTimeMetadata(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	request func(string, string, string, string, int, http.Header, ...string) (http.Header, string),
 	base, collection, tableID, firstID, role string) {
@@ -25,14 +25,19 @@ func testDateTimeMetadata(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	}
 	const second = "28596acc-1c8f-441f-b1e6-c902338889b1"
 	const midnight = "28596acc-1c8f-441f-b1e6-c902338889b2"
+	const created = "28596acc-1c8f-441f-b1e6-c902338889b4"
+	const conditional = "28596acc-1c8f-441f-b1e6-c902338889b5"
+	const upsert = "28596acc-1c8f-441f-b1e6-c902338889b6"
 	const empty = "28596acc-1c8f-441f-b1e6-c902338889b3"
-	exec(`ALTER TABLE record_data.fixture_records ADD COLUMN event_local timestamptz, ADD COLUMN event_date date, ADD COLUMN event_wall timestamp`)
+	exec(`ALTER TABLE record_data.fixture_records ADD COLUMN event_local timestamptz, ADD COLUMN event_date date, ADD COLUMN event_wall timestamp, ADD COLUMN event_narrow timestamp(3)`)
 	defer func() {
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='event_local'`, role)
-		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role)
-		exec(`DELETE FROM record_data.fixture_records WHERE id IN ($1,$2,$3)`, second, midnight, empty)
-		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('event_local','event_date','event_wall','event_unknown')`, tableID)
-		exec(`ALTER TABLE record_data.fixture_records DROP COLUMN event_local,DROP COLUMN event_date,DROP COLUMN event_wall`)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('read','create','write')`, role)
+		exec(`UPDATE catalog_record_routes SET allow_create=false,allow_update=false WHERE table_id=$1`, tableID)
+		exec(`UPDATE catalog_attributes SET allow_custom_create=false,allow_custom_update=false WHERE table_id=$1 AND logical_name='title'`, tableID)
+		exec(`DELETE FROM record_data.fixture_records WHERE id IN ($1,$2,$3,$4,$5,$6)`, second, midnight, empty, created, conditional, upsert)
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('event_local','event_date','event_wall','event_unknown','event_narrow')`, tableID)
+		exec(`ALTER TABLE record_data.fixture_records DROP COLUMN event_local,DROP COLUMN event_date,DROP COLUMN event_wall,DROP COLUMN event_narrow`)
 	}()
 	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_secured,datetime_behavior,datetime_format)
         VALUES (gen_random_uuid(),$1,'event_local','EventLocal','DateTime',true,'UserLocal','DateOnly'),
@@ -125,8 +130,8 @@ func testDateTimeMetadata(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		`UPDATE catalog_attributes SET datetime_max_supported_value='infinity' WHERE table_id=$1 AND logical_name='event_local'`,
 		`UPDATE catalog_attributes SET datetime_min_supported_value='1752-12-31T00:00:00Z' WHERE table_id=$1 AND logical_name='event_local'`,
 		`UPDATE catalog_attributes SET datetime_min_supported_value='2020-01-01T00:00:00Z',datetime_max_supported_value='2019-01-01T00:00:00Z' WHERE table_id=$1 AND logical_name='event_local'`,
-		`UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=$1 AND logical_name='event_date'`,
-		`UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='event_date'`,
+		`UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=$1 AND logical_name='event_unknown'`,
+		`UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='event_unknown'`,
 	} {
 		if _, err := db.Exec(ctx, sql, tableID); err == nil {
 			t.Fatalf("invalid DateTime configuration accepted: %s", sql)
@@ -205,10 +210,75 @@ func testDateTimeMetadata(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='event_local'`, role)
 	request("GET", path(firstID)+"/event_local", "reader", "", 404, nil)
 	request("GET", collection+"/$count?$filter="+url.QueryEscape("event_local eq 2026-10-25T00:30:00Z"), "reader", "", 403, nil)
+	// Migration flags and table/field grants are independent of read access.
+	match := http.Header{"If-Match": []string{"*"}}
+	createOnly := http.Header{"If-None-Match": []string{"*"}}
+	exec(`UPDATE catalog_record_routes SET allow_create=true,allow_update=true WHERE table_id=$1`, tableID)
+	request("PATCH", path(firstID), "admin", `{"event_date":"2026-10-26"}`, 400, match)
+	exec(`UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name IN ('event_date','event_local','event_wall','title')`, tableID)
+	request("PATCH", path(firstID), "reader", `{"event_date":"2026-10-26"}`, 403, match)
+	exec(`INSERT INTO role_grants VALUES($1,'fixture_records','write','global'),($1,'fixture_records','create','global')`, role)
+	request("PATCH", path(firstID), "reader", `{"event_date":"2026-10-26","event_local":"2026-10-25T02:30:00+01:00"}`, 403, match)
+	read(firstID, "admin", "2026-10-25", "2026-10-25T00:30:00Z", "2026-10-25T02:30:00Z")
+	request("POST", collection, "admin", `{"title":"Temporal fixture disabled","event_date":"2026-10-25"}`, 400, nil)
+	exec(`UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=$1 AND logical_name IN ('event_date','event_local','event_wall','title')`, tableID)
+	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','event_local','read'),($1,'fixture_records','event_local','write')`, role)
+	request("POST", collection, "reader", `{"id":"`+created+`","title":"Temporal fixture denied","event_local":"2026-10-25T02:30:00+02:00"}`, 403, nil)
+	request("GET", path(created), "admin", "", 404, nil)
+	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','event_local','create')`, role)
+	request("PATCH", path(firstID), "reader", `{"event_date":"2026-10-25","event_local":"2026-10-25T02:30:00+01:00","event_wall":"2026-10-25T02:30:00Z"}`, 204, match)
+	read(firstID, "reader", "2026-10-25", "2026-10-25T01:30:00Z", "2026-10-25T02:30:00Z")
+	request("PATCH", path(second), "reader", `{"event_local":"2026-10-25T02:30:00+02:00"}`, 204, match)
+	read(second, "reader", "2026-10-25", "2026-10-25T00:30:00Z", "2026-10-25T02:30:00Z")
+	request("PATCH", path(firstID), "reader", `{"event_local":"2026-10-25T00:15:00+02:00"}`, 204, match)
+	read(firstID, "reader", "2026-10-25", "2026-10-24T22:15:00Z", "2026-10-25T02:30:00Z")
+	for _, body := range []string{
+		`{"event_date":"2026-02-29"}`, `{"event_date":"2026-10-25T00:00:00Z"}`, `{"event_date":20261025}`,
+		`{"event_local":"2026-10-25"}`, `{"event_local":"2026-10-25T02:30:00"}`, `{"event_local":"2026-10-25T02:30:00+15:00"}`,
+		`{"event_local":"1753-01-01T00:00:00+02:00"}`, `{"event_local":"2026-10-25T02:30:00.0000001Z"}`,
+		`{"event_wall":"2026-10-25T02:30:00+02:00"}`, `{"event_wall":true}`,
+		`{"event_date":"2026-10-26","event_wall":"not a date"}`,
+	} {
+		request("PATCH", path(firstID), "reader", body, 400, match)
+	}
+	read(firstID, "reader", "2026-10-25", "2026-10-24T22:15:00Z", "2026-10-25T02:30:00Z")
+	exec(`UPDATE catalog_attributes SET datetime_min_supported_value='2026-10-25T00:00:00Z',datetime_max_supported_value='2026-12-31T00:00:00Z' WHERE table_id=$1 AND logical_name='event_date'`, tableID)
+	request("PATCH", path(firstID), "reader", `{"event_date":"2026-10-24"}`, 400, match)
+	request("PATCH", path(firstID), "reader", `{"event_date":"2027-01-01"}`, 400, match)
+	// Reject the narrow timestamp typmod before it silently rounds.
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,datetime_behavior,datetime_format,allow_custom_create,allow_custom_update)
+        VALUES(gen_random_uuid(),$1,'event_narrow','EventNarrow','DateTime','TimeZoneIndependent','DateAndTime',true,true)`, tableID)
+	request("PATCH", path(firstID), "reader", `{"event_narrow":"2026-10-25T02:30:00.123456Z"}`, 400, match)
+	request("PUT", path(firstID)+"/event_narrow", "reader", `{"value":"2026-10-25T02:30:00.123000Z"}`, 204, nil)
+	_, raw = request("GET", path(firstID)+"/event_narrow/$value", "reader", "", 200, nil)
+	if raw != "2026-10-25T02:30:00.123Z" {
+		t.Fatalf("narrow timestamp: %s", raw)
+	}
+	request("PUT", path(firstID)+"/event_wall", "reader", `{"value":"2026-10-25T02:30:00.123000Z"}`, 204, nil)
+	read(firstID, "reader", "2026-10-25", "2026-10-24T22:15:00Z", "2026-10-25T02:30:00.123Z")
+	request("DELETE", path(firstID)+"/event_wall", "reader", "", 204, nil)
+	request("GET", path(firstID)+"/event_wall/$value", "reader", "", 204, nil)
+	request("PUT", path(firstID)+"/event_date", "reader", `{"value":"2026-12-31"}`, 204, nil)
+	request("PATCH", path(firstID), "reader", `{"event_local":null}`, 204, match)
+	read(firstID, "admin", "2026-12-31", nil, nil)
+	request("POST", collection, "reader", `{"id":"`+created+`","title":"Temporal created","event_date":"2026-10-25","event_local":"2026-10-25T02:30:00+02:00","event_wall":"2026-10-25T02:30:00Z"}`, 204, nil)
+	read(created, "reader", "2026-10-25", "2026-10-25T00:30:00Z", "2026-10-25T02:30:00Z")
+	request("PATCH", path(conditional), "reader", `{"title":"Temporal conditional","event_local":"2026-10-25T02:30:00+01:00","event_wall":null}`, 204, createOnly)
+	read(conditional, "reader", nil, "2026-10-25T01:30:00Z", nil)
+	request("PATCH", path(conditional), "reader", `{"title":"Temporal duplicate","event_local":"2026-10-25T02:30:00+02:00"}`, 412, createOnly)
+	request("PATCH", path(upsert), "reader", `{"title":"Temporal upsert","event_date":"2026-10-25","event_local":"2026-10-25T02:30:00+02:00"}`, 204, nil)
+	request("PATCH", path(upsert), "reader", `{"event_local":"2026-10-25T02:30:00+01:00"}`, 204, nil)
+	read(upsert, "reader", "2026-10-25", "2026-10-25T01:30:00Z", nil)
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='event_local' AND operation='write'`, role)
+	request("PATCH", path(upsert), "reader", `{"event_local":"2026-10-25T02:30:00+02:00"}`, 403, match)
+	read(upsert, "reader", "2026-10-25", "2026-10-25T01:30:00Z", nil)
+	// No schema or metadata change occurs even when the field is writable.
+	request("PATCH", typed, "admin", `{"DateTimeBehavior":{"Value":"DateOnly"}}`, 405, nil)
 	// Invalid stored values and incorrect physical storage fail closed.
 	exec(`UPDATE record_data.fixture_records SET event_date='infinity' WHERE id=$1`, firstID)
 	request("GET", path(firstID)+"/event_date", "admin", "", 500, nil)
 	exec(`UPDATE record_data.fixture_records SET event_date='2026-10-25' WHERE id=$1`, firstID)
 	exec(`ALTER TABLE record_data.fixture_records ALTER COLUMN event_wall TYPE text`)
 	request("GET", path(firstID)+"?$select=event_wall", "admin", "", 500, nil)
+	request("PATCH", path(firstID), "admin", `{"event_wall":"2026-10-25T02:30:00Z"}`, 500, match)
 }

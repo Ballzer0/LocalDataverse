@@ -96,3 +96,40 @@ func Predicate(behavior, raw string) (string, bool) {
 		return "", false
 	}
 }
+
+// WriteParameter validates the same lexical subset used by predicates and
+// additionally excludes values that would be rounded by PostgreSQL column
+// precision. Bounds are compared as instants for UserLocal and as UTC
+// carriers of plain calendar/wall values for the other behaviors.
+func WriteParameter(behavior, raw string, precision *int32, minimum, maximum *time.Time) (string, bool) {
+	parameter, ok := Predicate(behavior, raw)
+	if !ok {
+		return "", false
+	}
+	var t time.Time
+	if behavior == DateOnly {
+		t, ok = ParseDate(parameter)
+	} else {
+		canonical := parameter
+		if behavior == TimeZoneIndependent {
+			canonical += "Z"
+		}
+		t, ok = ParseOffset(canonical)
+		if precision == nil || *precision < 0 || *precision > 6 {
+			return "", false
+		}
+		// Native PostgreSQL timestamps store up to six decimal digits.
+		// A smaller typmod would round and potentially change identity.
+		step := 1
+		for i := int32(0); i < 9-*precision; i++ {
+			step *= 10
+		}
+		if t.Nanosecond()%step != 0 {
+			return "", false
+		}
+	}
+	if !ok || minimum != nil && t.Before(*minimum) || maximum != nil && t.After(*maximum) {
+		return "", false
+	}
+	return parameter, true
+}
