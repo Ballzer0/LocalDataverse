@@ -50,6 +50,9 @@ type RequiredLevel struct {
 }
 
 type Attribute struct {
+	EntityLogicalName        string
+	PrimaryName              bool
+	VirtualTypeName          *string
 	ID                       string
 	LogicalName              string
 	SchemaName               string

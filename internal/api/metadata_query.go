@@ -10,14 +10,17 @@ import (
 )
 
 var (
-	booleanDefaultFilter   = regexp.MustCompile(`^DefaultValue +eq +(true|false)$`)
-	stringFormatFilter     = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.StringFormat'(Email|Text|TextArea|Url|TickerSymbol|PhoneticGuide|VersionNumber|Phone|Json|RichText)'$`)
-	stringFormatNameFilter = regexp.MustCompile(`^FormatName/Value +eq +'(Text|Email|TextArea|Url|TickerSymbol|VersionNumber|Phone|Json|RichText)'$`)
+	attributeTypeNameFilter = regexp.MustCompile(`^AttributeTypeName/Value +eq +'([A-Za-z]+)'$`)
+	attributeEntityFilter   = regexp.MustCompile(`^EntityLogicalName +eq +'([a-z][a-z0-9_]*)'$`)
+	attributeFlagFilter     = regexp.MustCompile(`^(IsPrimaryName|IsPrimaryId|IsSecured) +eq +(true|false)$`)
+	booleanDefaultFilter    = regexp.MustCompile(`^DefaultValue +eq +(true|false)$`)
+	stringFormatFilter      = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.StringFormat'(Email|Text|TextArea|Url|TickerSymbol|PhoneticGuide|VersionNumber|Phone|Json|RichText)'$`)
+	stringFormatNameFilter  = regexp.MustCompile(`^FormatName/Value +eq +'(Text|Email|TextArea|Url|TickerSymbol|VersionNumber|Phone|Json|RichText)'$`)
 
 	requiredLevelFilter         = regexp.MustCompile(`^RequiredLevel/Value +eq +Microsoft\.Dynamics\.CRM\.AttributeRequiredLevel'(None|SystemRequired|ApplicationRequired|Recommended)'$`)
 	optimisticConcurrencyFilter = regexp.MustCompile("^IsOptimisticConcurrencyEnabled +eq +(true|false)$")
 	logicalNameFilter           = regexp.MustCompile("^LogicalName +eq +'([a-z][a-z0-9_]*)'$")
-	attributeTypeFilter         = regexp.MustCompile("^AttributeType +eq +Microsoft\\.Dynamics\\.CRM\\.AttributeTypeCode'(String|Uniqueidentifier|Lookup|Customer|Owner|Picklist|Boolean|Integer)'$")
+	attributeTypeFilter         = regexp.MustCompile(`^AttributeType +eq +Microsoft\.Dynamics\.CRM\.AttributeTypeCode'([A-Za-z]+)'$`)
 )
 
 type metadataScope uint8
@@ -44,6 +47,9 @@ type metadataQuery struct {
 	schemaName                               string
 	relationshipEntity1, relationshipEntity2 string
 	attributeType                            string
+	attributeTypeName                        string
+	entityLogicalName                        string
+	primaryName, primaryID, secured          *bool
 	requiredLevel                            string
 	stringFormat                             string
 	stringFormatName                         string
@@ -154,8 +160,22 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				out.schemaName = m[1]
 			} else if m := logicalNameFilter.FindStringSubmatch(value); m != nil {
 				out.logicalName = m[1]
-			} else if m := attributeTypeFilter.FindStringSubmatch(value); isAttribute && m != nil {
+			} else if m := attributeTypeFilter.FindStringSubmatch(value); isAttribute && m != nil && knownAttributeType(m[1]) {
 				out.attributeType = m[1]
+			} else if m := attributeTypeNameFilter.FindStringSubmatch(value); isAttribute && m != nil && knownAttributeTypeName(m[1]) {
+				out.attributeTypeName = m[1]
+			} else if m := attributeEntityFilter.FindStringSubmatch(value); isAttribute && m != nil {
+				out.entityLogicalName = m[1]
+			} else if m := attributeFlagFilter.FindStringSubmatch(value); isAttribute && m != nil {
+				flag := m[2] == "true"
+				switch m[1] {
+				case "IsPrimaryName":
+					out.primaryName = &flag
+				case "IsPrimaryId":
+					out.primaryID = &flag
+				case "IsSecured":
+					out.secured = &flag
+				}
 			} else if m := stringFormatFilter.FindStringSubmatch(value); isAttribute && cast == stringAttributeCast && m != nil {
 				out.stringFormat = m[1]
 			} else if m := stringFormatNameFilter.FindStringSubmatch(value); isAttribute && cast == stringAttributeCast && m != nil {

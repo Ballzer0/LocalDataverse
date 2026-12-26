@@ -56,6 +56,32 @@ func TestMetadataServiceModel(t *testing.T) {
 	if err := xml.Unmarshal(csdl.Body.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
+	attributeCodes := map[string]int{}
+	for i, name := range attributeTypeCodes {
+		attributeCodes[name] = i
+	}
+	for _, enum := range doc.Schema.Enums {
+		if enum.Name == "AttributeTypeCode" {
+			for _, member := range enum.Members {
+				if n, ok := attributeCodes[member.Name]; !ok || n != member.Value {
+					t.Fatalf("invalid AttributeTypeCode: %#v", member)
+				}
+				delete(attributeCodes, member.Name)
+			}
+		}
+	}
+	if len(attributeCodes) != 0 {
+		t.Fatalf("missing AttributeTypeCode members: %v", attributeCodes)
+	}
+	var typeNameOK bool
+	for _, typ := range doc.Schema.ComplexTypes {
+		if typ.Name == "AttributeTypeDisplayName" {
+			typeNameOK = len(typ.Properties) == 1 && typ.Properties[0].Name == "Value" && typ.Properties[0].Type == "Edm.String"
+		}
+	}
+	if !typeNameOK {
+		t.Fatal("missing AttributeTypeDisplayName complex type")
+	}
 	formats := map[string]int{"None": 0, "Duration": 1, "TimeZone": 2, "Language": 3, "Locale": 4}
 	for _, enum := range doc.Schema.Enums {
 		if enum.Name != "IntegerFormat" {

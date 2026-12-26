@@ -103,6 +103,7 @@ func matchesAttributeCast(cast, attributeType string) bool {
 
 func attributeProperties(a catalog.Attribute, language int, cast string) map[string]any {
 	row := map[string]any{"MetadataId": a.ID, "LogicalName": a.LogicalName, "SchemaName": a.SchemaName,
+		"EntityLogicalName": a.EntityLogicalName, "AttributeTypeName": attributeTypeDisplayName(a), "IsPrimaryName": a.PrimaryName,
 		"RequiredLevel": a.RequiredLevel, "AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured, "DisplayName": labelProperty(a.DisplayName, language), "Description": labelProperty(a.Description, language)}
 	switch cast {
 	case stringAttributeCast:
@@ -272,6 +273,20 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 			continue
 		}
 		if query.attributeType != "" && a.Type != query.attributeType {
+			continue
+		}
+		if query.attributeTypeName != "" {
+			name := attributeTypeDisplayName(a)
+			if name == nil || name.Value != query.attributeTypeName {
+				continue
+			}
+		}
+		if query.entityLogicalName != "" && a.EntityLogicalName != query.entityLogicalName {
+			continue
+		}
+		if query.primaryName != nil && a.PrimaryName != *query.primaryName ||
+			query.primaryID != nil && a.PrimaryID != *query.primaryID ||
+			query.secured != nil && a.Secured != *query.secured {
 			continue
 		}
 		if query.requiredLevel != "" && (a.RequiredLevel == nil || a.RequiredLevel.Value != query.requiredLevel) {

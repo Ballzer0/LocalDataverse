@@ -41,7 +41,7 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 }
 
 func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.Attribute, error) {
-	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,a.string_format_name,a.integer_min_value,a.integer_max_value,a.integer_format,a.boolean_default_value,
+	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,t.logical_name,a.logical_name=t.primary_name,a.virtual_attribute_type_name,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,a.string_format_name,a.integer_min_value,a.integer_max_value,a.integer_format,a.boolean_default_value,
             (SELECT jsonb_build_object('ID',b.id,'Name',b.name,'FalseLabel',b.false_label,'TrueLabel',b.true_label)
                 FROM catalog_boolean_options b WHERE b.attribute_id=a.id),
             CASE WHEN a.required_level IS NOT NULL THEN jsonb_build_object(
@@ -51,7 +51,7 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 				WHERE l.attribute_id=a.id ORDER BY t.logical_name COLLATE "C"),
 			(SELECT `+choiceJSON+` FROM catalog_choices c WHERE c.attribute_id=a.id),
 			(SELECT `+choiceJSON+` FROM catalog_choices c WHERE c.id=a.global_choice_id)
-		FROM catalog_attributes a WHERE a.table_id=$1::uuid AND ($2='' OR a.logical_name=$2 OR a.id::text=$2) ORDER BY a.logical_name`, tableID, key)
+		FROM catalog_attributes a JOIN catalog_tables t ON t.id=a.table_id WHERE a.table_id=$1::uuid AND ($2='' OR a.logical_name=$2 OR a.id::text=$2) ORDER BY a.logical_name`, tableID, key)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +59,7 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 	out := make([]catalog.Attribute, 0)
 	for rows.Next() {
 		var a catalog.Attribute
-		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.StringFormatName, &a.IntegerMinValue, &a.IntegerMaxValue, &a.IntegerFormat, &a.BooleanDefault, &a.BooleanOptions, &a.RequiredLevel, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
+		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.EntityLogicalName, &a.PrimaryName, &a.VirtualTypeName, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.StringFormatName, &a.IntegerMinValue, &a.IntegerMaxValue, &a.IntegerFormat, &a.BooleanDefault, &a.BooleanOptions, &a.RequiredLevel, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

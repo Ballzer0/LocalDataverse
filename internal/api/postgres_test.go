@@ -198,6 +198,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		t.Fatalf("incorrect custom metadata: %s", raw)
 	}
 	request("GET", meta+"("+customID+")", "reader", "", 200)
+	testAttributeIdentityMetadata(t, ctx, fixtures, request, base, customID)
 	_, raw = request("GET", keyed+"/Attributes(LogicalName='name')?$select=DisplayName,Description", "reader", "", 200)
 	var labels struct{ DisplayName, Description metadataLabel }
 	if err := json.Unmarshal([]byte(raw), &labels); err != nil {

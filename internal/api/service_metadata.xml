@@ -62,12 +62,18 @@
   <Property Name="LogicalName" Type="Edm.String"/>
   <Property Name="SchemaName" Type="Edm.String"/>
   <Property Name="AttributeType" Type="Microsoft.Dynamics.CRM.AttributeTypeCode"/>
+  <Property Name="AttributeTypeName" Type="Microsoft.Dynamics.CRM.AttributeTypeDisplayName"/>
+  <Property Name="EntityLogicalName" Type="Edm.String"/>
+  <Property Name="IsPrimaryName" Type="Edm.Boolean"/>
   <Property Name="RequiredLevel" Type="Microsoft.Dynamics.CRM.AttributeRequiredLevelManagedProperty"/>
   <Property Name="IsPrimaryId" Type="Edm.Boolean"/>
   <Property Name="IsSecured" Type="Edm.Boolean"/>
   <Property Name="DisplayName" Type="Microsoft.Dynamics.CRM.Label"/>
   <Property Name="Description" Type="Microsoft.Dynamics.CRM.Label"/>
 </EntityType>
+<ComplexType Name="AttributeTypeDisplayName">
+  <Property Name="Value" Type="Edm.String"/>
+</ComplexType>
 <ComplexType Name="AttributeRequiredLevelManagedProperty">
   <Property Name="Value" Type="Microsoft.Dynamics.CRM.AttributeRequiredLevel"/>
   <Property Name="CanBeChanged" Type="Edm.Boolean"/>
@@ -148,12 +154,25 @@
 <EnumType Name="AttributeTypeCode">
   <Member Name="Boolean" Value="0"/>
   <Member Name="Customer" Value="1"/>
+  <Member Name="DateTime" Value="2"/>
+  <Member Name="Decimal" Value="3"/>
+  <Member Name="Double" Value="4"/>
   <Member Name="Integer" Value="5"/>
   <Member Name="Lookup" Value="6"/>
+  <Member Name="Memo" Value="7"/>
+  <Member Name="Money" Value="8"/>
   <Member Name="Owner" Value="9"/>
+  <Member Name="PartyList" Value="10"/>
   <Member Name="Picklist" Value="11"/>
+  <Member Name="State" Value="12"/>
+  <Member Name="Status" Value="13"/>
   <Member Name="String" Value="14"/>
   <Member Name="Uniqueidentifier" Value="15"/>
+  <Member Name="CalendarRules" Value="16"/>
+  <Member Name="Virtual" Value="17"/>
+  <Member Name="BigInt" Value="18"/>
+  <Member Name="ManagedProperty" Value="19"/>
+  <Member Name="EntityName" Value="20"/>
 </EnumType>
 <ComplexType Name="LocalizedLabel">
   <Property Name="Label" Type="Edm.String"/>
