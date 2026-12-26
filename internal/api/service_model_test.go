@@ -187,6 +187,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		"BooleanAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, booleanAttributeCast),
 		"BooleanOptionSetMetadata":          booleanOptionProperties(&catalog.BooleanOptionSet{}, 0),
 		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),
+		"MemoAttributeMetadata":             attributeProperties(catalog.Attribute{}, 0, memoAttributeCast),
 		"UniqueIdentifierAttributeMetadata": attributeProperties(catalog.Attribute{}, 0, guidAttributeCast),
 		"PicklistAttributeMetadata":         attributeProperties(catalog.Attribute{}, 0, picklistAttributeCast),
 		"OptionSetMetadata":                 choiceProperties(&catalog.ChoiceSet{}, 0, true),

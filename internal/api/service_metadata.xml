@@ -90,6 +90,14 @@
   <Property Name="Format" Type="Microsoft.Dynamics.CRM.StringFormat"/>
   <Property Name="FormatName" Type="Microsoft.Dynamics.CRM.StringFormatName"/>
 </EntityType>
+<EntityType Name="MemoAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
+  <Property Name="MaxLength" Type="Edm.Int32"/>
+  <Property Name="Format" Type="Microsoft.Dynamics.CRM.StringFormat"/>
+  <Property Name="FormatName" Type="Microsoft.Dynamics.CRM.MemoFormatName"/>
+</EntityType>
+<ComplexType Name="MemoFormatName">
+  <Property Name="Value" Type="Edm.String"/>
+</ComplexType>
 <ComplexType Name="StringFormatName">
   <Property Name="Value" Type="Edm.String"/>
 </ComplexType>

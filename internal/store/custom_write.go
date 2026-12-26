@@ -233,7 +233,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	out := make([]customWriteField, 0, len(changes))
 	for _, field := range fields {
 		c, ok := byName[field]
-		if !ok || c.primary || c.name == route.primary || !recordIdentifier.MatchString(c.name) || (c.kind != "String" && c.kind != "Uniqueidentifier" && c.kind != "Boolean" && c.kind != "Integer" && c.kind != "Picklist") {
+		if !ok || c.primary || c.name == route.primary || !supportedCustomColumn(c.customColumn) {
 			return nil, records.ErrInvalidUpdate
 		}
 		if !security.CanField(p, entitySet, c.name, op, c.secured) {
@@ -279,7 +279,10 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 			if !value.IsNull() && (!isText || !validCustomGUID(text)) {
 				return nil, records.ErrInvalidUpdate
 			}
-		case "String":
+		case "String", "Memo":
+			if c.kind == "Memo" && !c.physicalTypeMatches {
+				return nil, fmt.Errorf("custom Memo attribute does not match its physical PostgreSQL type")
+			}
 			if !value.IsNull() && (!isText || !utf8.ValidString(text) || strings.ContainsRune(text, 0) ||
 				(c.maxLength != nil && utf8.RuneCountInString(text) > *c.maxLength)) {
 				return nil, records.ErrInvalidUpdate

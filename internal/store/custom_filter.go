@@ -82,7 +82,7 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 		column := pgx.Identifier{c.name}.Sanitize()
 		placeholder := fmt.Sprintf("$%d", len(*args)+1)
 		if kind == records.FilterContains || kind == records.FilterStartsWith || kind == records.FilterEndsWith {
-			if match.Kind != records.StringLiteral || c.kind != "String" {
+			if match.Kind != records.StringLiteral || !isTextColumn(c) {
 				return "", records.ErrInvalidFilter
 			}
 			*args = append(*args, match.Value)
@@ -116,7 +116,7 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 				return column + " IS NOT NULL", nil
 			}
 			return column + " IS NULL", nil
-		case match.Kind == records.StringLiteral && c.kind == "String":
+		case match.Kind == records.StringLiteral && isTextColumn(c):
 			*args = append(*args, match.Value)
 			return "lower(" + column + ")" + op + "lower(" + placeholder + "::text)", nil
 		case match.Kind == records.BooleanLiteral && c.kind == "Boolean":

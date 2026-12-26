@@ -68,6 +68,7 @@ func tableProperties(t catalog.Table, language int) map[string]any {
 
 const (
 	crmTypeNamespace      = "Microsoft.Dynamics.CRM."
+	memoAttributeCast     = crmTypeNamespace + "MemoAttributeMetadata"
 	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
 	booleanAttributeCast  = crmTypeNamespace + "BooleanAttributeMetadata"
 	integerAttributeCast  = crmTypeNamespace + "IntegerAttributeMetadata"
@@ -77,7 +78,7 @@ const (
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
+	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
 }
 
 func matchesAttributeCast(cast, attributeType string) bool {
@@ -86,6 +87,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return true
 	case stringAttributeCast:
 		return attributeType == "String"
+	case memoAttributeCast:
+		return attributeType == "Memo"
 	case booleanAttributeCast:
 		return attributeType == "Boolean"
 	case integerAttributeCast:
@@ -106,7 +109,7 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 		"EntityLogicalName": a.EntityLogicalName, "AttributeTypeName": attributeTypeDisplayName(a), "IsPrimaryName": a.PrimaryName,
 		"RequiredLevel": a.RequiredLevel, "AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured, "DisplayName": labelProperty(a.DisplayName, language), "Description": labelProperty(a.Description, language)}
 	switch cast {
-	case stringAttributeCast:
+	case stringAttributeCast, memoAttributeCast:
 		row["MaxLength"] = a.StringMaxLength
 		row["Format"], row["FormatName"] = stringFormatProperties(a.StringFormatName)
 	case booleanAttributeCast:

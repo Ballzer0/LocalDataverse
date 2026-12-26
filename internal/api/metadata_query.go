@@ -176,9 +176,9 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				case "IsSecured":
 					out.secured = &flag
 				}
-			} else if m := stringFormatFilter.FindStringSubmatch(value); isAttribute && cast == stringAttributeCast && m != nil {
+			} else if m := stringFormatFilter.FindStringSubmatch(value); isAttribute && (cast == stringAttributeCast || cast == memoAttributeCast) && m != nil {
 				out.stringFormat = m[1]
-			} else if m := stringFormatNameFilter.FindStringSubmatch(value); isAttribute && cast == stringAttributeCast && m != nil {
+			} else if m := stringFormatNameFilter.FindStringSubmatch(value); isAttribute && (cast == stringAttributeCast || cast == memoAttributeCast) && m != nil {
 				out.stringFormatName = m[1]
 			} else if m := booleanDefaultFilter.FindStringSubmatch(value); isAttribute && cast == booleanAttributeCast && m != nil {
 				enabled := m[1] == "true"

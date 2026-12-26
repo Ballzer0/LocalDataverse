@@ -18,7 +18,7 @@ var _ records.ReadModel = (*Store)(nil)
 var _ records.CustomDeleter = (*Store)(nil)
 
 // Keep member classification and navigation collision rejection in sync.
-const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist')"
+const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist','Memo')"
 
 var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
@@ -91,13 +91,19 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 }
 
 // The expression expects the trusted catalog attribute alias a.
-const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','Picklist') OR EXISTS (
+const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','Picklist','Memo') OR EXISTS (
             SELECT 1 FROM catalog_record_routes r
             JOIN pg_catalog.pg_namespace n ON n.nspname='record_data'
             JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=r.relation_name
             JOIN pg_catalog.pg_attribute col ON col.attrelid=c.oid
             WHERE r.table_id=a.table_id AND col.attname=a.logical_name
-                AND col.atttypid=CASE a.attribute_type WHEN 'Boolean' THEN 'pg_catalog.bool'::regtype WHEN 'Integer' THEN 'pg_catalog.int4'::regtype WHEN 'Picklist' THEN 'pg_catalog.int4'::regtype END AND col.attnum>0 AND NOT col.attisdropped
+                AND (CASE a.attribute_type
+                    WHEN 'Memo' THEN col.atttypid IN ('pg_catalog.text'::regtype,'pg_catalog.varchar'::regtype)
+                    WHEN 'Boolean' THEN col.atttypid='pg_catalog.bool'::regtype
+                    WHEN 'Integer' THEN col.atttypid='pg_catalog.int4'::regtype
+                    WHEN 'Picklist' THEN col.atttypid='pg_catalog.int4'::regtype
+                    ELSE false
+                END) AND col.attnum>0 AND NOT col.attisdropped
         )`
 
 func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
@@ -459,8 +465,10 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 	return projected, projection, nil
 }
 
+func isTextColumn(c customColumn) bool { return c.kind == "String" || c.kind == "Memo" }
+
 func supportedCustomColumn(c customColumn) bool {
-	return recordIdentifier.MatchString(c.name) && (c.kind == "String" || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist")
+	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist")
 }
 
 func (c customColumn) validPrimary() bool {
