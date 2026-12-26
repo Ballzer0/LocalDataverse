@@ -3224,17 +3224,20 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	const targetSingleKey = "28596acc-1c8f-441f-b1e6-c90233888830"
 	const targetCompositeKey = "28596acc-1c8f-441f-b1e6-c90233888831"
 	const targetNumericKey = "28596acc-1c8f-441f-b1e6-c90233888832"
+	const targetDecimalKey = "28596acc-1c8f-441f-b1e6-c90233888833"
 	for _, q := range []string{
-		`ALTER TABLE record_data.navigation_parents ADD COLUMN integration_code text UNIQUE, ADD COLUMN integration_region text DEFAULT 'north', ADD COLUMN integration_number integer UNIQUE`,
+		`ALTER TABLE record_data.navigation_parents ADD COLUMN integration_code text UNIQUE, ADD COLUMN integration_region text DEFAULT 'north', ADD COLUMN integration_number integer UNIQUE, ADD COLUMN integration_decimal numeric(22,10) UNIQUE`,
 		`ALTER TABLE record_data.navigation_parents ADD UNIQUE(integration_region,integration_code)`,
-		`UPDATE record_data.navigation_parents SET integration_code='D''Angelo, north',integration_number=-5 WHERE id='` + originalParent + `'`,
-		`UPDATE record_data.navigation_parents SET integration_code='E#2',integration_number=7 WHERE id='` + replacementParent + `'`,
+		`UPDATE record_data.navigation_parents SET integration_code='D''Angelo, north',integration_number=-5,integration_decimal=99999999999.0000000001 WHERE id='` + originalParent + `'`,
+		`UPDATE record_data.navigation_parents SET integration_code='E#2',integration_number=7,integration_decimal=99999999999.0000000002 WHERE id='` + replacementParent + `'`,
 		`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type)
-		 SELECT gen_random_uuid(),'` + navTableID + `',col,col,typ FROM (VALUES ('integration_code','String'),('integration_region','String'),('integration_number','Integer')) v(col,typ)`,
+		 SELECT gen_random_uuid(),'` + navTableID + `',col,col,typ FROM (VALUES ('integration_code','String'),('integration_region','String'),('integration_number','Integer'),('integration_decimal','Decimal')) v(col,typ)`,
 		`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES
 		 ('` + targetSingleKey + `','` + navTableID + `','target_code','TargetCode',1),
 		 ('` + targetCompositeKey + `','` + navTableID + `','target_pair','TargetPair',2),
-		 ('` + targetNumericKey + `','` + navTableID + `','target_number','TargetNumber',3)`,
+		 ('` + targetNumericKey + `','` + navTableID + `','target_number','TargetNumber',3),
+        ('` + targetDecimalKey + `','` + navTableID + `','target_decimal','TargetDecimal',4)`,
+		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetDecimalKey + `',table_id,id,1 FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name='integration_decimal'`,
 		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetNumericKey + `',table_id,id,1 FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name='integration_number'`,
 		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetSingleKey + `',table_id,id,1 FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name='integration_code'`,
 		`INSERT INTO catalog_entity_key_attributes SELECT '` + targetCompositeKey + `',table_id,id,CASE logical_name WHEN 'integration_region' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id='` + navTableID + `' AND logical_name IN ('integration_code','integration_region')`,
@@ -3244,7 +3247,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() {
-		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey, targetNumericKey}); err != nil {
+		if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey, targetNumericKey, targetDecimalKey}); err != nil {
 			t.Error(err)
 		}
 	})
@@ -3372,6 +3375,12 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_number=-5)"), 204)
 	refValue(&originalParent)
 	request("GET", base+"navigation_parents(integration_number=-5)?$select=title", "reader", "", 200)
+	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_decimal=99999999999.0000000002)"), 204)
+	refValue(&replacementParent)
+	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_decimal=99999999999.0000000003)"), 404)
+	refValue(&replacementParent)
+	refWrite("PUT", refURL, "reader", aliasRefBody("navigation_parents(integration_decimal=99999999999.0000000001)"), 204)
+	refValue(&originalParent)
 	// The source update flag and validated physical FK are separate gates.
 	if _, err := fixtures.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=false WHERE table_id=$1`, routeTableID); err != nil {
 		t.Fatal(err)
@@ -4544,13 +4553,13 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.fixture_records DROP COLUMN integration_alias`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey, targetNumericKey}); err != nil {
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_entity_keys WHERE id=ANY($1::uuid[])`, []string{targetSingleKey, targetCompositeKey, targetNumericKey, targetDecimalKey}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('integration_code','integration_region','integration_number')`, navTableID); err != nil {
+	if _, err := fixtures.Exec(ctx, `DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('integration_code','integration_region','integration_number','integration_decimal')`, navTableID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.navigation_parents DROP COLUMN integration_code,DROP COLUMN integration_region,DROP COLUMN integration_number`); err != nil {
+	if _, err := fixtures.Exec(ctx, `ALTER TABLE record_data.navigation_parents DROP COLUMN integration_code,DROP COLUMN integration_region,DROP COLUMN integration_number,DROP COLUMN integration_decimal`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fixtures.Exec(ctx, `DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup'`, role); err != nil {

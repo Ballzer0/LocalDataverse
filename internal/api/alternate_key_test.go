@@ -5,10 +5,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 )
 
 func TestAlternateKeyPath(t *testing.T) {
+	dec := func(raw string) records.Scalar {
+		d, ok := decimal.Parse(raw)
+		if !ok {
+			t.Fatal(raw)
+		}
+		return records.DecimalValue(d)
+	}
 	for _, tt := range []struct {
 		path string
 		want records.AlternateKey
@@ -26,9 +34,12 @@ func TestAlternateKeyPath(t *testing.T) {
 		{"fixtures(code=-2147483648,region='north')", records.AlternateKey{"code": records.IntegerValue(-2147483648), "region": records.TextValue("north")}},
 		{"fixtures(code=+2147483647)", records.AlternateKey{"code": records.IntegerValue(2147483647)}},
 		{"fixtures(code=0)", records.AlternateKey{"code": records.IntegerValue(0)}},
-		{"fixtures(code=2147483648)", nil},
-		{"fixtures(code=-2147483649)", nil},
-		{"fixtures(code=1.0)", nil},
+		{"fixtures(code=2147483648)", records.AlternateKey{"code": dec("2147483648")}},
+		{"fixtures(code=-2147483649)", records.AlternateKey{"code": dec("-2147483649")}},
+		{"fixtures(code=1.0)", records.AlternateKey{"code": dec("1.0")}},
+		{"fixtures(code=99999999999.0000000001)", records.AlternateKey{"code": dec("99999999999.0000000001")}},
+		{"fixtures(code=100000000001)", nil},
+		{"fixtures(code=0.00000000001)", nil},
 		{"fixtures(code=1e2)", nil},
 		{"fixtures(code=true)", nil},
 		{"fixtures(code=1,code='1')", nil},

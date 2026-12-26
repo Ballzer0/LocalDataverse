@@ -25,15 +25,18 @@ func testCustomDecimalRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 	const second = "28596acc-1c8f-441f-b1e6-c902338889a1"
 	const third = "28596acc-1c8f-441f-b1e6-c902338889a2"
 	const fourth = "28596acc-1c8f-441f-b1e6-c902338889a3"
+	const amountKey = "28596acc-1c8f-441f-b1e6-c902338889a5"
+	const mixedKey = "28596acc-1c8f-441f-b1e6-c902338889a6"
 	const upsert = "28596acc-1c8f-441f-b1e6-c902338889a4"
 	path := func(id string) string { return collection + "(" + id + ")" }
 	first := path(firstID)
 	exec(`ALTER TABLE record_data.fixture_records ADD COLUMN amount numeric(22,10), ADD COLUMN private_amount numeric(4,2), ADD COLUMN whole integer`)
 	defer func() {
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_amount'`, role)
-		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('create','write')`, role)
-		exec(`UPDATE catalog_record_routes SET allow_create=false,allow_update=false WHERE table_id=$1`, tableID)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('create','write','delete')`, role)
+		exec(`UPDATE catalog_record_routes SET allow_create=false,allow_update=false,allow_delete=false WHERE table_id=$1`, tableID)
 		exec(`UPDATE catalog_attributes SET allow_custom_create=false,allow_custom_update=false WHERE table_id=$1 AND logical_name='title'`, tableID)
+		exec(`DELETE FROM catalog_entity_keys WHERE id IN ($1,$2)`, amountKey, mixedKey)
 		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('amount','private_amount','whole','bad_decimal')`, tableID)
 		exec(`DELETE FROM record_data.fixture_records WHERE title LIKE 'Decimal fixture %' OR id IN ($1,$2,$3,$4)`, second, third, fourth, upsert)
 		exec(`ALTER TABLE record_data.fixture_records DROP COLUMN amount,DROP COLUMN private_amount,DROP COLUMN whole,DROP COLUMN IF EXISTS bad_decimal`)
@@ -191,6 +194,53 @@ func testCustomDecimalRecords(t *testing.T, ctx context.Context, db *pgxpool.Poo
 	if raw != "0.0000000001" {
 		t.Fatalf("upsert precision: %q", raw)
 	}
+	// Exact Decimal identities, including adjacent high precision values
+	// and a mixed String/Decimal address. Never coerce a quoted text key.
+	exec(`ALTER TABLE record_data.fixture_records ADD CONSTRAINT decimal_key UNIQUE(amount), ADD UNIQUE(title,amount)`)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES ($1,$3,'decimal_key','DecimalKey',2),($2,$3,'decimal_mixed','DecimalMixed',3)`, amountKey, mixedKey, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='amount'`, amountKey, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,CASE logical_name WHEN 'title' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id=$2 AND logical_name IN ('title','amount')`, mixedKey, tableID)
+	key := func(amount string) string { return collection + "(amount=" + amount + ")" }
+	// Remove read grants on secured key candidates even for mixed addresses.
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_amount'`, role)
+	read(key("99999999999.0000000001"), "reader", json.Number("99999999999.0000000001"))
+	read(key("99999999999.0000000002"), "reader", json.Number("99999999999.0000000002"))
+	read(collection+"(title='Decimal%20fixture%20larger',amount=99999999999.0000000002)", "reader", json.Number("99999999999.0000000002"))
+	read(key("-1.2500"), "reader", json.Number("-1.25"))
+	request("GET", key("-1.25"), "unknown", "", 403, nil)
+	for _, bad := range []string{"'-1.25'", "null", "true", "1e2", "100000000001", "0.00000000001"} {
+		request("GET", key(bad), "reader", "", 400, nil)
+	}
+	request("GET", collection+"(amount=-1.25,private_amount=0)", "reader", "", 403, nil)
+	request("GET", key("99999999999.0000000003"), "reader", "", 404, nil)
+	create := http.Header{"If-None-Match": []string{"*"}}
+	stringCreate := create.Clone()
+	stringCreate.Set("Content-Type", "application/json; IEEE754Compatible=true")
+	request("PATCH", key("5.000"), "reader", `{"title":"Decimal fixture exact key","amount":5.0000000001}`, 400, create)
+	request("PATCH", key("5.000"), "reader", `{"title":"Decimal fixture exact key","amount":"5"}`, 400, create)
+	request("PATCH", key("5.000"), "reader", `{"title":"Decimal fixture exact key","amount":"5.00"}`, 204, stringCreate)
+	read(key("5"), "reader", json.Number("5"))
+	_, raw = request("GET", key("5")+"/amount/$value", "reader", "", 200, nil)
+	if raw != "5" {
+		t.Fatalf("decimal key raw %q", raw)
+	}
+	request("PATCH", key("5"), "reader", `{"title":"Decimal fixture duplicate"}`, 412, create)
+	request("PATCH", key("5"), "reader", `{"amount":6}`, 400, match)
+	request("PATCH", key("5"), "reader", `{"title":"Decimal fixture renamed"}`, 204, match)
+	request("PATCH", key("5.00"), "reader", `{"title":"Decimal fixture key upsert","amount":5}`, 204, nil)
+	request("PATCH", key("5"), "reader", `{"title":"Decimal fixture bad upsert","amount":5.01}`, 400, nil)
+	request("PATCH", key("3000000000"), "reader", `{"title":"Decimal fixture key created"}`, 204, nil)
+	read(key("3000000000.000"), "reader", json.Number("3000000000"))
+	request("PATCH", key("100000000000"), "admin", `{"title":"Decimal fixture out of bounds"}`, 400, create)
+	exec(`UPDATE catalog_record_routes SET allow_delete=true WHERE table_id=$1`, tableID)
+	request("DELETE", key("5"), "reader", "", 403, nil)
+	exec(`INSERT INTO role_grants VALUES($1,'fixture_records','delete','global')`, role)
+	request("DELETE", key("5.0"), "reader", "", 204, nil)
+	request("GET", key("5"), "reader", "", 404, nil)
+	request("DELETE", collection+"(title='Decimal%20fixture%20key%20created',amount=3000000000)", "reader", "", 204, nil)
+	// A catalog declaration alone cannot address a row.
+	exec(`ALTER TABLE record_data.fixture_records DROP CONSTRAINT decimal_key`)
+	request("GET", key("-1.25"), "admin", "", 500, nil)
 	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_amount'`, role)
 	request("GET", first+"/private_amount", "reader", "", 404, nil)
 	request("PUT", first+"/private_amount", "reader", `{"value":1.25}`, 403, nil)

@@ -5,13 +5,14 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 )
 
 // Path has already been URL-decoded by net/http. Do not decode twice.
 // Commas and parentheses inside quoted OData strings are literal data;
 // doubled apostrophes escape a single apostrophe.
-var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) *= *('(?:[^']|'')*'|[+-]?[0-9]+)(?: *,|$)`)
+var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) *= *('(?:[^']|'')*'|[+-]?[0-9]+(?:\.[0-9]+)?)(?: *,|$)`)
 
 func alternateKeyPath(path string) (string, records.AlternateKey, bool) {
 	set, rest, found := strings.Cut(path, "(")
@@ -49,11 +50,15 @@ func alternateKeyPredicate(rest string) (records.AlternateKey, bool) {
 			}
 			key[name] = records.TextValue(value)
 		} else {
-			value, err := strconv.ParseInt(literal, 10, 32)
-			if err != nil {
+			// Keep the lexical numeric kind until the catalog identifies
+			// the key member. Fractional syntax must not become Int32.
+			if value, err := strconv.ParseInt(literal, 10, 32); err == nil {
+				key[name] = records.IntegerValue(int32(value))
+			} else if value, ok := decimal.Parse(literal); ok && value.FitsDataverse() {
+				key[name] = records.DecimalValue(value)
+			} else {
 				return nil, false
 			}
-			key[name] = records.IntegerValue(int32(value))
 		}
 		rest = strings.TrimLeft(rest[len(match[0]):], " ")
 		if strings.HasSuffix(match[0], ",") && rest == "" {

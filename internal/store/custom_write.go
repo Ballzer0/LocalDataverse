@@ -484,11 +484,16 @@ func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		return "", err
 	}
 	createValues, updateValues := changes.Fields, changes.Fields
+	var resolved resolvedAlternateKey
 	if alternate != nil {
 		if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
 			return "", records.ErrForbidden
 		}
-		createValues, err = alternateCreateValues(changes.Fields, alternate)
+		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
+		if err != nil {
+			return "", err
+		}
+		createValues, err = alternateCreateValues(changes.Fields, resolved.values)
 		if err != nil {
 			return "", err
 		}
@@ -513,13 +518,6 @@ func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	references, err := prepareCustomReferences(ctx, tx, p, route, entitySet, "upsert", createFields, changes)
 	if err != nil {
 		return "", err
-	}
-	var resolved resolvedAlternateKey
-	if alternate != nil {
-		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
-		if err != nil {
-			return "", err
-		}
 	}
 	referenceFields, err := lockReferenceFields(ctx, tx, references)
 	if err != nil {
@@ -609,6 +607,7 @@ func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		delete(values, route.primary)
 	}
 	var conflictColumns []string
+	var resolved resolvedAlternateKey
 	if urlKey != "" {
 		suppliedID = &urlKey
 		conflictColumns = []string{pgx.Identifier{route.primary}.Sanitize()}
@@ -619,7 +618,11 @@ func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
 			return "", records.ErrForbidden
 		}
-		values, err = alternateCreateValues(values, alternate)
+		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
+		if err != nil {
+			return "", err
+		}
+		values, err = alternateCreateValues(values, resolved.values)
 		if err != nil {
 			return "", err
 		}
@@ -637,12 +640,7 @@ func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		return "", err
 	}
 	fields = append(fields, referenceFields...)
-	var resolved resolvedAlternateKey
 	if alternate != nil {
-		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
-		if err != nil {
-			return "", err
-		}
 		// Authorize all fields and references before probing existence.
 		if _, err = lockResolvedAlternateRecord(ctx, tx, route, resolved); err == nil {
 			return "", records.ErrRecordExists

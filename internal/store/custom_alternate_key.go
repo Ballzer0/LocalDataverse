@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/catalog"
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 	"github.com/jackc/pgx/v5"
@@ -48,6 +49,7 @@ type resolvedAlternateKey struct {
 	predicate string
 	args      []any
 	columns   []string
+	values    records.AlternateKey
 }
 
 func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
@@ -63,7 +65,8 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	for _, c := range columns {
 		byName[c.name] = c
 	}
-	var textColumns, integerColumns []string
+	out.values = maps.Clone(key)
+	var textColumns, integerColumns, decimalColumns []string
 	for name, value := range key {
 		c, ok := byName[name]
 		if !ok || !recordIdentifier.MatchString(c.name) {
@@ -87,6 +90,13 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 				return out, records.ErrInvalidAlternateKey
 			}
 			integerColumns = append(integerColumns, name)
+		case "Decimal":
+			d, ok := value.Decimal()
+			if !ok || !d.FitsDataverse() {
+				return out, records.ErrInvalidAlternateKey
+			}
+			out.values[name] = records.DecimalValue(d)
+			decimalColumns = append(decimalColumns, name)
 		default:
 			return out, records.ErrInvalidAlternateKey
 		}
@@ -130,7 +140,8 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
         WHERE n.nspname='record_data' AND c.relname=$1 AND a.attname=ANY($2::text[])
         AND a.attnum>0 AND NOT a.attisdropped
         AND ((a.attname=ANY($3::text[]) AND a.atttypid IN ('pg_catalog.text'::regtype,'pg_catalog.varchar'::regtype))
-          OR (a.attname=ANY($4::text[]) AND a.atttypid='pg_catalog.int4'::regtype))`, route.relation, matched.Attributes, textColumns, integerColumns).Scan(&valid)
+          OR (a.attname=ANY($4::text[]) AND a.atttypid='pg_catalog.int4'::regtype)
+          OR (a.attname=ANY($5::text[]) AND a.atttypid='pg_catalog.numeric'::regtype))`, route.relation, matched.Attributes, textColumns, integerColumns, decimalColumns).Scan(&valid)
 	if err != nil {
 		return out, err
 	}
@@ -139,12 +150,16 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	}
 	terms := make([]string, 0, len(matched.Attributes))
 	for _, name := range matched.Attributes {
-		value := key[name]
+		value := out.values[name]
+		parameter := value.Value()
 		cast := "::text"
 		if _, ok := value.Integer(); ok {
 			cast = "::integer"
+		} else if d, ok := parameter.(decimal.Value); ok {
+			cast = "::text::numeric"
+			parameter = d.String()
 		}
-		out.args = append(out.args, value.Value())
+		out.args = append(out.args, parameter)
 		out.columns = append(out.columns, pgx.Identifier{name}.Sanitize())
 		terms = append(terms, out.columns[len(out.columns)-1]+fmt.Sprintf("=$%d", len(out.args))+cast)
 	}
@@ -213,8 +228,17 @@ func alternateCreateValues(values map[string]records.Scalar, key records.Alterna
 		merged = make(map[string]records.Scalar, len(key))
 	}
 	for name, value := range key {
-		if existing, present := merged[name]; present && !existing.SameLiteral(value) {
-			return nil, records.ErrInvalidUpdate
+		if existing, present := merged[name]; present {
+			// Only the catalog-confirmed Decimal key admits equivalent
+			// exact integer/decimal syntax (or negotiated decimal strings).
+			if d, ok := value.Value().(decimal.Value); ok {
+				other, ok := existing.Decimal()
+				if !ok || d != other {
+					return nil, records.ErrInvalidUpdate
+				}
+			} else if !existing.SameLiteral(value) {
+				return nil, records.ErrInvalidUpdate
+			}
 		}
 		merged[name] = value
 	}
