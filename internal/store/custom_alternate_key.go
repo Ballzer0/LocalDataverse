@@ -213,7 +213,7 @@ func alternateCreateValues(values map[string]records.Scalar, key records.Alterna
 		merged = make(map[string]records.Scalar, len(key))
 	}
 	for name, value := range key {
-		if existing, present := merged[name]; present && existing != value {
+		if existing, present := merged[name]; present && !existing.SameLiteral(value) {
 			return nil, records.ErrInvalidUpdate
 		}
 		merged[name] = value

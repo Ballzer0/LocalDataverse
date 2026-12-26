@@ -1,14 +1,17 @@
 package records
 
+import "strconv"
+
 // Scalar is a structural record value. Its zero value represents explicit
 // null; absence is represented by omission from the containing field map.
 // The private tag prevents accidental primitive coercion at the store.
 type Scalar struct {
-	kind    LiteralKind
-	text    string
-	flag    bool
-	integer int32
-	bigint  int64
+	kind                  LiteralKind
+	text                  string
+	flag                  bool
+	integer               int32
+	bigint                int64
+	stringIntegerEncoding bool
 }
 
 func TextValue(value string) Scalar   { return Scalar{kind: StringLiteral, text: value} }
@@ -16,8 +19,33 @@ func BooleanValue(value bool) Scalar  { return Scalar{kind: BooleanLiteral, flag
 func IntegerValue(value int32) Scalar { return Scalar{kind: IntegerLiteral, integer: value} }
 func BigIntValue(value int64) Scalar  { return Scalar{kind: bigIntLiteral, bigint: value} }
 
-// BigInt admits both exact integer widths; Integer never admits a wide value.
+// WithStringIntegerEncoding records the negotiated input representation.
+// The catalog, not the parser, decides whether a string is text or Int64.
+// Int32 fields and strings retain their original type checks.
+func (v Scalar) WithStringIntegerEncoding() Scalar {
+	v.stringIntegerEncoding = true
+	return v
+}
+
+// SameLiteral compares the primitive tag and exact value, independent of
+// input-media formatting. Alternate-key members have already been typed
+// against their catalog definition and do not support BigInt.
+func (v Scalar) SameLiteral(other Scalar) bool {
+	v.stringIntegerEncoding, other.stringIntegerEncoding = false, false
+	return v == other
+}
+
+// BigInt admits both exact integer widths in the default representation.
+// A string-number request instead requires an exact integer string for
+// BigInt, but does not coerce strings in other kinds of fields.
 func (v Scalar) BigInt() (int64, bool) {
+	if v.stringIntegerEncoding {
+		if v.kind != StringLiteral {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(v.text, 10, 64)
+		return n, err == nil
+	}
 	if v.kind == IntegerLiteral {
 		return int64(v.integer), true
 	}

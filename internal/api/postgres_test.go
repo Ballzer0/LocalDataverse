@@ -88,7 +88,9 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 			t.Fatal(e)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
+		if len(headers.Values("Content-Type")) == 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		for k, values := range headers {
 			for _, v := range values {
 				req.Header.Add(k, v)

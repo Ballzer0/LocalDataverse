@@ -266,7 +266,7 @@ func customRecordList(rows []records.Record) []map[string]any {
 func customListPayload(w http.ResponseWriter, page records.RecordPage, targetSet, sourceSet, scope string, query customReadQuery, size int, preferred bool) map[string]any {
 	list := map[string]any{"@odata.context": "$metadata#" + targetSet, "value": customRecordList(page.Rows)}
 	if page.Count != nil {
-		list["@odata.count"] = *page.Count
+		list["@odata.count"] = int64(*page.Count)
 	}
 	if preferred {
 		w.Header().Set("Preference-Applied", "odata.maxpagesize="+strconv.Itoa(size))
@@ -688,9 +688,14 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 		return nil, false
 	}
 	typ, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || typ != "application/json" || strings.EqualFold(params["ieee754compatible"], "true") {
+	if err != nil || typ != "application/json" {
 		return nil, false
 	}
+	flag := params["ieee754compatible"]
+	if flag != "" && !strings.EqualFold(flag, "true") && !strings.EqualFold(flag, "false") {
+		return nil, false
+	}
+	stringNumbers := strings.EqualFold(flag, "true")
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil || !utf8.Valid(raw) {
 		return nil, false
@@ -743,6 +748,9 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 		// be structural properties, so store-side catalog resolution decides.
 		if !isBinding && !customProperty.MatchString(field) && !value.IsNull() {
 			return nil, false
+		}
+		if stringNumbers {
+			value = value.WithStringIntegerEncoding()
 		}
 		out[field] = value
 	}

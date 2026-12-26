@@ -57,3 +57,31 @@ func TestBigIntScalarExactness(t *testing.T) {
 		t.Fatal("text coerced into integer")
 	}
 }
+
+func TestStringIntegerEncodingResolvesAgainstType(t *testing.T) {
+	value := TextValue("9007199254740993").WithStringIntegerEncoding()
+	if got, ok := value.BigInt(); !ok || got != 9007199254740993 {
+		t.Fatal("negotiated integer string lost precision")
+	}
+	if text, ok := value.Text(); !ok || text != "9007199254740993" {
+		t.Fatal("cataloged string must retain text")
+	}
+	if !value.SameLiteral(TextValue("9007199254740993")) || value.SameLiteral(BigIntValue(9007199254740993)) {
+		t.Fatal("primitive equality must ignore format but preserve type")
+	}
+	if _, ok := value.Integer(); ok {
+		t.Fatal("negotiated Int64 string must not be an Int32")
+	}
+	numeric := IntegerValue(42).WithStringIntegerEncoding()
+	if _, ok := numeric.BigInt(); ok {
+		t.Fatal("numeric token accepted as string-encoded Int64")
+	}
+	if got, ok := numeric.Integer(); !ok || got != 42 {
+		t.Fatal("Int32 remains a numeric token")
+	}
+	for _, text := range []string{"", " 1", "1.0", "1e1", "9223372036854775808", "-9223372036854775809"} {
+		if _, ok := TextValue(text).WithStringIntegerEncoding().BigInt(); ok {
+			t.Fatalf("invalid numeric string: %q", text)
+		}
+	}
+}

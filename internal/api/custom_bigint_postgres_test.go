@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -74,7 +76,55 @@ func testCustomBigIntRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	}
 	request("GET", first+"/private_wide", "reader", "", 404, nil)
 	request("GET", path(fourth)+"/wide", "reader", "", 204, nil)
-	request("GET", first, "reader", "", 406, http.Header{"Accept": []string{"application/json; IEEE754Compatible=true"}})
+	stringAccept := http.Header{"Accept": []string{"application/json; IEEE754Compatible=true"}}
+	checkMedia := func(h http.Header) {
+		t.Helper()
+		media, params, err := mime.ParseMediaType(h.Get("Content-Type"))
+		if err != nil || media != "application/json" || params["ieee754compatible"] != "true" {
+			t.Fatalf("missing negotiated media type: %v", h)
+		}
+	}
+	h, raw = request("GET", first+"?$select=wide,narrow,private_wide,title", "reader", "", 200, stringAccept)
+	checkMedia(h)
+	if !strings.Contains(raw, `"wide":"9007199254740993"`) || !strings.Contains(raw, `"narrow":1`) ||
+		strings.Contains(raw, "private_wide") || !strings.Contains(h.Get("Vary"), "Accept") {
+		t.Fatalf("string-number projection: %s %v", raw, h)
+	}
+	for _, tc := range []struct{ id, want string }{{firstID, "9007199254740993"}, {second, "9223372036854775807"}, {third, "-9223372036854775808"}} {
+		h, raw = request("GET", path(tc.id)+"/wide", "reader", "", 200, stringAccept)
+		checkMedia(h)
+		assertJSONProperty(t, h, raw, "$metadata#fixture_records("+tc.id+")/wide", tc.want)
+	}
+	h, raw = request("GET", path(third)+"/wide/$value", "reader", "", 200, stringAccept)
+	if raw != "-9223372036854775808" || !strings.HasPrefix(h.Get("Content-Type"), "text/plain") {
+		t.Fatalf("raw value is not JSON: %q %v", raw, h)
+	}
+	h, raw = request("GET", collection+"?$select=wide,narrow&$count=true", "reader", "", 200, stringAccept, "odata.maxpagesize=1")
+	checkMedia(h)
+	var stringPage struct {
+		Count string `json:"@odata.count"`
+		Next  string `json:"@odata.nextLink"`
+		Value []map[string]any
+	}
+	if err := json.Unmarshal([]byte(raw), &stringPage); err != nil || stringPage.Count != "4" || stringPage.Next == "" || len(stringPage.Value) != 1 {
+		t.Fatalf("negotiated count/page: %s", raw)
+	}
+	h, raw = request("GET", stringPage.Next, "reader", "", 200, stringAccept, "odata.maxpagesize=1")
+	checkMedia(h)
+	if !strings.Contains(raw, `"@odata.count":"4"`) {
+		t.Fatalf("negotiated continuation: %s", raw)
+	}
+	// An independent batch gives each inner response its own representation.
+	media, body := batchBody(t, "GET "+first+"/wide HTTP/1.1\r\nAccept: application/json; IEEE754Compatible=true\r\n\r\n", batchGET(first+"/wide"))
+	h, raw = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": []string{media}})
+	parts := readBatchResults(t, 200, h, strings.NewReader(raw))
+	if len(parts) != 2 || parts[0].status != 200 || parts[1].status != 200 {
+		t.Fatalf("batch numeric modes: %+v", parts)
+	}
+	checkMedia(parts[0].header)
+	assertJSONProperty(t, parts[0].header, parts[0].body, "$metadata#fixture_records("+firstID+")/wide", "9007199254740993")
+	assertJSONProperty(t, parts[1].header, parts[1].body, "$metadata#fixture_records("+firstID+")/wide", json.Number("9007199254740993"))
+
 	for _, tc := range []struct{ filter, count string }{
 		{"wide eq 9007199254740993", "1"}, {"wide ne 9007199254740993", "3"},
 		{"wide gt 9007199254740992", "2"}, {"wide ge 9223372036854775807", "1"},
@@ -120,6 +170,17 @@ func testCustomBigIntRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 		t.Fatalf("typed Int64 bounds: %s", raw)
 	}
 	request("GET", meta+"("+bounds.MetadataId+")/"+bigIntAttributeCast, "reader", "", 200, nil)
+	h, raw = request("GET", typed+"?$select=MinValue,MaxValue", "reader", "", 200, stringAccept)
+	checkMedia(h)
+	if !strings.Contains(raw, `"MinValue":"-9007199254740993"`) || !strings.Contains(raw, `"MaxValue":"9007199254740993"`) {
+		t.Fatalf("string-number metadata bounds: %s", raw)
+	}
+	h, raw = request("GET", meta+"/"+bigIntAttributeCast+"?$select=LogicalName,MinValue,MaxValue", "reader", "", 200, stringAccept)
+	checkMedia(h)
+	if !strings.Contains(raw, `"MinValue":null`) || !strings.Contains(raw, `"MinValue":"-9007199254740993"`) {
+		t.Fatalf("collection metadata bounds: %s", raw)
+	}
+
 	request("GET", meta+"("+bounds.MetadataId+")/"+integerAttributeCast, "reader", "", 404, nil)
 	request("GET", meta+"/"+bigIntAttributeCast+"?$select=Format", "reader", "", 400, nil)
 	request("PATCH", typed, "admin", `{"MinValue":-100}`, 405, nil)
@@ -154,6 +215,40 @@ func testCustomBigIntRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	for _, body := range []string{`{"wide":9007199254740994}`, `{"wide":-9007199254740994}`, `{"wide":9223372036854775808}`, `{"wide":"1"}`, `{"wide":1.0}`, `{"wide":true}`, `{"narrow":2147483648}`} {
 		request("PATCH", first, "admin", body, 400, match)
 	}
+	stringMatch := match.Clone()
+	stringMatch.Set("Content-Type", "application/json; IEEE754Compatible=true")
+	stringBody := http.Header{"Content-Type": []string{"application/json; IEEE754Compatible=true"}}
+	for _, bad := range []string{`{"wide":42}`, `{"wide":9007199254740993}`, `{"wide":"9223372036854775808"}`, `{"wide":"1e1"}`, `{"wide":"1.2"}`, `{"wide":" 1"}`, `{"narrow":"42"}`, `{"wide":"9007199254740994"}`} {
+		request("PATCH", first, "admin", bad, 400, stringMatch)
+	}
+	request("PATCH", first, "reader", `{"wide":"-9007199254740993","private_wide":"0"}`, 403, stringMatch)
+	read(first, "reader", json.Number("9007199254740993"))
+	request("PATCH", first, "reader", `{"wide":"-9007199254740993","narrow":42,"title":"123"}`, 204, stringMatch)
+	_, raw = request("GET", first+"?$select=wide,narrow,title", "reader", "", 200, nil)
+	if !strings.Contains(raw, `"wide":-9007199254740993`) || !strings.Contains(raw, `"narrow":42`) ||
+		!strings.Contains(raw, `"title":"123"`) {
+		t.Fatalf("catalog type resolution: %s", raw)
+	}
+	// A changeset must use the same parser and roll back on a denied field.
+	change := func(body string) string {
+		return "PATCH " + first + " HTTP/1.1\r\nIf-Match: *\r\nContent-Type: application/json; IEEE754Compatible=true\r\n\r\n" + body
+	}
+	media, body = changesetBody(t, change(`{"wide":"9007199254740993"}`), change(`{"private_wide":"1"}`))
+	h, raw = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": []string{media}})
+	atomic, results := readChangesetResults(t, &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(raw))})
+	if atomic || len(results) != 1 || results[0].status != 403 {
+		t.Fatalf("denied string-number changeset: %t %+v", atomic, results)
+	}
+	read(first, "reader", json.Number("-9007199254740993"))
+	media, body = changesetBody(t, change(`{"wide":"9007199254740993"}`), change(`{"narrow":5,"title":"Route fixture"}`))
+	h, raw = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": []string{media}})
+	atomic, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(raw))})
+	if !atomic || len(results) != 2 || results[0].status != 204 || results[1].status != 204 {
+		t.Fatalf("committed string-number changeset: %t %+v", atomic, results)
+	}
+	read(first, "reader", json.Number("9007199254740993"))
+	request("PUT", first+"/wide", "reader", `{"value":"-9007199254740993"}`, 204, stringBody)
+	read(first, "reader", json.Number("-9007199254740993"))
 	request("PATCH", first, "reader", `{"wide":-9007199254740993}`, 204, match)
 	read(first, "reader", json.Number("-9007199254740993"))
 	request("PUT", first+"/wide", "reader", `{"value":42}`, 204, nil)
@@ -173,6 +268,31 @@ func testCustomBigIntRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	if raw != "9007199254740993" {
 		t.Fatalf("upsert precision: %q", raw)
 	}
+	h, _ = request("POST", collection, "reader", `{"title":"BigInt fixture string","wide":"9007199254740993","private_wide":"9223372036854775807","narrow":11}`, 204, stringBody)
+	_, raw = request("GET", h.Get("OData-EntityId")+"?$select=wide,private_wide,narrow", "reader", "", 200, stringAccept)
+	if !strings.Contains(raw, `"wide":"9007199254740993"`) || !strings.Contains(raw, `"private_wide":"9223372036854775807"`) ||
+		!strings.Contains(raw, `"narrow":11`) {
+		t.Fatalf("string-number POST: %s", raw)
+	}
+	// A request's wire mode cannot change equality of a String alternate
+	// key in the body and URL. A conflicting key still fails atomically.
+	const aliasID = "28596acc-1c8f-441f-b1e6-c90233888999"
+	exec(`ALTER TABLE record_data.fixture_records ADD CONSTRAINT bigint_wire_title UNIQUE(title)`)
+	defer func() {
+		exec(`DELETE FROM catalog_entity_keys WHERE id=$1`, aliasID)
+		exec(`ALTER TABLE record_data.fixture_records DROP CONSTRAINT bigint_wire_title`)
+	}()
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'bigint_wire_title','BigIntWireTitle',1)`, aliasID, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='title'`, aliasID, tableID)
+	alias := collection + "(title='BigInt%20fixture%20wire%20alias')"
+	createHeader := stringBody.Clone()
+	createHeader.Set("If-None-Match", "*")
+	request("PATCH", alias, "reader", `{"title":"BigInt fixture wire alias","wide":"9007199254740993"}`, 204, createHeader)
+	_, raw = request("GET", alias+"/wide/$value", "reader", "", 200, nil)
+	if raw != "9007199254740993" {
+		t.Fatalf("alternate-key wire value: %q", raw)
+	}
+	request("PATCH", collection+"(title='BigInt%20fixture%20wire%20conflict')", "reader", `{"title":"mismatch","wide":"0"}`, 400, createHeader)
 	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='private_wide'`, role)
 	request("GET", first+"/private_wide", "reader", "", 404, nil)
 	request("PUT", first+"/private_wide", "reader", `{"value":0}`, 403, nil)

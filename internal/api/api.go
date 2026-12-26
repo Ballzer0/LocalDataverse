@@ -35,7 +35,12 @@ func New(auth identity.Verifier, backend records.Backend, catalogReader catalog.
 }
 
 func jsonReply(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if _, ok := w.(stringNumberWriter); ok {
+		w.Header().Set("Content-Type", "application/json; odata.metadata=minimal; IEEE754Compatible=true; charset=utf-8")
+		data = stringNumberPayload(data)
+	} else {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
 }
@@ -107,16 +112,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !authenticated {
 		return
 	}
-	// The default OData JSON representation emits exact integer tokens.
-	// Do not silently claim the string-based IEEE754Compatible format.
-	for _, accept := range r.Header.Values("Accept") {
-		for _, item := range strings.Split(accept, ",") {
-			media, params, err := mime.ParseMediaType(strings.TrimSpace(item))
-			if err == nil && media == "application/json" && strings.EqualFold(params["ieee754compatible"], "true") {
-				problem(w, http.StatusNotAcceptable, "IEEE754Compatible=true is not implemented.")
-				return
-			}
-		}
+	w.Header().Add("Vary", "Accept")
+	if wantsStringNumbers(r.Header.Values("Accept")) {
+		w = stringNumberWriter{w}
 	}
 	path := strings.TrimPrefix(r.URL.Path, base)
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
@@ -249,7 +247,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		resp := map[string]any{"@odata.context": "$metadata#accounts", "value": rows}
 		if q.count {
-			resp["@odata.count"] = n
+			resp["@odata.count"] = int64(n)
 		}
 		jsonReply(w, 200, resp)
 		return
