@@ -79,6 +79,9 @@ type Attribute struct {
 	DecimalMinValue          *decimal.Value
 	DecimalMaxValue          *decimal.Value
 	DecimalPrecision         *int32
+	DoubleMinValue           *float64
+	DoubleMaxValue           *float64
+	DoublePrecision          *int32
 	DateTimeBehavior         *DateTimeBehavior
 	DateTimeFormat           *string
 	DateTimeMinSupported     *time.Time

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,7 +17,7 @@ const maxCustomFilterNesting = 8
 // delimiter separately. Doubled quotes represent one quote in an OData string.
 var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
 
-var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?|[0-9a-fA-F-]+)(?:$|[ )])`)
+var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
 	rest      string
@@ -159,10 +160,16 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 		parsed, err := strconv.ParseInt(value, 10, 64)
 		if err != nil {
 			d, ok := decimal.Parse(value)
-			if !ok || !strings.Contains(value, ".") {
-				return nil
+			if ok && strings.Contains(value, ".") {
+				f.Kind, f.Value = records.DecimalLiteral, d.String()
+			} else {
+				// Keep exponent and wider fractional literals separate; only Double can resolve them.
+				n, err := strconv.ParseFloat(value, 64)
+				if len(value) > 64 || err != nil || math.IsInf(n, 0) || math.IsNaN(n) || !strings.ContainsAny(value, ".eE") {
+					return nil
+				}
+				f.Kind, f.Value = records.DoubleLiteral, value
 			}
-			f.Kind, f.Value = records.DecimalLiteral, d.String()
 		} else {
 			f.Kind, f.Value = records.IntegerLiteral, strconv.FormatInt(parsed, 10)
 		}

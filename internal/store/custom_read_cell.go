@@ -6,6 +6,7 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/temporal"
 	"github.com/jackc/pgx/v5/pgtype"
+	"math"
 )
 
 // The destination is selected only from validated migration metadata, not
@@ -16,6 +17,7 @@ type customReadCell struct {
 	integer *int32
 	bigint  *int64
 	decimal *string
+	double  *float64
 	date    pgtype.Date
 	instant pgtype.Timestamptz
 	wall    pgtype.Timestamp
@@ -29,6 +31,8 @@ func (c *customReadCell) destination(kind string) any {
 		return &c.instant
 	case temporal.TimeZoneIndependent:
 		return &c.wall
+	case "Double":
+		return &c.double
 	case "Decimal":
 		return &c.decimal
 	case "Boolean":
@@ -71,6 +75,11 @@ func (c customReadCell) value() (records.Scalar, error) {
 			return records.Scalar{}, fmt.Errorf("invalid stored wall time")
 		}
 		return records.DateTimeOffsetValue(value), nil
+	case c.double != nil:
+		if math.IsNaN(*c.double) || math.IsInf(*c.double, 0) || math.Abs(*c.double) > 1e11 {
+			return records.Scalar{}, fmt.Errorf("invalid stored Double")
+		}
+		return records.DoubleValue(*c.double), nil
 	case c.decimal != nil:
 		d, ok := decimal.Parse(*c.decimal)
 		if !ok || !d.FitsDataverse() {

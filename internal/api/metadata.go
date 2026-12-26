@@ -72,6 +72,7 @@ const (
 	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
 	booleanAttributeCast  = crmTypeNamespace + "BooleanAttributeMetadata"
 	dateTimeAttributeCast = crmTypeNamespace + "DateTimeAttributeMetadata"
+	doubleAttributeCast   = crmTypeNamespace + "DoubleAttributeMetadata"
 	decimalAttributeCast  = crmTypeNamespace + "DecimalAttributeMetadata"
 	bigIntAttributeCast   = crmTypeNamespace + "BigIntAttributeMetadata"
 	integerAttributeCast  = crmTypeNamespace + "IntegerAttributeMetadata"
@@ -81,7 +82,7 @@ const (
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == decimalAttributeCast || cast == dateTimeAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
+	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == decimalAttributeCast || cast == doubleAttributeCast || cast == dateTimeAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
 }
 
 func matchesAttributeCast(cast, attributeType string) bool {
@@ -100,6 +101,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return attributeType == "BigInt"
 	case dateTimeAttributeCast:
 		return attributeType == "DateTime"
+	case doubleAttributeCast:
+		return attributeType == "Double"
 	case decimalAttributeCast:
 		return attributeType == "Decimal"
 	case guidAttributeCast:
@@ -127,6 +130,8 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 		row["DateTimeBehavior"], row["Format"] = a.DateTimeBehavior, a.DateTimeFormat
 		row["MinSupportedValue"], row["MaxSupportedValue"] = a.DateTimeMinSupported, a.DateTimeMaxSupported
 		row["CanChangeDateTimeBehavior"] = a.DateTimeCanChange
+	case doubleAttributeCast:
+		row["MinValue"], row["MaxValue"], row["Precision"] = a.DoubleMinValue, a.DoubleMaxValue, a.DoublePrecision
 	case decimalAttributeCast:
 		row["MinValue"], row["MaxValue"], row["Precision"] = a.DecimalMinValue, a.DecimalMaxValue, a.DecimalPrecision
 	case bigIntAttributeCast:

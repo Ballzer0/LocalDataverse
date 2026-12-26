@@ -43,7 +43,7 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 }
 
 func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.Attribute, error) {
-	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,t.logical_name,a.logical_name=t.primary_name,a.virtual_attribute_type_name,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,a.string_format_name,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,a.integer_format,a.boolean_default_value,
+	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,t.logical_name,a.logical_name=t.primary_name,a.virtual_attribute_type_name,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,a.string_format_name,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,a.double_min_value,a.double_max_value,a.double_precision,a.integer_format,a.boolean_default_value,
             CASE WHEN a.datetime_behavior IS NOT NULL THEN jsonb_build_object('Value',a.datetime_behavior) END,
             a.datetime_format,a.datetime_min_supported_value,a.datetime_max_supported_value,
             CASE WHEN a.datetime_can_change_value IS NOT NULL THEN jsonb_build_object(
@@ -67,7 +67,7 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 	for rows.Next() {
 		var a catalog.Attribute
 		var decMin, decMax *string
-		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.EntityLogicalName, &a.PrimaryName, &a.VirtualTypeName, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.StringFormatName, &a.IntegerMinValue, &a.IntegerMaxValue, &a.BigIntMinValue, &a.BigIntMaxValue, &decMin, &decMax, &a.DecimalPrecision, &a.IntegerFormat, &a.BooleanDefault, &a.DateTimeBehavior, &a.DateTimeFormat, &a.DateTimeMinSupported, &a.DateTimeMaxSupported, &a.DateTimeCanChange, &a.BooleanOptions, &a.RequiredLevel, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
+		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.EntityLogicalName, &a.PrimaryName, &a.VirtualTypeName, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.StringFormatName, &a.IntegerMinValue, &a.IntegerMaxValue, &a.BigIntMinValue, &a.BigIntMaxValue, &decMin, &decMax, &a.DecimalPrecision, &a.DoubleMinValue, &a.DoubleMaxValue, &a.DoublePrecision, &a.IntegerFormat, &a.BooleanDefault, &a.DateTimeBehavior, &a.DateTimeFormat, &a.DateTimeMinSupported, &a.DateTimeMaxSupported, &a.DateTimeCanChange, &a.BooleanOptions, &a.RequiredLevel, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
 			return nil, err
 		}
 		var err error

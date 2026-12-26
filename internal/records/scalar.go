@@ -15,6 +15,7 @@ type Scalar struct {
 	integer               int32
 	bigint                int64
 	decimal               decimal.Value
+	double                float64
 	stringIntegerEncoding bool
 }
 
@@ -26,6 +27,7 @@ func TextValue(value string) Scalar           { return Scalar{kind: StringLitera
 func BooleanValue(value bool) Scalar          { return Scalar{kind: BooleanLiteral, flag: value} }
 func IntegerValue(value int32) Scalar         { return Scalar{kind: IntegerLiteral, integer: value} }
 func BigIntValue(value int64) Scalar          { return Scalar{kind: bigIntLiteral, bigint: value} }
+func DoubleValue(value float64) Scalar        { return Scalar{kind: DoubleLiteral, double: value} }
 func DecimalValue(value decimal.Value) Scalar { return Scalar{kind: DecimalLiteral, decimal: value} }
 
 // WithStringIntegerEncoding records the negotiated input representation.
@@ -103,6 +105,8 @@ func (v Scalar) Value() any {
 		return v.integer
 	case bigIntLiteral:
 		return v.bigint
+	case DoubleLiteral:
+		return v.double
 	case DecimalLiteral:
 		return v.decimal
 	default:

@@ -117,6 +117,8 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 				d.Type = "Edm.Date"
 			case "UserLocal", "TimeZoneIndependent":
 				d.Type = "Edm.DateTimeOffset"
+			case "Double":
+				d.Type = "Edm.Double"
 			case "Decimal":
 				d.Type = "Edm.Decimal"
 				d.Scale = "variable"
@@ -127,7 +129,7 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			default:
 				return "", fmt.Errorf("unsupported record model property kind")
 			}
-			if prop.ReadOnly && (prop.Kind == "Boolean" || prop.Kind == "Integer" || prop.Kind == "Picklist" || prop.Kind == "Memo" || prop.Kind == "BigInt" || prop.Kind == "Decimal" || prop.Kind == "DateOnly" || prop.Kind == "UserLocal" || prop.Kind == "TimeZoneIndependent") {
+			if prop.ReadOnly && (prop.Kind == "Boolean" || prop.Kind == "Integer" || prop.Kind == "Picklist" || prop.Kind == "Memo" || prop.Kind == "BigInt" || prop.Kind == "Decimal" || prop.Kind == "Double" || prop.Kind == "DateOnly" || prop.Kind == "UserLocal" || prop.Kind == "TimeZoneIndependent") {
 				d.Annotations = []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}
 			}
 			if prop.Name == set.PrimaryKey {

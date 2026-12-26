@@ -58,6 +58,8 @@ func authorizeCustomOrder(p security.Principal, entitySet, primary string, colum
 				cast = "::text::timestamptz"
 			} else if c.kind == "TimeZoneIndependent" {
 				cast = "::text::timestamp"
+			} else if c.kind == "Double" {
+				cast = "::double precision"
 			} else if c.kind == "Decimal" {
 				cast = "::text::numeric"
 			} else if c.kind == "BigInt" {
@@ -113,13 +115,21 @@ func (o customOrder) after(ctx context.Context, tx pgx.Tx, from, where string, a
 	}
 	projections := make([]string, 0, len(terms)-1)
 	values := make([]*string, len(terms))
+	doubleValues := make([]*float64, len(terms))
 	dest := make([]any, 0, len(terms)-1)
 	for i, term := range terms {
 		if term.column == o.key {
 			continue
 		}
-		projections = append(projections, term.column+"::text")
-		dest = append(dest, &values[i])
+		// Read binary64 anchors natively, independent of the database
+		// session's text float formatting (extra_float_digits).
+		if term.cast == "::double precision" {
+			projections = append(projections, term.column)
+			dest = append(dest, &doubleValues[i])
+		} else {
+			projections = append(projections, term.column+"::text")
+			dest = append(dest, &values[i])
+		}
 	}
 	err := tx.QueryRow(ctx, "SELECT "+strings.Join(projections, ", ")+from+where+separator+o.key+"="+idParam, args...).Scan(dest...)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -138,7 +148,7 @@ func (o customOrder) after(ctx context.Context, tx pgx.Tx, from, where string, a
 			predicate = term.column + term.comparison() + idParam
 			continue
 		}
-		if values[i] == nil {
+		if values[i] == nil && doubleValues[i] == nil {
 			tied := term.column + " IS NULL AND (" + predicate + ")"
 			if term.desc {
 				predicate = tied
@@ -147,7 +157,11 @@ func (o customOrder) after(ctx context.Context, tx pgx.Tx, from, where string, a
 			}
 			continue
 		}
-		args = append(args, *values[i])
+		if doubleValues[i] != nil {
+			args = append(args, *doubleValues[i])
+		} else {
+			args = append(args, *values[i])
+		}
 		param := fmt.Sprintf("$%d", len(args)) + term.cast
 		after := term.column + term.comparison() + param
 		if term.desc {

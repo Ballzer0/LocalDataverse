@@ -1710,6 +1710,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", customRecordPath, "unknown", "", 403)
 	request("GET", base+route.LogicalCollectionName+"("+routeRowID+")", "admin", "", 404)
 	request("GET", base+"testcatalogs1("+routeRowID+")", "admin", "", 404)
+	testDoubleMetadata(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	testDateTimeMetadata(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO role_grants VALUES ($1,'fixture_records','read','basic')`, role); err != nil {
 		t.Fatal(err)
