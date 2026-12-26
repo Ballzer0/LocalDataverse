@@ -71,6 +71,7 @@ const (
 	memoAttributeCast     = crmTypeNamespace + "MemoAttributeMetadata"
 	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
 	booleanAttributeCast  = crmTypeNamespace + "BooleanAttributeMetadata"
+	dateTimeAttributeCast = crmTypeNamespace + "DateTimeAttributeMetadata"
 	decimalAttributeCast  = crmTypeNamespace + "DecimalAttributeMetadata"
 	bigIntAttributeCast   = crmTypeNamespace + "BigIntAttributeMetadata"
 	integerAttributeCast  = crmTypeNamespace + "IntegerAttributeMetadata"
@@ -80,7 +81,7 @@ const (
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == decimalAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
+	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == decimalAttributeCast || cast == dateTimeAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
 }
 
 func matchesAttributeCast(cast, attributeType string) bool {
@@ -97,6 +98,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return attributeType == "Integer"
 	case bigIntAttributeCast:
 		return attributeType == "BigInt"
+	case dateTimeAttributeCast:
+		return attributeType == "DateTime"
 	case decimalAttributeCast:
 		return attributeType == "Decimal"
 	case guidAttributeCast:
@@ -120,6 +123,10 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 		row["Format"], row["FormatName"] = stringFormatProperties(a.StringFormatName)
 	case booleanAttributeCast:
 		row["DefaultValue"] = a.BooleanDefault
+	case dateTimeAttributeCast:
+		row["DateTimeBehavior"], row["Format"] = a.DateTimeBehavior, a.DateTimeFormat
+		row["MinSupportedValue"], row["MaxSupportedValue"] = a.DateTimeMinSupported, a.DateTimeMaxSupported
+		row["CanChangeDateTimeBehavior"] = a.DateTimeCanChange
 	case decimalAttributeCast:
 		row["MinValue"], row["MaxValue"], row["Precision"] = a.DecimalMinValue, a.DecimalMaxValue, a.DecimalPrecision
 	case bigIntAttributeCast:
@@ -312,6 +319,11 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 				(query.stringFormatName != "" && modern.Value != query.stringFormatName) {
 				continue
 			}
+		}
+		if query.dateTimeBehavior != "" && (a.DateTimeBehavior == nil || a.DateTimeBehavior.Value != query.dateTimeBehavior) ||
+			query.dateTimeFormat != "" && (a.DateTimeFormat == nil || *a.DateTimeFormat != query.dateTimeFormat) ||
+			query.dateTimeCanChange != nil && (a.DateTimeCanChange == nil || a.DateTimeCanChange.Value != *query.dateTimeCanChange) {
+			continue
 		}
 		if query.booleanDefault != nil && (a.BooleanDefault == nil || *query.booleanDefault != *a.BooleanDefault) {
 			continue

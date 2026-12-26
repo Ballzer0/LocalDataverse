@@ -44,6 +44,11 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 
 func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.Attribute, error) {
 	rows, err := s.pool.Query(ctx, `SELECT a.id::text,a.logical_name,a.schema_name,a.attribute_type,t.logical_name,a.logical_name=t.primary_name,a.virtual_attribute_type_name,a.is_primary_id,a.is_secured,a.display_name,a.description,a.string_max_length,a.string_format_name,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,a.integer_format,a.boolean_default_value,
+            CASE WHEN a.datetime_behavior IS NOT NULL THEN jsonb_build_object('Value',a.datetime_behavior) END,
+            a.datetime_format,a.datetime_min_supported_value,a.datetime_max_supported_value,
+            CASE WHEN a.datetime_can_change_value IS NOT NULL THEN jsonb_build_object(
+                'Value',a.datetime_can_change_value,'CanBeChanged',a.datetime_can_change_can_be_changed,
+                'ManagedPropertyLogicalName',a.datetime_can_change_managed_property_name) END,
             (SELECT jsonb_build_object('ID',b.id,'Name',b.name,'FalseLabel',b.false_label,'TrueLabel',b.true_label)
                 FROM catalog_boolean_options b WHERE b.attribute_id=a.id),
             CASE WHEN a.required_level IS NOT NULL THEN jsonb_build_object(
@@ -62,7 +67,7 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 	for rows.Next() {
 		var a catalog.Attribute
 		var decMin, decMax *string
-		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.EntityLogicalName, &a.PrimaryName, &a.VirtualTypeName, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.StringFormatName, &a.IntegerMinValue, &a.IntegerMaxValue, &a.BigIntMinValue, &a.BigIntMaxValue, &decMin, &decMax, &a.DecimalPrecision, &a.IntegerFormat, &a.BooleanDefault, &a.BooleanOptions, &a.RequiredLevel, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
+		if err := rows.Scan(&a.ID, &a.LogicalName, &a.SchemaName, &a.Type, &a.EntityLogicalName, &a.PrimaryName, &a.VirtualTypeName, &a.PrimaryID, &a.Secured, &a.DisplayName, &a.Description, &a.StringMaxLength, &a.StringFormatName, &a.IntegerMinValue, &a.IntegerMaxValue, &a.BigIntMinValue, &a.BigIntMaxValue, &decMin, &decMax, &a.DecimalPrecision, &a.IntegerFormat, &a.BooleanDefault, &a.DateTimeBehavior, &a.DateTimeFormat, &a.DateTimeMinSupported, &a.DateTimeMaxSupported, &a.DateTimeCanChange, &a.BooleanOptions, &a.RequiredLevel, &a.LookupTargets, &a.LocalChoice, &a.GlobalChoice); err != nil {
 			return nil, err
 		}
 		var err error
@@ -73,6 +78,14 @@ func (s *Store) Attributes(ctx context.Context, tableID, key string) ([]catalog.
 		a.DecimalMaxValue, err = nullableDecimal(decMax)
 		if err != nil {
 			return nil, err
+		}
+		if a.DateTimeMinSupported != nil {
+			utc := a.DateTimeMinSupported.UTC()
+			a.DateTimeMinSupported = &utc
+		}
+		if a.DateTimeMaxSupported != nil {
+			utc := a.DateTimeMaxSupported.UTC()
+			a.DateTimeMaxSupported = &utc
 		}
 		out = append(out, a)
 	}

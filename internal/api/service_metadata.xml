@@ -117,6 +117,25 @@
   <Property Name="DefaultValue" Type="Edm.Boolean"/>
   <NavigationProperty Name="OptionSet" Type="Microsoft.Dynamics.CRM.BooleanOptionSetMetadata" ContainsTarget="true"/>
 </EntityType>
+<EntityType Name="DateTimeAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
+  <Property Name="DateTimeBehavior" Type="Microsoft.Dynamics.CRM.DateTimeBehavior"/>
+  <Property Name="Format" Type="Microsoft.Dynamics.CRM.DateTimeFormat"/>
+  <Property Name="MinSupportedValue" Type="Edm.DateTimeOffset"/>
+  <Property Name="MaxSupportedValue" Type="Edm.DateTimeOffset"/>
+  <Property Name="CanChangeDateTimeBehavior" Type="Microsoft.Dynamics.CRM.BooleanManagedProperty"/>
+</EntityType>
+<ComplexType Name="DateTimeBehavior">
+  <Property Name="Value" Type="Edm.String"/>
+</ComplexType>
+<ComplexType Name="BooleanManagedProperty">
+  <Property Name="Value" Type="Edm.Boolean"/>
+  <Property Name="CanBeChanged" Type="Edm.Boolean"/>
+  <Property Name="ManagedPropertyLogicalName" Type="Edm.String"/>
+</ComplexType>
+<EnumType Name="DateTimeFormat">
+  <Member Name="DateOnly" Value="0"/>
+  <Member Name="DateAndTime" Value="1"/>
+</EnumType>
 <EntityType Name="DecimalAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="MinValue" Type="Edm.Decimal" Scale="variable"/>
   <Property Name="MaxValue" Type="Edm.Decimal" Scale="variable"/>

@@ -13,6 +13,9 @@ var (
 	attributeTypeNameFilter = regexp.MustCompile(`^AttributeTypeName/Value +eq +'([A-Za-z]+)'$`)
 	attributeEntityFilter   = regexp.MustCompile(`^EntityLogicalName +eq +'([a-z][a-z0-9_]*)'$`)
 	attributeFlagFilter     = regexp.MustCompile(`^(IsPrimaryName|IsPrimaryId|IsSecured) +eq +(true|false)$`)
+	dateTimeBehaviorFilter  = regexp.MustCompile(`^DateTimeBehavior/Value +eq +'(UserLocal|DateOnly|TimeZoneIndependent)'$`)
+	dateTimeFormatFilter    = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.DateTimeFormat'(DateOnly|DateAndTime)'$`)
+	dateTimeCanChangeFilter = regexp.MustCompile(`^CanChangeDateTimeBehavior/Value +eq +(true|false)$`)
 	booleanDefaultFilter    = regexp.MustCompile(`^DefaultValue +eq +(true|false)$`)
 	stringFormatFilter      = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.StringFormat'(Email|Text|TextArea|Url|TickerSymbol|PhoneticGuide|VersionNumber|Phone|Json|RichText)'$`)
 	stringFormatNameFilter  = regexp.MustCompile(`^FormatName/Value +eq +'(Text|Email|TextArea|Url|TickerSymbol|VersionNumber|Phone|Json|RichText)'$`)
@@ -53,6 +56,9 @@ type metadataQuery struct {
 	requiredLevel                            string
 	stringFormat                             string
 	stringFormatName                         string
+	dateTimeBehavior                         string
+	dateTimeFormat                           string
+	dateTimeCanChange                        *bool
 	optimisticConcurrency                    *bool
 	tableExpands                             []tableExpand
 	booleanDefault                           *bool
@@ -180,6 +186,13 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				out.stringFormat = m[1]
 			} else if m := stringFormatNameFilter.FindStringSubmatch(value); isAttribute && (cast == stringAttributeCast || cast == memoAttributeCast) && m != nil {
 				out.stringFormatName = m[1]
+			} else if m := dateTimeBehaviorFilter.FindStringSubmatch(value); isAttribute && cast == dateTimeAttributeCast && m != nil {
+				out.dateTimeBehavior = m[1]
+			} else if m := dateTimeFormatFilter.FindStringSubmatch(value); isAttribute && cast == dateTimeAttributeCast && m != nil {
+				out.dateTimeFormat = m[1]
+			} else if m := dateTimeCanChangeFilter.FindStringSubmatch(value); isAttribute && cast == dateTimeAttributeCast && m != nil {
+				flag := m[1] == "true"
+				out.dateTimeCanChange = &flag
 			} else if m := booleanDefaultFilter.FindStringSubmatch(value); isAttribute && cast == booleanAttributeCast && m != nil {
 				enabled := m[1] == "true"
 				out.booleanDefault = &enabled

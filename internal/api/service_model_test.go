@@ -142,6 +142,44 @@ func TestMetadataServiceModel(t *testing.T) {
 	if len(stringFormats) != 0 {
 		t.Fatalf("missing StringFormat members: %v", stringFormats)
 	}
+	dateFormats := map[string]int{"DateOnly": 0, "DateAndTime": 1}
+	for _, enum := range doc.Schema.Enums {
+		if enum.Name != "DateTimeFormat" {
+			continue
+		}
+		for _, member := range enum.Members {
+			if n, ok := dateFormats[member.Name]; !ok || n != member.Value {
+				t.Fatalf("invalid datetime format: %#v", member)
+			}
+			delete(dateFormats, member.Name)
+		}
+	}
+	if len(dateFormats) != 0 {
+		t.Fatalf("missing datetime format: %#v", dateFormats)
+	}
+	dateTypes := map[string]map[string]string{
+		"DateTimeBehavior":       {"Value": "Edm.String"},
+		"BooleanManagedProperty": {"Value": "Edm.Boolean", "CanBeChanged": "Edm.Boolean", "ManagedPropertyLogicalName": "Edm.String"},
+	}
+	for _, typ := range doc.Schema.ComplexTypes {
+		want, ok := dateTypes[typ.Name]
+		if !ok {
+			continue
+		}
+		for _, field := range typ.Properties {
+			if want[field.Name] != field.Type {
+				t.Fatalf("invalid datetime complex property: %#v", field)
+			}
+			delete(want, field.Name)
+		}
+		if len(want) != 0 {
+			t.Fatalf("missing datetime complex property: %#v", want)
+		}
+		delete(dateTypes, typ.Name)
+	}
+	if len(dateTypes) != 0 {
+		t.Fatalf("missing datetime complex type: %#v", dateTypes)
+	}
 	var formatNameOK bool
 	for _, typ := range doc.Schema.ComplexTypes {
 		if typ.Name == "StringFormatName" {
@@ -185,6 +223,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, 0, ""),
 		"IntegerAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, integerAttributeCast),
 		"BigIntAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, bigIntAttributeCast),
+		"DateTimeAttributeMetadata":         attributeProperties(catalog.Attribute{}, 0, dateTimeAttributeCast),
 		"DecimalAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, decimalAttributeCast),
 		"BooleanAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, booleanAttributeCast),
 		"BooleanOptionSetMetadata":          booleanOptionProperties(&catalog.BooleanOptionSet{}, 0),
@@ -242,6 +281,18 @@ func TestMetadataServiceModel(t *testing.T) {
 			}
 			if len(want) != 0 {
 				t.Fatalf("missing String metadata properties: %v", want)
+			}
+		}
+		if typ.Name == "DateTimeAttributeMetadata" {
+			want := map[string]string{"DateTimeBehavior": crmTypeNamespace + "DateTimeBehavior", "Format": crmTypeNamespace + "DateTimeFormat", "CanChangeDateTimeBehavior": crmTypeNamespace + "BooleanManagedProperty", "MinSupportedValue": "Edm.DateTimeOffset", "MaxSupportedValue": "Edm.DateTimeOffset"}
+			for _, field := range typ.Properties {
+				if want[field.Name] != field.Type {
+					t.Fatalf("invalid datetime metadata: %#v", field)
+				}
+				delete(want, field.Name)
+			}
+			if len(want) != 0 {
+				t.Fatalf("missing datetime metadata properties: %#v", want)
 			}
 		}
 		if typ.Name == "IntegerAttributeMetadata" {

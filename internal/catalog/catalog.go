@@ -4,6 +4,7 @@ package catalog
 import (
 	"context"
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
+	"time"
 )
 
 // LocalizedLabel is a versioned translation, keyed by the Dataverse LCID.
@@ -52,6 +53,16 @@ type RequiredLevel struct {
 	ManagedPropertyLogicalName string
 }
 
+// BooleanManagedProperty preserves source solution metadata. It does not
+// authorize schema changes through the emulator.
+type BooleanManagedProperty struct {
+	Value                      bool
+	CanBeChanged               bool
+	ManagedPropertyLogicalName string
+}
+
+type DateTimeBehavior struct{ Value string }
+
 type Attribute struct {
 	EntityLogicalName        string
 	PrimaryName              bool
@@ -68,6 +79,11 @@ type Attribute struct {
 	DecimalMinValue          *decimal.Value
 	DecimalMaxValue          *decimal.Value
 	DecimalPrecision         *int32
+	DateTimeBehavior         *DateTimeBehavior
+	DateTimeFormat           *string
+	DateTimeMinSupported     *time.Time
+	DateTimeMaxSupported     *time.Time
+	DateTimeCanChange        *BooleanManagedProperty
 	BigIntMinValue           *int64
 	BigIntMaxValue           *int64
 	IntegerMinValue          *int32
