@@ -9,6 +9,7 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/Ballzer0/LocalDataverse/internal/temporal"
 )
 
 func compileCustomFilter(p security.Principal, entitySet string, columns []customColumn, root *records.FilterExpression) (string, []any, error) {
@@ -100,7 +101,7 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 		}
 		switch kind {
 		case records.FilterGreaterThan, records.FilterGreaterOrEqual, records.FilterLessThan, records.FilterLessOrEqual:
-			return numericRangeSQL(c, match, kind, column, placeholder, args)
+			return comparableRangeSQL(c, match, kind, column, placeholder, args)
 		case records.FilterEqual, records.FilterNotEqual:
 		default:
 			return "", records.ErrInvalidFilter
@@ -120,6 +121,13 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 		case match.Kind == records.StringLiteral && isTextColumn(c):
 			*args = append(*args, match.Value)
 			return "lower(" + column + ")" + op + "lower(" + placeholder + "::text)", nil
+		case isTemporalColumn(c):
+			value, cast, ok := temporalOperand(c, match)
+			if !ok {
+				return "", records.ErrInvalidFilter
+			}
+			*args = append(*args, value)
+			return column + op + placeholder + cast, nil
 		case match.Kind == records.BooleanLiteral && c.kind == "Boolean":
 			if match.Value != "true" && match.Value != "false" {
 				return "", records.ErrInvalidFilter
@@ -156,12 +164,12 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 	return "", records.ErrInvalidFilter
 }
 
-// numericRangeSQL implements the OData 4.0 relational truth table for the
-// supported numeric property types. A null compared to a numeric literal is
+// comparableRangeSQL implements the OData 4.0 relational truth table for the
+// supported numeric and temporal property types. A null compared to a non-null literal is
 // false, not SQL unknown; inclusive comparisons to null match only null.
 // This distinction is observable under logical negation.
-func numericRangeSQL(c customColumn, match records.ComparisonFilter, kind records.FilterOperator, column, placeholder string, args *[]any) (string, error) {
-	if c.kind != "Integer" && c.kind != "Picklist" && c.kind != "BigInt" && c.kind != "Decimal" {
+func comparableRangeSQL(c customColumn, match records.ComparisonFilter, kind records.FilterOperator, column, placeholder string, args *[]any) (string, error) {
+	if c.kind != "Integer" && c.kind != "Picklist" && c.kind != "BigInt" && c.kind != "Decimal" && !isTemporalColumn(c) {
 		return "", records.ErrInvalidFilter
 	}
 	var op string
@@ -182,6 +190,14 @@ func numericRangeSQL(c customColumn, match records.ComparisonFilter, kind record
 			return column + " IS NULL", nil
 		}
 		return "FALSE", nil
+	}
+	if isTemporalColumn(c) {
+		value, cast, ok := temporalOperand(c, match)
+		if !ok {
+			return "", records.ErrInvalidFilter
+		}
+		*args = append(*args, value)
+		return "(" + column + " IS NOT NULL AND " + column + op + placeholder + cast + ")", nil
 	}
 	if c.kind == "Decimal" {
 		if match.Kind != records.IntegerLiteral && match.Kind != records.DecimalLiteral {
@@ -211,4 +227,30 @@ func numericRangeSQL(c customColumn, match records.ComparisonFilter, kind record
 	}
 	*args = append(*args, int32(parsed))
 	return "(" + column + " IS NOT NULL AND " + column + op + placeholder + "::integer)", nil
+}
+
+// Cast is chosen from validated catalog behavior, never the wire value.
+func temporalOperand(c customColumn, match records.ComparisonFilter) (string, string, bool) {
+	cast := ""
+	switch c.kind {
+	case temporal.DateOnly:
+		if match.Kind != records.DateLiteral {
+			return "", "", false
+		}
+		cast = "::text::date"
+	case temporal.UserLocal:
+		if match.Kind != records.DateTimeOffsetLiteral {
+			return "", "", false
+		}
+		cast = "::text::timestamptz"
+	case temporal.TimeZoneIndependent:
+		if match.Kind != records.DateTimeOffsetLiteral {
+			return "", "", false
+		}
+		cast = "::text::timestamp"
+	default:
+		return "", "", false
+	}
+	value, ok := temporal.Predicate(c.kind, match.Value)
+	return value, cast, ok
 }

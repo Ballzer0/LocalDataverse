@@ -52,6 +52,12 @@ func authorizeCustomOrder(p security.Principal, entitySet, primary string, colum
 			} else if c.kind == "Boolean" {
 				// Cursor anchors are read as text; explicitly bind text before converting.
 				cast = "::text::boolean"
+			} else if c.kind == "DateOnly" {
+				cast = "::text::date"
+			} else if c.kind == "UserLocal" {
+				cast = "::text::timestamptz"
+			} else if c.kind == "TimeZoneIndependent" {
+				cast = "::text::timestamp"
 			} else if c.kind == "Decimal" {
 				cast = "::text::numeric"
 			} else if c.kind == "BigInt" {

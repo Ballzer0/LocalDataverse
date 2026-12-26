@@ -11,6 +11,7 @@ import (
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/Ballzer0/LocalDataverse/internal/temporal"
 )
 
 var _ records.CustomReader = (*Store)(nil)
@@ -18,7 +19,7 @@ var _ records.ReadModel = (*Store)(nil)
 var _ records.CustomDeleter = (*Store)(nil)
 
 // Keep member classification and navigation collision rejection in sync.
-const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist','Memo','BigInt','Decimal')"
+const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist','Memo','BigInt','Decimal','DateTime')"
 
 var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
@@ -91,7 +92,7 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 }
 
 // The expression expects the trusted catalog attribute alias a.
-const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','Picklist','Memo','BigInt','Decimal') OR EXISTS (
+const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','Picklist','Memo','BigInt','Decimal','DateTime') OR (a.attribute_type='DateTime' AND a.datetime_behavior IS NULL) OR EXISTS (
             SELECT 1 FROM catalog_record_routes r
             JOIN pg_catalog.pg_namespace n ON n.nspname='record_data'
             JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=r.relation_name
@@ -100,6 +101,11 @@ const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','P
                 AND (CASE a.attribute_type
                     WHEN 'Memo' THEN col.atttypid IN ('pg_catalog.text'::regtype,'pg_catalog.varchar'::regtype)
                     WHEN 'Boolean' THEN col.atttypid='pg_catalog.bool'::regtype
+                    WHEN 'DateTime' THEN CASE a.datetime_behavior
+                        WHEN 'DateOnly' THEN col.atttypid='pg_catalog.date'::regtype
+                        WHEN 'UserLocal' THEN col.atttypid='pg_catalog.timestamptz'::regtype
+                        WHEN 'TimeZoneIndependent' THEN col.atttypid='pg_catalog.timestamp'::regtype
+                        ELSE false END
                     WHEN 'Decimal' THEN col.atttypid='pg_catalog.numeric'::regtype
                     WHEN 'BigInt' THEN col.atttypid='pg_catalog.int8'::regtype
                     WHEN 'Integer' THEN col.atttypid='pg_catalog.int4'::regtype
@@ -109,7 +115,7 @@ const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','P
         )`
 
 func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,
         `+scalarPhysicalColumnSQL+`, a.attribute_type <> 'Picklist' OR `+choiceDefinitionSQL+` IS NOT NULL
         FROM catalog_attributes a WHERE a.table_id=$1::uuid ORDER BY a.logical_name`, tableID)
 	if err != nil {
@@ -454,7 +460,7 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 		if security.CanField(p, entitySet, c.name, "read", c.secured) {
 			projected = append(projected, c)
 			expr := pgx.Identifier{c.name}.Sanitize()
-			if c.kind != "Boolean" && c.kind != "Integer" && c.kind != "Picklist" && c.kind != "BigInt" {
+			if c.kind != "Boolean" && c.kind != "Integer" && c.kind != "Picklist" && c.kind != "BigInt" && !isTemporalColumn(c) {
 				expr += "::text"
 			}
 			projection = append(projection, expr)
@@ -473,8 +479,12 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 
 func isTextColumn(c customColumn) bool { return c.kind == "String" || c.kind == "Memo" }
 
+func isTemporalColumn(c customColumn) bool {
+	return c.kind == temporal.DateOnly || c.kind == temporal.UserLocal || c.kind == temporal.TimeZoneIndependent
+}
+
 func supportedCustomColumn(c customColumn) bool {
-	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist" || c.kind == "BigInt" || c.kind == "Decimal")
+	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist" || c.kind == "BigInt" || c.kind == "Decimal" || isTemporalColumn(c))
 }
 
 func (c customColumn) validPrimary() bool {
@@ -488,7 +498,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 	}
 	defer tx.Rollback(ctx)
 	rows, err := tx.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,r.allow_update,r.allow_create,
-		COALESCE(a.logical_name,''),COALESCE(a.attribute_type,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
+		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
         COALESCE((r.allow_create AND a.allow_custom_create) OR (r.allow_update AND a.allow_custom_update),false)
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id

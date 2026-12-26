@@ -94,6 +94,8 @@ const (
 	BooleanLiteral
 	IntegerLiteral
 	DecimalLiteral
+	DateLiteral
+	DateTimeOffsetLiteral
 	bigIntLiteral // Scalar tag; filter operands are resolved against the catalog.
 )
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/temporal"
 )
 
 const maxCustomFilterNesting = 8
@@ -15,7 +16,7 @@ const maxCustomFilterNesting = 8
 // delimiter separately. Doubled quotes represent one quote in an OData string.
 var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
 
-var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[+-]?[0-9]+(?:\.[0-9]+)?|[0-9a-fA-F-]+)(?:$|[ )])`)
+var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
 	rest      string
@@ -146,6 +147,10 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 		f.Kind, f.Value = records.BooleanLiteral, value
 	case value == "null":
 		f.Kind = records.NullLiteral
+	case validDateLiteral(value):
+		f.Kind, f.Value = records.DateLiteral, value
+	case validDateTimeLiteral(value):
+		f.Kind, f.Value = records.DateTimeOffsetLiteral, value
 	case guid.MatchString(value):
 		f.Kind, f.Value = records.GUIDLiteral, strings.ToLower(value)
 	case strings.HasPrefix(value, "'") && !strings.ContainsRune(value, 0):
@@ -166,3 +171,6 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 	p.terms++
 	return &records.FilterExpression{Op: op, Comparison: f}
 }
+
+func validDateLiteral(value string) bool     { _, ok := temporal.ParseDate(value); return ok }
+func validDateTimeLiteral(value string) bool { _, ok := temporal.ParseOffset(value); return ok }

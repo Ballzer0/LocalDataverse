@@ -18,6 +18,10 @@ type Scalar struct {
 	stringIntegerEncoding bool
 }
 
+func DateValue(value string) Scalar { return Scalar{kind: DateLiteral, text: value} }
+func DateTimeOffsetValue(value string) Scalar {
+	return Scalar{kind: DateTimeOffsetLiteral, text: value}
+}
 func TextValue(value string) Scalar           { return Scalar{kind: StringLiteral, text: value} }
 func BooleanValue(value bool) Scalar          { return Scalar{kind: BooleanLiteral, flag: value} }
 func IntegerValue(value int32) Scalar         { return Scalar{kind: IntegerLiteral, integer: value} }
@@ -85,7 +89,7 @@ func (v Scalar) Boolean() (bool, bool)  { return v.flag, v.kind == BooleanLitera
 // Value returns the native value for JSON projection or validated parameter binding.
 func (v Scalar) Value() any {
 	switch v.kind {
-	case StringLiteral:
+	case StringLiteral, DateLiteral, DateTimeOffsetLiteral:
 		return v.text
 	case BooleanLiteral:
 		return v.flag
