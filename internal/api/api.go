@@ -107,6 +107,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !authenticated {
 		return
 	}
+	// The default OData JSON representation emits exact integer tokens.
+	// Do not silently claim the string-based IEEE754Compatible format.
+	for _, accept := range r.Header.Values("Accept") {
+		for _, item := range strings.Split(accept, ",") {
+			media, params, err := mime.ParseMediaType(strings.TrimSpace(item))
+			if err == nil && media == "application/json" && strings.EqualFold(params["ieee754compatible"], "true") {
+				problem(w, http.StatusNotAcceptable, "IEEE754Compatible=true is not implemented.")
+				return
+			}
+		}
+	}
 	path := strings.TrimPrefix(r.URL.Path, base)
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
 		if len(r.Header.Values(k)) > 0 {

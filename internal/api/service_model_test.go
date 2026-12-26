@@ -184,6 +184,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		"EntityMetadata":                    tableProperties(catalog.Table{}, 0),
 		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, 0, ""),
 		"IntegerAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, integerAttributeCast),
+		"BigIntAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, bigIntAttributeCast),
 		"BooleanAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, booleanAttributeCast),
 		"BooleanOptionSetMetadata":          booleanOptionProperties(&catalog.BooleanOptionSet{}, 0),
 		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, stringAttributeCast),

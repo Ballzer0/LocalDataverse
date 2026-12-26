@@ -150,7 +150,7 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 	case strings.HasPrefix(value, "'") && !strings.ContainsRune(value, 0):
 		f.Kind, f.Value = records.StringLiteral, strings.ReplaceAll(value[1:len(value)-1], "''", "'")
 	default:
-		parsed, err := strconv.ParseInt(value, 10, 32)
+		parsed, err := strconv.ParseInt(value, 10, 64)
 		if err != nil {
 			return nil
 		}

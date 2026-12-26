@@ -38,3 +38,22 @@ func TestScalarNativeRepresentation(t *testing.T) {
 		}
 	}
 }
+
+func TestBigIntScalarExactness(t *testing.T) {
+	for _, want := range []int64{-9223372036854775808, -2147483649, 0, 2147483648, 9007199254740993, 9223372036854775807} {
+		scalar := BigIntValue(want)
+		got, ok := scalar.BigInt()
+		if !ok || got != want || scalar.Value() != want {
+			t.Fatalf("lost Int64 precision: %v", scalar)
+		}
+		if _, ok := scalar.Integer(); ok {
+			t.Fatal("BigInt tag coerced to Int32")
+		}
+	}
+	if got, ok := IntegerValue(-42).BigInt(); !ok || got != -42 {
+		t.Fatal("Int32 must widen exactly")
+	}
+	if _, ok := TextValue("42").BigInt(); ok {
+		t.Fatal("text coerced into integer")
+	}
+}

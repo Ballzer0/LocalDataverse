@@ -117,6 +117,10 @@
   <Property Name="DefaultValue" Type="Edm.Boolean"/>
   <NavigationProperty Name="OptionSet" Type="Microsoft.Dynamics.CRM.BooleanOptionSetMetadata" ContainsTarget="true"/>
 </EntityType>
+<EntityType Name="BigIntAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
+  <Property Name="MinValue" Type="Edm.Int64"/>
+  <Property Name="MaxValue" Type="Edm.Int64"/>
+</EntityType>
 <EntityType Name="IntegerAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="MinValue" Type="Edm.Int32"/>
   <Property Name="MaxValue" Type="Edm.Int32"/>

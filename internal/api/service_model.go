@@ -112,12 +112,14 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 				d.Type = "Edm.Guid"
 			case "Boolean":
 				d.Type = "Edm.Boolean"
+			case "BigInt":
+				d.Type = "Edm.Int64"
 			case "Integer", "Picklist":
 				d.Type = "Edm.Int32"
 			default:
 				return "", fmt.Errorf("unsupported record model property kind")
 			}
-			if prop.ReadOnly && (prop.Kind == "Boolean" || prop.Kind == "Integer" || prop.Kind == "Picklist" || prop.Kind == "Memo") {
+			if prop.ReadOnly && (prop.Kind == "Boolean" || prop.Kind == "Integer" || prop.Kind == "Picklist" || prop.Kind == "Memo" || prop.Kind == "BigInt") {
 				d.Annotations = []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}
 			}
 			if prop.Name == set.PrimaryKey {

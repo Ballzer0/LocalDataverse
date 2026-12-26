@@ -18,7 +18,7 @@ var _ records.ReadModel = (*Store)(nil)
 var _ records.CustomDeleter = (*Store)(nil)
 
 // Keep member classification and navigation collision rejection in sync.
-const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist','Memo')"
+const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist','Memo','BigInt')"
 
 var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
@@ -91,7 +91,7 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 }
 
 // The expression expects the trusted catalog attribute alias a.
-const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','Picklist','Memo') OR EXISTS (
+const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','Picklist','Memo','BigInt') OR EXISTS (
             SELECT 1 FROM catalog_record_routes r
             JOIN pg_catalog.pg_namespace n ON n.nspname='record_data'
             JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=r.relation_name
@@ -100,6 +100,7 @@ const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','P
                 AND (CASE a.attribute_type
                     WHEN 'Memo' THEN col.atttypid IN ('pg_catalog.text'::regtype,'pg_catalog.varchar'::regtype)
                     WHEN 'Boolean' THEN col.atttypid='pg_catalog.bool'::regtype
+                    WHEN 'BigInt' THEN col.atttypid='pg_catalog.int8'::regtype
                     WHEN 'Integer' THEN col.atttypid='pg_catalog.int4'::regtype
                     WHEN 'Picklist' THEN col.atttypid='pg_catalog.int4'::regtype
                     ELSE false
@@ -448,7 +449,7 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 		if security.CanField(p, entitySet, c.name, "read", c.secured) {
 			projected = append(projected, c)
 			expr := pgx.Identifier{c.name}.Sanitize()
-			if c.kind != "Boolean" && c.kind != "Integer" && c.kind != "Picklist" {
+			if c.kind != "Boolean" && c.kind != "Integer" && c.kind != "Picklist" && c.kind != "BigInt" {
 				expr += "::text"
 			}
 			projection = append(projection, expr)
@@ -468,7 +469,7 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 func isTextColumn(c customColumn) bool { return c.kind == "String" || c.kind == "Memo" }
 
 func supportedCustomColumn(c customColumn) bool {
-	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist")
+	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist" || c.kind == "BigInt")
 }
 
 func (c customColumn) validPrimary() bool {

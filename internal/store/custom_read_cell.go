@@ -8,12 +8,15 @@ type customReadCell struct {
 	text    *string
 	flag    *bool
 	integer *int32
+	bigint  *int64
 }
 
 func (c *customReadCell) destination(kind string) any {
 	switch kind {
 	case "Boolean":
 		return &c.flag
+	case "BigInt":
+		return &c.bigint
 	case "Integer", "Picklist":
 		return &c.integer
 	default:
@@ -25,6 +28,8 @@ func (c customReadCell) value() records.Scalar {
 	switch {
 	case c.flag != nil:
 		return records.BooleanValue(*c.flag)
+	case c.bigint != nil:
+		return records.BigIntValue(*c.bigint)
 	case c.integer != nil:
 		return records.IntegerValue(*c.integer)
 	case c.text != nil:

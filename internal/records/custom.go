@@ -93,6 +93,7 @@ const (
 	NullLiteral
 	BooleanLiteral
 	IntegerLiteral
+	bigIntLiteral // Scalar tag; filter operands are resolved against the catalog.
 )
 
 type ComparisonFilter struct {

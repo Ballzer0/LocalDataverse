@@ -71,6 +71,7 @@ const (
 	memoAttributeCast     = crmTypeNamespace + "MemoAttributeMetadata"
 	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
 	booleanAttributeCast  = crmTypeNamespace + "BooleanAttributeMetadata"
+	bigIntAttributeCast   = crmTypeNamespace + "BigIntAttributeMetadata"
 	integerAttributeCast  = crmTypeNamespace + "IntegerAttributeMetadata"
 	guidAttributeCast     = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
 	lookupAttributeCast   = crmTypeNamespace + "LookupAttributeMetadata"
@@ -78,7 +79,7 @@ const (
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
+	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
 }
 
 func matchesAttributeCast(cast, attributeType string) bool {
@@ -93,6 +94,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return attributeType == "Boolean"
 	case integerAttributeCast:
 		return attributeType == "Integer"
+	case bigIntAttributeCast:
+		return attributeType == "BigInt"
 	case guidAttributeCast:
 		return attributeType == "Uniqueidentifier"
 	case picklistAttributeCast:
@@ -114,6 +117,8 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 		row["Format"], row["FormatName"] = stringFormatProperties(a.StringFormatName)
 	case booleanAttributeCast:
 		row["DefaultValue"] = a.BooleanDefault
+	case bigIntAttributeCast:
+		row["MinValue"], row["MaxValue"] = a.BigIntMinValue, a.BigIntMaxValue
 	case integerAttributeCast:
 		row["MinValue"], row["MaxValue"], row["Format"] = a.IntegerMinValue, a.IntegerMaxValue, a.IntegerFormat
 	case lookupAttributeCast:

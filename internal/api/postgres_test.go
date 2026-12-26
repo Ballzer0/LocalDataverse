@@ -1739,6 +1739,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	testCustomIntegerRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	testCustomChoiceRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	testCustomMemoRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
+	testCustomBigIntRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	_, raw = request("GET", customCollection+"?$top=0", "reader", "", 200)
 	if !strings.Contains(raw, `"value":[]`) {
 		t.Fatalf("expected empty result: %s", raw)

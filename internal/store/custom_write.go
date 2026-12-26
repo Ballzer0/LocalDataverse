@@ -209,18 +209,19 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		customColumn
 		maxLength           *int
 		minValue, maxValue  *int32
+		bigMin, bigMax      *int64
 		physicalTypeMatches bool
 		choiceID            *string
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,a.attribute_type,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
 	if err != nil {
 		return nil, err
 	}
 	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c writableColumn, e error) {
-		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.physicalTypeMatches, &c.choiceID)
+		e = row.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.maxLength, &c.minValue, &c.maxValue, &c.bigMin, &c.bigMax, &c.physicalTypeMatches, &c.choiceID)
 		return
 	})
 	if err != nil {
@@ -243,6 +244,19 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		cast := "::text"
 		text, isText := value.Text()
 		switch c.kind {
+		case "BigInt":
+			if !c.physicalTypeMatches {
+				return nil, fmt.Errorf("custom BigInt attribute does not match its physical PostgreSQL type")
+			}
+			n, isBigInt := value.BigInt()
+			if !value.IsNull() {
+				if !isBigInt || (c.bigMin != nil && n < *c.bigMin) || (c.bigMax != nil && n > *c.bigMax) {
+					return nil, records.ErrInvalidUpdate
+				}
+				// Bind an int64 even when the body fits in Int32.
+				value = records.BigIntValue(n)
+			}
+			cast = "::bigint"
 		case "Integer", "Picklist":
 			if !c.physicalTypeMatches {
 				return nil, fmt.Errorf("custom scalar attribute does not match its physical PostgreSQL type")

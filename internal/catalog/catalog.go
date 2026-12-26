@@ -62,6 +62,8 @@ type Attribute struct {
 	RequiredLevel            *RequiredLevel
 	StringMaxLength          *int32
 	StringFormatName         *string
+	BigIntMinValue           *int64
+	BigIntMaxValue           *int64
 	IntegerMinValue          *int32
 	IntegerMaxValue          *int32
 	IntegerFormat            *string

@@ -687,8 +687,8 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 	if len(r.Header.Values("Content-Type")) != 1 {
 		return nil, false
 	}
-	typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || typ != "application/json" {
+	typ, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || typ != "application/json" || strings.EqualFold(params["ieee754compatible"], "true") {
 		return nil, false
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
@@ -727,11 +727,15 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 		case bool:
 			value = records.BooleanValue(v)
 		case json.Number:
-			parsed, err := strconv.ParseInt(string(v), 10, 32)
+			parsed, err := strconv.ParseInt(string(v), 10, 64)
 			if err != nil {
 				return nil, false
 			}
-			value = records.IntegerValue(int32(parsed))
+			if parsed >= -2147483648 && parsed <= 2147483647 {
+				value = records.IntegerValue(int32(parsed))
+			} else {
+				value = records.BigIntValue(parsed)
+			}
 		default:
 			return nil, false
 		}

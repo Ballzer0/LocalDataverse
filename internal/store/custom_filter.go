@@ -125,6 +125,13 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 			}
 			*args = append(*args, match.Value == "true")
 			return column + op + placeholder + "::boolean", nil
+		case match.Kind == records.IntegerLiteral && c.kind == "BigInt":
+			parsed, err := strconv.ParseInt(match.Value, 10, 64)
+			if err != nil {
+				return "", records.ErrInvalidFilter
+			}
+			*args = append(*args, parsed)
+			return column + op + placeholder + "::bigint", nil
 		case match.Kind == records.IntegerLiteral && (c.kind == "Integer" || c.kind == "Picklist"):
 			parsed, err := strconv.ParseInt(match.Value, 10, 32)
 			if err != nil {
@@ -142,11 +149,11 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 }
 
 // numericRangeSQL implements the OData 4.0 relational truth table for the
-// supported Int32 property types. A null compared to a numeric literal is
+// supported integral property types. A null compared to a numeric literal is
 // false, not SQL unknown; inclusive comparisons to null match only null.
 // This distinction is observable under logical negation.
 func numericRangeSQL(c customColumn, match records.ComparisonFilter, kind records.FilterOperator, column, placeholder string, args *[]any) (string, error) {
-	if c.kind != "Integer" && c.kind != "Picklist" {
+	if c.kind != "Integer" && c.kind != "Picklist" && c.kind != "BigInt" {
 		return "", records.ErrInvalidFilter
 	}
 	var op string
@@ -170,6 +177,14 @@ func numericRangeSQL(c customColumn, match records.ComparisonFilter, kind record
 	}
 	if match.Kind != records.IntegerLiteral {
 		return "", records.ErrInvalidFilter
+	}
+	if c.kind == "BigInt" {
+		parsed, err := strconv.ParseInt(match.Value, 10, 64)
+		if err != nil {
+			return "", records.ErrInvalidFilter
+		}
+		*args = append(*args, parsed)
+		return "(" + column + " IS NOT NULL AND " + column + op + placeholder + "::bigint)", nil
 	}
 	parsed, err := strconv.ParseInt(match.Value, 10, 32)
 	if err != nil {
