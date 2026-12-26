@@ -83,8 +83,14 @@ func (v Scalar) Decimal() (decimal.Value, bool) {
 }
 func (v Scalar) Integer() (int32, bool) { return v.integer, v.kind == IntegerLiteral }
 func (v Scalar) IsNull() bool           { return v.kind == 0 }
-func (v Scalar) Text() (string, bool)   { return v.text, v.kind == StringLiteral }
-func (v Scalar) Boolean() (bool, bool)  { return v.flag, v.kind == BooleanLiteral }
+
+// TemporalLiteral preserves the typed URL operand without treating it
+// as a JSON text value (or vice versa).
+func (v Scalar) TemporalLiteral() (string, LiteralKind, bool) {
+	return v.text, v.kind, v.kind == DateLiteral || v.kind == DateTimeOffsetLiteral
+}
+func (v Scalar) Text() (string, bool)  { return v.text, v.kind == StringLiteral }
+func (v Scalar) Boolean() (bool, bool) { return v.flag, v.kind == BooleanLiteral }
 
 // Value returns the native value for JSON projection or validated parameter binding.
 func (v Scalar) Value() any {

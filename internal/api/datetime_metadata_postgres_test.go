@@ -28,14 +28,19 @@ func testDateTimeMetadata(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	const created = "28596acc-1c8f-441f-b1e6-c902338889b4"
 	const conditional = "28596acc-1c8f-441f-b1e6-c902338889b5"
 	const upsert = "28596acc-1c8f-441f-b1e6-c902338889b6"
+	const dateKey = "28596acc-1c8f-441f-b1e6-c902338889b7"
+	const instantKey = "28596acc-1c8f-441f-b1e6-c902338889b8"
+	const wallKey = "28596acc-1c8f-441f-b1e6-c902338889b9"
 	const empty = "28596acc-1c8f-441f-b1e6-c902338889b3"
 	exec(`ALTER TABLE record_data.fixture_records ADD COLUMN event_local timestamptz, ADD COLUMN event_date date, ADD COLUMN event_wall timestamp, ADD COLUMN event_narrow timestamp(3)`)
 	defer func() {
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='event_local'`, role)
-		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('read','create','write')`, role)
-		exec(`UPDATE catalog_record_routes SET allow_create=false,allow_update=false WHERE table_id=$1`, tableID)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation IN ('read','create','write','delete')`, role)
+		exec(`UPDATE catalog_record_routes SET allow_create=false,allow_update=false,allow_delete=false WHERE table_id=$1`, tableID)
 		exec(`UPDATE catalog_attributes SET allow_custom_create=false,allow_custom_update=false WHERE table_id=$1 AND logical_name='title'`, tableID)
 		exec(`DELETE FROM record_data.fixture_records WHERE id IN ($1,$2,$3,$4,$5,$6)`, second, midnight, empty, created, conditional, upsert)
+		exec(`DELETE FROM record_data.fixture_records WHERE title LIKE 'Temporal key %'`)
+		exec(`DELETE FROM catalog_entity_keys WHERE id IN ($1,$2,$3)`, dateKey, instantKey, wallKey)
 		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name IN ('event_local','event_date','event_wall','event_unknown','event_narrow')`, tableID)
 		exec(`ALTER TABLE record_data.fixture_records DROP COLUMN event_local,DROP COLUMN event_date,DROP COLUMN event_wall,DROP COLUMN event_narrow`)
 	}()
@@ -274,6 +279,77 @@ func testDateTimeMetadata(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	read(upsert, "reader", "2026-10-25", "2026-10-25T01:30:00Z", nil)
 	// No schema or metadata change occurs even when the field is writable.
 	request("PATCH", typed, "admin", `{"DateTimeBehavior":{"Value":"DateOnly"}}`, 405, nil)
+	// Secured temporal attributes cannot address a record even for admin.
+	instant := func(raw string) string { return collection + "(event_local=" + raw + ")" }
+	request("GET", instant("2026-10-25T02:30:00+01:00"), "admin", "", 400, nil)
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='event_local' AND operation='read'`, role)
+	request("GET", instant("2026-10-25T02:30:00+01:00"), "reader", "", 403, nil)
+	// Migration-owned unsecured keys with validated uniqueness. Reuse the
+	// fictional DST handover rows, retaining both distinct instants.
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='event_local'`, tableID)
+	exec(`UPDATE record_data.fixture_records SET event_local=NULL WHERE id IN ($1,$2,$3)`, created, conditional, upsert)
+	exec(`UPDATE record_data.fixture_records SET event_local='2026-10-25T02:30:00+01:00' WHERE id=$1`, firstID)
+	exec(`ALTER TABLE record_data.fixture_records ADD UNIQUE(event_local), ADD UNIQUE(title,event_date), ADD CONSTRAINT temporal_wall_key UNIQUE(event_narrow)`)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES
+        ($1,$4,'date_key','DateKey',2),($2,$4,'instant_key','InstantKey',3),($3,$4,'wall_key','WallKey',4)`, dateKey, instantKey, wallKey, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,CASE logical_name WHEN 'title' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id=$2 AND logical_name IN ('title','event_date')`, dateKey, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='event_local'`, instantKey, tableID)
+	exec(`INSERT INTO catalog_entity_key_attributes SELECT $1,table_id,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='event_narrow'`, wallKey, tableID)
+	wall := func(raw string) string { return collection + "(event_narrow=" + raw + ")" }
+	date := func(title, day string) string {
+		return collection + "(title='" + url.PathEscape(title) + "',event_date=" + day + ")"
+	}
+	identity := func(address, want string) {
+		t.Helper()
+		_, raw := request("GET", address+"?$select=id", "reader", "", 200, nil)
+		var row map[string]any
+		if err := json.Unmarshal([]byte(raw), &row); err != nil || row["id"] != want {
+			t.Fatalf("temporal key identity: %s", raw)
+		}
+	}
+	identity(instant("2026-10-25T02:30:00+02:00"), second)
+	identity(instant("2026-10-25T02:30:00+01:00"), firstID)
+	identity(instant("2026-10-25T01:30:00Z"), firstID)
+	identity(instant("2026-10-25T00:15:00+02:00"), midnight)
+	identity(wall("2026-10-25T02:30:00.123000Z"), firstID)
+	identity(date("Route fixture", "2026-12-31"), firstID)
+	_, raw = request("GET", instant("2026-10-25T02:30:00+02:00")+"/event_local/$value", "reader", "", 200, nil)
+	if raw != "2026-10-25T00:30:00Z" {
+		t.Fatalf("temporal key raw %s", raw)
+	}
+	for _, bad := range []string{instant("'2026-10-25T01:30:00Z'"), instant("2026-10-25"), instant("2026-10-25T02:30:00"), wall("2026-10-25T02:30:00+02:00"), date("Route fixture", "2026-12-31T00:00:00Z"), collection + "(title=2026-10-25)", collection + "(event_unknown=2026-10-25)"} {
+		request("GET", bad, "reader", "", 400, nil)
+	}
+	request("GET", instant("2026-10-25T03:30:00Z"), "reader", "", 404, nil)
+	request("GET", instant("2026-10-25T01:30:00Z"), "unknown", "", 403, nil)
+	addr := instant("2026-10-26T02:30:00+01:00")
+	request("PATCH", addr, "reader", `{"title":"Temporal key mismatch","event_local":"2026-10-26T02:30:00+02:00"}`, 400, createOnly)
+	request("PATCH", addr, "reader", `{"title":"Temporal key instant","event_local":"2026-10-26T01:30:00Z"}`, 204, createOnly)
+	request("PATCH", addr, "reader", `{"title":"Temporal key renamed"}`, 204, match)
+	request("GET", addr, "reader", "", 200, nil)
+	request("PATCH", addr, "reader", `{"title":"Temporal key duplicate"}`, 412, createOnly)
+	request("PATCH", addr, "reader", `{"event_local":"2026-10-26T03:30:00Z"}`, 400, match)
+	request("PATCH", instant("2026-10-26T01:30:00Z"), "reader", `{"title":"Temporal key upsert","event_local":"2026-10-26T02:30:00+01:00"}`, 204, nil)
+	request("PATCH", addr, "reader", `{"title":"Temporal key mismatch","event_local":"2026-10-26T02:30:00+02:00"}`, 400, nil)
+	request("PATCH", instant("2026-10-27T02:30:00+01:00"), "reader", `{"title":"Temporal key new instant"}`, 204, nil)
+	dateAddr := date("Temporal key date", "2026-11-01")
+	request("PATCH", dateAddr, "reader", `{"event_wall":"2026-11-01T08:00:00Z","event_date":"2026-11-02"}`, 400, createOnly)
+	request("PATCH", dateAddr, "reader", `{"event_wall":"2026-11-01T08:00:00Z","event_date":"2026-11-01"}`, 204, createOnly)
+	request("PATCH", date("Temporal key out of range", "2026-10-24"), "admin", `{"event_wall":"2026-10-24T08:00:00Z"}`, 400, createOnly)
+	wallAddr := wall("2026-11-01T08:00:00.123Z")
+	request("PATCH", wall("2026-11-01T08:00:00.123456Z"), "reader", `{"title":"Temporal key precision"}`, 400, createOnly)
+	request("PATCH", wallAddr, "reader", `{"title":"Temporal key wall","event_narrow":"2026-11-01T08:00:00.123000Z"}`, 204, createOnly)
+	request("PATCH", wallAddr, "reader", `{"title":"Temporal key wall upsert","event_narrow":"2026-11-01T08:00:00.123Z"}`, 204, nil)
+	request("PATCH", wallAddr, "reader", `{"title":"Temporal key mismatch","event_narrow":"2026-11-01T08:00:00.123+02:00"}`, 400, nil)
+	exec(`UPDATE catalog_record_routes SET allow_delete=true WHERE table_id=$1`, tableID)
+	request("DELETE", addr, "reader", "", 403, nil)
+	exec(`INSERT INTO role_grants VALUES($1,'fixture_records','delete','global')`, role)
+	request("DELETE", instant("2026-10-26T01:30:00Z"), "reader", "", 204, nil)
+	request("GET", addr, "reader", "", 404, nil)
+	request("DELETE", dateAddr, "reader", "", 204, nil)
+	request("DELETE", wallAddr, "reader", "", 204, nil)
+	exec(`ALTER TABLE record_data.fixture_records DROP CONSTRAINT temporal_wall_key`)
+	request("GET", wall("2026-10-25T02:30:00.123Z"), "admin", "", 500, nil)
 	// Invalid stored values and incorrect physical storage fail closed.
 	exec(`UPDATE record_data.fixture_records SET event_date='infinity' WHERE id=$1`, firstID)
 	request("GET", path(firstID)+"/event_date", "admin", "", 500, nil)

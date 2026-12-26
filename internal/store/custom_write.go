@@ -524,7 +524,7 @@ func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		if err != nil {
 			return "", err
 		}
-		createValues, err = alternateCreateValues(changes.Fields, resolved.values)
+		createValues, err = alternateCreateValues(changes.Fields, resolved)
 		if err != nil {
 			return "", err
 		}
@@ -653,7 +653,7 @@ func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		if err != nil {
 			return "", err
 		}
-		values, err = alternateCreateValues(values, resolved.values)
+		values, err = alternateCreateValues(values, resolved)
 		if err != nil {
 			return "", err
 		}

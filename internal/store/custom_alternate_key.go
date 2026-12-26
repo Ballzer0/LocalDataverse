@@ -11,6 +11,7 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/Ballzer0/LocalDataverse/internal/temporal"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -46,10 +47,11 @@ func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Princ
 }
 
 type resolvedAlternateKey struct {
-	predicate string
-	args      []any
-	columns   []string
-	values    records.AlternateKey
+	predicate     string
+	args          []any
+	columns       []string
+	values        records.AlternateKey
+	temporalKinds map[string]string
 }
 
 func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
@@ -66,7 +68,8 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 		byName[c.name] = c
 	}
 	out.values = maps.Clone(key)
-	var textColumns, integerColumns, decimalColumns []string
+	out.temporalKinds = make(map[string]string)
+	var textColumns, integerColumns, decimalColumns, dateColumns, instantColumns, wallColumns []string
 	for name, value := range key {
 		c, ok := byName[name]
 		if !ok || !recordIdentifier.MatchString(c.name) {
@@ -79,6 +82,27 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 			return out, records.ErrInvalidAlternateKey
 		}
 		switch c.kind {
+		case temporal.DateOnly, temporal.UserLocal, temporal.TimeZoneIndependent:
+			raw, kind, ok := value.TemporalLiteral()
+			if !ok {
+				return out, records.ErrInvalidAlternateKey
+			}
+			parameter, _, ok := temporalOperand(c, records.ComparisonFilter{Kind: kind, Value: raw})
+			if !ok {
+				return out, records.ErrInvalidAlternateKey
+			}
+			out.temporalKinds[name] = c.kind
+			switch c.kind {
+			case temporal.DateOnly:
+				dateColumns = append(dateColumns, name)
+				out.values[name] = records.DateValue(parameter)
+			case temporal.UserLocal:
+				instantColumns = append(instantColumns, name)
+				out.values[name] = records.DateTimeOffsetValue(parameter)
+			case temporal.TimeZoneIndependent:
+				wallColumns = append(wallColumns, name)
+				out.values[name] = records.DateTimeOffsetValue(parameter + "Z")
+			}
 		case "String":
 			text, ok := value.Text()
 			if !ok || !records.ValidAlternateKeyValue(text) {
@@ -141,7 +165,11 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
         AND a.attnum>0 AND NOT a.attisdropped
         AND ((a.attname=ANY($3::text[]) AND a.atttypid IN ('pg_catalog.text'::regtype,'pg_catalog.varchar'::regtype))
           OR (a.attname=ANY($4::text[]) AND a.atttypid='pg_catalog.int4'::regtype)
-          OR (a.attname=ANY($5::text[]) AND a.atttypid='pg_catalog.numeric'::regtype))`, route.relation, matched.Attributes, textColumns, integerColumns, decimalColumns).Scan(&valid)
+          OR (a.attname=ANY($5::text[]) AND a.atttypid='pg_catalog.numeric'::regtype)
+          OR (a.attname=ANY($6::text[]) AND a.atttypid='pg_catalog.date'::regtype)
+          OR (a.attname=ANY($7::text[]) AND a.atttypid='pg_catalog.timestamptz'::regtype)
+          OR (a.attname=ANY($8::text[]) AND a.atttypid='pg_catalog.timestamp'::regtype))
+        `, route.relation, matched.Attributes, textColumns, integerColumns, decimalColumns, dateColumns, instantColumns, wallColumns).Scan(&valid)
 	if err != nil {
 		return out, err
 	}
@@ -153,7 +181,14 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 		value := out.values[name]
 		parameter := value.Value()
 		cast := "::text"
-		if _, ok := value.Integer(); ok {
+		if behavior, ok := out.temporalKinds[name]; ok {
+			raw, kind, valid := value.TemporalLiteral()
+			canonical, temporalCast, ok := temporalOperand(customColumn{kind: behavior}, records.ComparisonFilter{Kind: kind, Value: raw})
+			if !valid || !ok {
+				return out, fmt.Errorf("invalid resolved temporal key")
+			}
+			cast, parameter = temporalCast, canonical
+		} else if _, ok := value.Integer(); ok {
 			cast = "::integer"
 		} else if d, ok := parameter.(decimal.Value); ok {
 			cast = "::text::numeric"
@@ -222,12 +257,35 @@ func lockResolvedAlternateRecordMode(ctx context.Context, tx pgx.Tx, route custo
 
 // Materialize URL members for the create branch without modifying the
 // caller's object. The update branch must never assign the addressing key.
-func alternateCreateValues(values map[string]records.Scalar, key records.AlternateKey) (map[string]records.Scalar, error) {
+func alternateCreateValues(values map[string]records.Scalar, resolved resolvedAlternateKey) (map[string]records.Scalar, error) {
+	key := resolved.values
 	merged := maps.Clone(values)
 	if merged == nil {
 		merged = make(map[string]records.Scalar, len(key))
 	}
 	for name, value := range key {
+		if behavior, ok := resolved.temporalKinds[name]; ok {
+			wire, _, valid := value.TemporalLiteral()
+			if !valid {
+				return nil, records.ErrInvalidUpdate
+			}
+			if existing, present := merged[name]; present {
+				raw, ok := existing.Text()
+				if !ok {
+					return nil, records.ErrInvalidUpdate
+				}
+				supplied, ok := temporal.Predicate(behavior, raw)
+				requested, valid := temporal.Predicate(behavior, wire)
+				if !ok || !valid || supplied != requested {
+					return nil, records.ErrInvalidUpdate
+				}
+			}
+			// Convert to JSON's string representation only after the
+			// catalog assigned temporal semantics. Normal write validation
+			// enforces bounds and physical precision on the create branch.
+			merged[name] = records.TextValue(wire)
+			continue
+		}
 		if existing, present := merged[name]; present {
 			// Only the catalog-confirmed Decimal key admits equivalent
 			// exact integer/decimal syntax (or negotiated decimal strings).

@@ -7,12 +7,13 @@ import (
 
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/temporal"
 )
 
 // Path has already been URL-decoded by net/http. Do not decode twice.
 // Commas and parentheses inside quoted OData strings are literal data;
 // doubled apostrophes escape a single apostrophe.
-var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) *= *('(?:[^']|'')*'|[+-]?[0-9]+(?:\.[0-9]+)?)(?: *,|$)`)
+var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) *= *('(?:[^']|'')*'|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?)(?: *,|$)`)
 
 func alternateKeyPath(path string) (string, records.AlternateKey, bool) {
 	set, rest, found := strings.Cut(path, "(")
@@ -49,6 +50,12 @@ func alternateKeyPredicate(rest string) (records.AlternateKey, bool) {
 				return nil, false
 			}
 			key[name] = records.TextValue(value)
+		} else if _, ok := temporal.ParseDate(literal); ok {
+			key[name] = records.DateValue(literal)
+		} else if _, ok := temporal.ParseOffset(literal); ok {
+			// Preserve the original offset until the catalog identifies
+			// instant vs wall-clock semantics.
+			key[name] = records.DateTimeOffsetValue(literal)
 		} else {
 			// Keep the lexical numeric kind until the catalog identifies
 			// the key member. Fractional syntax must not become Int32.
