@@ -192,4 +192,101 @@ func testFormattedRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	if len(res) != 2 || res[0].status != 200 || res[0].header.Get("Preference-Applied") != exact || decode(res[0].body)["stage"+suffix] != "Renamed" || res[1].status != 200 || decode(res[1].body)["stage"+suffix] != nil {
 		t.Fatalf("inner batch preference: %+v", res)
 	}
+	// Locale is loaded from the authenticated local principal, not a caller
+	// header or the metadata translation-list filter. Different users of the
+	// same row keep separate labels; changing settings does not change ETags.
+	if _, err := db.Exec(ctx, `UPDATE principals SET ui_language_id=0 WHERE id=$1`, readerID); err == nil {
+		t.Fatal("nonpositive UI language accepted")
+	}
+	exec(`UPDATE principals SET ui_language_id=1044 WHERE id=$1`, readerID)
+	defer exec(`UPDATE principals SET ui_language_id=1033 WHERE id=$1`, readerID)
+	exec(`UPDATE catalog_choice_options SET label='[{"Label":"Open","LanguageCode":1033},{"Label":"Åpen","LanguageCode":1044}]' WHERE choice_id=$1 AND value=7`, local)
+	exec(`UPDATE catalog_choice_options SET label='[{"Label":"Confidential stage","LanguageCode":1033},{"Label":"Privat","LanguageCode":1044}]' WHERE choice_id=$1 AND value=55`, global)
+	for _, tc := range []struct{ who, stage, enabled string }{
+		{"reader", "Åpen", "Aktiv"}, {"admin", "Open", "Enabled"},
+	} {
+		h, row := get(public, tc.who, 200, http.Header{"If-None-Match": {conditional.Get("If-None-Match")}, "Accept-Language": {"nb-NO"}}, exact)
+		if row["stage"+suffix] != tc.stage || row["enabled"+suffix] != tc.enabled || h.Get("ETag") != conditional.Get("If-None-Match") {
+			t.Fatalf("language selection: %v %v", h, row)
+		}
+	}
+	_, row = get(path(child)+selected, "reader", 200, nil, exact)
+	if row["stage"+suffix] != "Zero" || row["enabled"+suffix] != "Disabled" || row["private_stage"+suffix] != nil {
+		t.Fatalf("base-language fallback or secured field: %v", row)
+	}
+	_, row = get(path(missing)+selected, "reader", 200, nil, exact)
+	if row["stage"+suffix] != "Kun norsk" {
+		t.Fatalf("preferred-only label: %v", row)
+	}
+	_, row = get(path(parent)+"?$select=stage&$expand=childRows($select=stage,enabled)", "reader", 200, nil, exact)
+	if row["stage"+suffix] != "Åpen" || row["childRows"].([]any)[0].(map[string]any)["enabled"+suffix] != "Disabled" {
+		t.Fatalf("expanded language: %v", row)
+	}
+	exec(`INSERT INTO role_field_grants VALUES($1,'annotated_rows','private_stage','read')`, role)
+	_, row = get(path(parent)+selected, "reader", 200, nil, exact)
+	if row["private_stage"+suffix] != "Privat" {
+		t.Fatalf("localized global choice: %v", row)
+	}
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='annotated_rows'`, role)
+	// A chosen duplicate must not silently fall back to English.
+	exec(`UPDATE catalog_choice_options SET label='[{"Label":"Open","LanguageCode":1033},{"Label":"Åpen","LanguageCode":1044},{"Label":"Ambiguous","LanguageCode":1044}]' WHERE choice_id=$1 AND value=7`, local)
+	_, _ = get(public, "reader", 500, nil, exact)
+	_, row = get(public, "admin", 200, nil, exact)
+	if row["stage"+suffix] != "Open" {
+		t.Fatalf("unrelated duplicate locale interferes: %v", row)
+	}
+	exec(`UPDATE catalog_choice_options SET label='[{"Label":"Open","LanguageCode":1033},{"Label":"Åpen","LanguageCode":1044}]' WHERE choice_id=$1 AND value=7`, local)
+
+	// All localized metadata routes use the same trusted language, including
+	// nested attributes/keys and both kinds of option metadata.
+	translations := `[{"Label":"English","LanguageCode":1033},{"Label":"Norsk","LanguageCode":1044}]`
+	exec(`UPDATE catalog_tables SET display_name=$2::jsonb WHERE id=$1`, table, translations)
+	exec(`UPDATE catalog_attributes SET display_name=$2::jsonb WHERE table_id=$1 AND logical_name='stage'`, table, translations)
+	exec(`UPDATE catalog_entity_keys SET display_name=$2::jsonb WHERE id=$1`, key, translations)
+	meta := base + "EntityDefinitions(LogicalName='annotated_row')"
+	filter := "?LabelLanguages=1033"
+	checkLabel := func(label any, preferred string, code float64) {
+		t.Helper()
+		l := label.(map[string]any)
+		all := l["LocalizedLabels"].([]any)
+		user := l["UserLocalizedLabel"].(map[string]any)
+		if len(all) != 1 || all[0].(map[string]any)["LanguageCode"] != float64(1033) || user["LanguageCode"] != code || user["Label"] != preferred {
+			t.Fatalf("metadata language/filter separation: %v", l)
+		}
+	}
+	_, row = get(meta+filter+"&$select=DisplayName&$expand=Attributes($select=DisplayName;$filter=LogicalName+eq+'stage'),Keys($select=DisplayName)", "reader", 200, nil)
+	checkLabel(row["DisplayName"], "Norsk", 1044)
+	checkLabel(row["Attributes"].([]any)[0].(map[string]any)["DisplayName"], "Norsk", 1044)
+	checkLabel(row["Keys"].([]any)[0].(map[string]any)["DisplayName"], "Norsk", 1044)
+	_, row = get(meta+"/Keys("+key+")"+filter, "reader", 200, nil)
+	checkLabel(row["DisplayName"], "Norsk", 1044)
+	_, row = get(meta+"/Attributes(LogicalName='stage')"+filter, "admin", 200, nil)
+	checkLabel(row["DisplayName"], "English", 1033)
+	_, row = get(meta+"/Attributes(LogicalName='stage')/"+picklistAttributeCast+"/OptionSet"+filter, "reader", 200, nil)
+	checkLabel(row["Options"].([]any)[0].(map[string]any)["Label"], "Åpen", 1044)
+	_, row = get(meta+"/Attributes(LogicalName='enabled')/"+booleanAttributeCast+"?LabelLanguages=1033&$expand=OptionSet", "reader", 200, nil)
+	checkLabel(row["OptionSet"].(map[string]any)["TrueOption"].(map[string]any)["Label"], "Aktiv", 1044)
+	checkLabel(row["OptionSet"].(map[string]any)["FalseOption"].(map[string]any)["Label"], "Disabled", 1033)
+	_, row = get(base+globalChoicesSet+"("+global+")/"+optionSetCast+filter, "reader", 200, nil)
+	checkLabel(row["Options"].([]any)[0].(map[string]any)["Label"], "Privat", 1044)
+	media, body = batchBody(t, "GET "+public+" HTTP/1.1\r\nPrefer: "+exact+"\r\n\r\n", batchGET(meta+filter))
+	h, batchRaw = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": {media}})
+	res = readBatchResults(t, 200, h, io.NopCloser(strings.NewReader(batchRaw)))
+	if len(res) != 2 || res[0].status != 200 || res[1].status != 200 || decode(res[0].body)["stage"+suffix] != "Åpen" {
+		t.Fatalf("batch localized record/metadata: %+v", res)
+	}
+	checkLabel(decode(res[1].body)["DisplayName"], "Norsk", 1044)
+	// Changing UI language cannot convey a table privilege. Authenticated
+	// metadata discovery remains available even after record Read is revoked.
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='annotated_rows'`, role)
+	_, row = get(meta+filter, "reader", 200, nil)
+	checkLabel(row["DisplayName"], "Norsk", 1044)
+	_, _ = get(public, "reader", 403, nil, exact)
+	// Revoking local activation denies both metadata and records regardless
+	// of language. The fixture restores the principal on exit.
+	exec(`UPDATE principals SET active=false WHERE id=$1`, readerID)
+	defer exec(`UPDATE principals SET active=true WHERE id=$1`, readerID)
+	_, _ = get(public, "reader", 403, nil, exact)
+	_, _ = get(meta, "reader", 403, nil)
+
 }

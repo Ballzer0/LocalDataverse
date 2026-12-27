@@ -58,7 +58,7 @@ func (s *Store) Principal(ctx context.Context, oid string, groups []string) (sec
 		return p, e
 	}
 	defer tx.Rollback(ctx)
-	e = tx.QueryRow(ctx, `SELECT id::text FROM principals WHERE id=$1::uuid AND active`, oid).Scan(&p.ID)
+	e = tx.QueryRow(ctx, `SELECT id::text, ui_language_id FROM principals WHERE id=$1::uuid AND active`, oid).Scan(&p.ID, &p.UILanguageID)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return p, records.ErrForbidden
 	}

@@ -279,7 +279,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	}
 	options := records.RequestedAnnotations(ctx)
 	if options.Formatted {
-		if err := addChoiceFormattedValues(ctx, tx, route.tableID, projected, page.Rows); err != nil {
+		if err := addChoiceFormattedValues(ctx, tx, route.tableID, p.UILanguageID, projected, page.Rows); err != nil {
 			return records.RecordPage{}, err
 		}
 	}

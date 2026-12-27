@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// DefaultUserLanguage is the current local UI language until user settings exist.
+// DefaultUserLanguage is the local organization base language and default user UI language.
 const DefaultUserLanguage = 1033
 
 // LocalizedLabel is a versioned translation, keyed by the Dataverse LCID.

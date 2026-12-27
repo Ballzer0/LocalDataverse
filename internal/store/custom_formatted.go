@@ -35,7 +35,7 @@ func formatChoiceKey(column customColumn, value records.Scalar) (choiceLabelKey,
 // Only already-authorized projected fields and actually returned row values
 // can request a label. Fetch distinct value/column pairs once per page in the
 // same read snapshot, never all choices in the catalog or target row names.
-func addChoiceFormattedValues(ctx context.Context, tx pgx.Tx, tableID string, projected []customColumn, rows []records.Record) error {
+func addChoiceFormattedValues(ctx context.Context, tx pgx.Tx, tableID string, userLanguage int, projected []customColumn, rows []records.Record) error {
 	columns := make([]customColumn, 0)
 	for _, column := range projected {
 		if column.kind == "Picklist" || column.kind == "Boolean" {
@@ -83,13 +83,11 @@ func addChoiceFormattedValues(ctx context.Context, tx pgx.Tx, tableID string, pr
 		if !wanted[key] {
 			return fmt.Errorf("unexpected formatted choice label")
 		}
-		// Match the existing metadata UserLocalizedLabel policy until
-		// per-user Dataverse language settings exist. Do not guess a
-		// translation or expose the wrong locale when the label is absent.
-		for _, label := range translations {
-			if label.LanguageCode != catalog.DefaultUserLanguage {
-				continue
-			}
+		label, err := catalog.UserLabel(translations, userLanguage)
+		if err != nil {
+			return err
+		}
+		if label != nil {
 			if _, duplicate := labels[key]; duplicate {
 				return fmt.Errorf("ambiguous formatted choice label")
 			}

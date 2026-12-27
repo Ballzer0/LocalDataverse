@@ -48,7 +48,7 @@ const (
 type metadataQuery struct {
 	selected                                 map[string]bool
 	cast                                     string
-	language                                 int
+	labels                                   labelSelection
 	logicalName                              string
 	schemaName                               string
 	relationshipEntity1, relationshipEntity2 string
@@ -86,21 +86,21 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 	isRelationship := scope == relationshipCollection || scope == keyedRelationship
 	isEntityKey := scope == entityKeyCollection || scope == keyedEntityKey
 	isAttribute := scope == attributeCollection || scope == keyedAttribute || scope == expandedAttributes
-	sample := tableProperties(catalog.Table{}, 0)
+	sample := tableProperties(catalog.Table{}, labelSelection{})
 	if isRelationship {
 		sample = relationshipProperties(catalog.Relationship{}, cast)
 	} else if isEntityKey {
-		sample = entityKeyProperties(catalog.EntityKey{}, 0)
+		sample = entityKeyProperties(catalog.EntityKey{}, labelSelection{})
 	} else if isAttribute {
-		sample = attributeProperties(catalog.Attribute{}, 0, cast)
+		sample = attributeProperties(catalog.Attribute{}, labelSelection{}, cast)
 	} else if scope == attributeOptionSet {
 		if cast == booleanAttributeCast {
-			sample = booleanOptionProperties(&catalog.BooleanOptionSet{}, 0)
+			sample = booleanOptionProperties(&catalog.BooleanOptionSet{}, labelSelection{})
 		} else {
-			sample = choiceProperties(&catalog.ChoiceSet{}, 0, true)
+			sample = choiceProperties(&catalog.ChoiceSet{}, labelSelection{}, true)
 		}
 	} else if scope == globalChoices {
-		sample = choiceProperties(&catalog.ChoiceSet{}, 0, cast != "")
+		sample = choiceProperties(&catalog.ChoiceSet{}, labelSelection{}, cast != "")
 	}
 	seen := map[string]bool{}
 	for _, option := range strings.Split(raw, delimiter) {
@@ -139,7 +139,7 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 			if isRelationship || !decode || err != nil || n < 1000 || n > 99999 || strconv.Itoa(n) != value {
 				return metadataQuery{}, false
 			}
-			out.language = n
+			out.labels.filter = n
 		case "$filter":
 			if isRelationship {
 				if scope != relationshipCollection {
@@ -284,7 +284,7 @@ func parseBooleanOptionExpand(value string) (map[string]bool, bool) {
 	if !ok {
 		return nil, false
 	}
-	sample := booleanOptionProperties(&catalog.BooleanOptionSet{}, 0)
+	sample := booleanOptionProperties(&catalog.BooleanOptionSet{}, labelSelection{})
 	selected := map[string]bool{}
 	for _, part := range strings.Split(inner, ",") {
 		field := strings.TrimSpace(part)

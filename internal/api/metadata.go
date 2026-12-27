@@ -32,15 +32,20 @@ type metadataLabel struct {
 	UserLocalizedLabel *catalog.LocalizedLabel
 }
 
-func labelProperty(labels []catalog.LocalizedLabel, language int) metadataLabel {
-	// The emulator has no user-language settings yet; use English (US).
+// The requested LabelLanguages filter limits the translation list, not
+// the caller's UI language, which is resolved at authentication.
+type labelSelection struct {
+	filter       int
+	userLanguage int
+}
+
+func labelProperty(labels []catalog.LocalizedLabel, selection labelSelection) metadataLabel {
 	out := metadataLabel{LocalizedLabels: make([]catalog.LocalizedLabel, 0, len(labels))}
+	// An ambiguous selected language yields no preferred label; do not choose
+	// an arbitrary translation. The discovery list remains intact for diagnosis.
+	out.UserLocalizedLabel, _ = catalog.UserLabel(labels, selection.userLanguage)
 	for _, label := range labels {
-		if label.LanguageCode == catalog.DefaultUserLanguage {
-			copy := label
-			out.UserLocalizedLabel = &copy
-		}
-		if language == 0 || label.LanguageCode == language {
+		if selection.filter == 0 || label.LanguageCode == selection.filter {
 			out.LocalizedLabels = append(out.LocalizedLabels, label)
 		}
 	}
@@ -58,7 +63,7 @@ func metadataProjection(row map[string]any, selected map[string]bool) map[string
 	return row
 }
 
-func tableProperties(t catalog.Table, language int) map[string]any {
+func tableProperties(t catalog.Table, language labelSelection) map[string]any {
 	return map[string]any{"MetadataId": t.ID, "LogicalName": t.LogicalName, "SchemaName": t.SchemaName,
 		"EntitySetName": t.EntitySetName, "PrimaryIdAttribute": t.PrimaryID, "PrimaryNameAttribute": t.PrimaryName, "OwnershipType": t.Ownership, "LogicalCollectionName": t.LogicalCollectionName,
 		"DisplayName": labelProperty(t.DisplayName, language), "Description": labelProperty(t.Description, language),
@@ -118,7 +123,7 @@ func matchesAttributeCast(cast, attributeType string) bool {
 	}
 }
 
-func attributeProperties(a catalog.Attribute, language int, cast string) map[string]any {
+func attributeProperties(a catalog.Attribute, language labelSelection, cast string) map[string]any {
 	row := map[string]any{"MetadataId": a.ID, "LogicalName": a.LogicalName, "SchemaName": a.SchemaName,
 		"EntityLogicalName": a.EntityLogicalName, "AttributeTypeName": attributeTypeDisplayName(a), "IsPrimaryName": a.PrimaryName,
 		"RequiredLevel": a.RequiredLevel, "AttributeType": a.Type, "IsPrimaryId": a.PrimaryID, "IsSecured": a.Secured, "DisplayName": labelProperty(a.DisplayName, language), "Description": labelProperty(a.Description, language)}
@@ -170,7 +175,7 @@ func stringFormatProperties(name *string) (*string, *stringFormatName) {
 }
 
 // Called only after normal bearer authentication and active local provisioning.
-func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path string) {
+func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path string, userLanguage int) {
 	if r.Method != http.MethodGet {
 		unsupported(w, http.MethodGet)
 		return
@@ -183,7 +188,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 	}
 	if len(parts) == 2 && key != "" {
 		if parts[1] == entityKeysSet || strings.HasPrefix(parts[1], entityKeysSet+"(") {
-			s.serveEntityKeys(w, r, key, parts[1])
+			s.serveEntityKeys(w, r, key, parts[1], userLanguage)
 			return
 		}
 		if name, direction := relationshipSegment(parts[1]); name != "" {
@@ -232,6 +237,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 		problem(w, 400, "Unsupported or invalid metadata query option.")
 		return
 	}
+	query.labels.userLanguage = userLanguage
 	if s.catalog == nil {
 		problem(w, 501, "Metadata catalog unavailable.")
 		return
@@ -256,7 +262,7 @@ func (s *server) serveMetadata(w http.ResponseWriter, r *http.Request, path stri
 			if query.optimisticConcurrency != nil && t.OptimisticConcurrency != *query.optimisticConcurrency {
 				continue
 			}
-			row := metadataProjection(tableProperties(t, query.language), query.selected)
+			row := metadataProjection(tableProperties(t, query.labels), query.selected)
 			if !s.addTableExpansions(w, r, row, t.ID, query) {
 				return
 			}
@@ -343,9 +349,9 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 		if query.booleanDefault != nil && (a.BooleanDefault == nil || *query.booleanDefault != *a.BooleanDefault) {
 			continue
 		}
-		row := metadataProjection(attributeProperties(a, query.language, query.cast), query.selected)
+		row := metadataProjection(attributeProperties(a, query.labels, query.cast), query.selected)
 		if query.booleanOptionExpand {
-			options := booleanOptionProperties(a.BooleanOptions, query.language)
+			options := booleanOptionProperties(a.BooleanOptions, query.labels)
 			if options == nil {
 				row["OptionSet"] = nil
 			} else {
@@ -354,7 +360,7 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 		}
 
 		for name, optionsOnly := range query.choiceExpands {
-			choice := choiceProperties(attributeChoice(a), query.language, true)
+			choice := choiceProperties(attributeChoice(a), query.labels, true)
 			if choice != nil && optionsOnly {
 				choice = metadataProjection(choice, map[string]bool{"MetadataId": true, "Options": true})
 			}
@@ -365,7 +371,7 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 	return out, nil
 }
 
-func booleanOptionProperties(c *catalog.BooleanOptionSet, language int) map[string]any {
+func booleanOptionProperties(c *catalog.BooleanOptionSet, language labelSelection) map[string]any {
 	if c == nil {
 		return nil
 	}
@@ -378,7 +384,7 @@ func booleanOptionProperties(c *catalog.BooleanOptionSet, language int) map[stri
 		"TrueOption":  option{Value: 1, Label: labelProperty(c.TrueLabel, language)}}
 }
 
-func choiceProperties(c *catalog.ChoiceSet, language int, concrete bool) map[string]any {
+func choiceProperties(c *catalog.ChoiceSet, language labelSelection, concrete bool) map[string]any {
 	if c == nil {
 		return nil
 	}

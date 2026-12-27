@@ -91,7 +91,7 @@ func (s *server) addTableExpansions(w http.ResponseWriter, r *http.Request, row 
 		var rows []map[string]any
 		var err error
 		if expansion.name == "Attributes" {
-			nested.language = query.language
+			nested.labels = query.labels
 			rows, err = s.metadataAttributes(r, tableID, "", nested)
 		} else {
 			reader, ok := s.catalog.(catalog.RelationshipReader)

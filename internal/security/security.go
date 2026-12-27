@@ -5,11 +5,12 @@ package security
 import "slices"
 
 type Principal struct {
-	ID     string
-	Teams  []string
-	Grants []Grant
-	Fields []FieldGrant
-	Admin  bool
+	ID           string
+	UILanguageID int
+	Teams        []string
+	Grants       []Grant
+	Fields       []FieldGrant
+	Admin        bool
 }
 type Grant struct {
 	Entity, Operation, Depth, BusinessUnit, Team string

@@ -127,7 +127,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if path == entityDefinitionsSet || strings.HasPrefix(path, entityDefinitionsSet+"(") {
-		s.serveMetadata(w, r, path)
+		s.serveMetadata(w, r, path, p.UILanguageID)
 		return
 	}
 	if path == relationshipDefinitionsSet || strings.HasPrefix(path, relationshipDefinitionsSet+"(") || strings.HasPrefix(path, relationshipDefinitionsSet+"/") {
@@ -135,7 +135,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == globalChoicesSet || strings.HasPrefix(path, globalChoicesSet+"(") || strings.HasPrefix(path, globalChoicesSet+"/") {
-		s.serveGlobalChoices(w, r, path)
+		s.serveGlobalChoices(w, r, path, p.UILanguageID)
 		return
 	}
 	switch path {

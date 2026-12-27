@@ -10,7 +10,7 @@ import (
 
 const entityKeysSet = "Keys"
 
-func entityKeyProperties(k catalog.EntityKey, language int) map[string]any {
+func entityKeyProperties(k catalog.EntityKey, language labelSelection) map[string]any {
 	attributes := k.Attributes
 	if attributes == nil {
 		attributes = []string{}
@@ -31,12 +31,12 @@ func entityKeyRows(ctx context.Context, reader catalog.EntityKeyReader, ids []st
 		out[id] = make([]map[string]any, 0)
 	}
 	for _, def := range defs {
-		out[def.TableID] = append(out[def.TableID], metadataProjection(entityKeyProperties(def, query.language), query.selected))
+		out[def.TableID] = append(out[def.TableID], metadataProjection(entityKeyProperties(def, query.labels), query.selected))
 	}
 	return out, nil
 }
 
-func (s *server) serveEntityKeys(w http.ResponseWriter, r *http.Request, tableKey, segment string) {
+func (s *server) serveEntityKeys(w http.ResponseWriter, r *http.Request, tableKey, segment string, userLanguage int) {
 	id, ok := metadataKey(segment, entityKeysSet)
 	if !ok || (id != "" && !guid.MatchString(id)) {
 		problem(w, 400, "Invalid entity key metadata ID.")
@@ -51,6 +51,7 @@ func (s *server) serveEntityKeys(w http.ResponseWriter, r *http.Request, tableKe
 		problem(w, 400, "Unsupported or invalid entity key metadata query.")
 		return
 	}
+	query.labels.userLanguage = userLanguage
 	reader, ok := s.catalog.(catalog.EntityKeyReader)
 	if !ok {
 		problem(w, 501, "Entity key catalog unavailable.")
@@ -93,7 +94,7 @@ func (s *server) expandedEntityKeys(w http.ResponseWriter, r *http.Request, tabl
 			}
 		}
 		nested := exp.query
-		nested.language = query.language
+		nested.labels = query.labels
 		rows, err := entityKeyRows(r.Context(), reader, ids, "", nested)
 		if err != nil {
 			operationProblem(w, err)

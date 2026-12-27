@@ -12,7 +12,7 @@ const optionSetCast = crmTypeNamespace + "OptionSetMetadata"
 
 var choiceNameKey = regexp.MustCompile("^Name='([a-z][a-z0-9_]*)'$")
 
-func (s *server) serveGlobalChoices(w http.ResponseWriter, r *http.Request, path string) {
+func (s *server) serveGlobalChoices(w http.ResponseWriter, r *http.Request, path string, userLanguage int) {
 	if r.Method != http.MethodGet {
 		unsupported(w, http.MethodGet)
 		return
@@ -46,6 +46,7 @@ func (s *server) serveGlobalChoices(w http.ResponseWriter, r *http.Request, path
 		problem(w, 400, "Unsupported or invalid metadata query option.")
 		return
 	}
+	query.labels.userLanguage = userLanguage
 	if s.catalog == nil {
 		problem(w, 501, "Metadata catalog unavailable.")
 		return
@@ -57,7 +58,7 @@ func (s *server) serveGlobalChoices(w http.ResponseWriter, r *http.Request, path
 	}
 	out := make([]map[string]any, 0, len(choices))
 	for _, choice := range choices {
-		out = append(out, metadataProjection(choiceProperties(&choice, query.language, cast != ""), query.selected))
+		out = append(out, metadataProjection(choiceProperties(&choice, query.labels, cast != ""), query.selected))
 	}
 	contextURL := "$metadata#" + globalChoicesSet
 	if cast != "" {
@@ -97,9 +98,9 @@ func (s *server) serveAttributeOptionSet(w http.ResponseWriter, r *http.Request,
 	a := attrs[0]
 	var row map[string]any
 	if query.cast == booleanAttributeCast {
-		row = booleanOptionProperties(a.BooleanOptions, query.language)
+		row = booleanOptionProperties(a.BooleanOptions, query.labels)
 	} else {
-		row = choiceProperties(attributeChoice(a), query.language, true)
+		row = choiceProperties(attributeChoice(a), query.labels, true)
 	}
 	if row == nil {
 		w.WriteHeader(http.StatusNoContent)
