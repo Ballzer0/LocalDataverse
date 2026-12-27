@@ -1,5 +1,16 @@
 # LocalDataverse
 
+> [!CAUTION]
+> ## ⚠️ AI-GENERATED EXPERIMENTAL SOFTWARE — NOT PRODUCTION READY
+>
+> **LocalDataverse is being developed primarily by AI agents, including its implementation, tests, database migrations, and documentation.** It is an experiment in AI-driven software development, not a human-audited or certified implementation of Microsoft Dataverse.
+>
+> - **Use only in isolated local development and testing environments with synthetic data.** Do not expose this service to the public internet or use it with production, personal, confidential, or otherwise sensitive data.
+> - AI-generated code and tests may contain serious bugs, security vulnerabilities, incorrect authorization decisions, destructive migration behavior, and incomplete or inaccurate API compatibility. Passing the included tests does not establish security, correctness, or full Dataverse parity.
+> - Independent human code review, security assessment, migration validation, and differential testing against Microsoft Dataverse are required before relying on it. These gates have not yet been satisfied.
+>
+> **Not affiliated with, endorsed by, or supported by Microsoft.** Treat this repository as experimental software and use it at your own risk. See [COMPATIBILITY.md](COMPATIBILITY.md) for implemented behavior and known gaps.
+
 A workspace for a local Dataverse development tool. It is a backend-only Go application with PostgreSQL, versioned golang-migrate migrations, and an OData v4–shaped API at `/api/data/v9.2/`. Use it to develop and test integrations with synthetic data; it is not Microsoft Dataverse or a drop-in replacement.
 
 Start with the [architecture and audit guide](ARCHITECTURE.md) to trace authentication, authorization, and persistence.
