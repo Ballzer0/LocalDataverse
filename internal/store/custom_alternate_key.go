@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/catalog"
@@ -58,9 +59,9 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, false)
 }
 
-// Resolve lookup members only for operations on existing readable rows.
-// Creating branches still use resolveAlternateKey: URL lookup members
-// cannot be materialized until their reference-create gates are enforced.
+// Resolve lookup members for readable identities. A creating branch must
+// additionally materialize them through authorized relationship bindings.
+// Unconditional upsert still uses the conservative scalar-only resolver.
 func resolveLookupReadableAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
 	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, true)
 }
@@ -332,6 +333,63 @@ func alternateCreateValues(values map[string]records.Scalar, resolved resolvedAl
 		merged[name] = value
 	}
 	return merged, nil
+}
+
+// alternateCreateInputs materializes URL lookup members as ordinary
+// non-null navigation bindings, never as writable structural GUID fields.
+// The caller must pass the result through customWriteFields and
+// prepareCustomReferences with the create operation before any row lookup.
+// Exact metadata and a single eligible navigation select the relationship;
+// neither a guessed name nor an explicit duplicate body binding is accepted.
+func alternateCreateInputs(ctx context.Context, tx pgx.Tx, route customRoute, changes records.RecordUpdate, resolved resolvedAlternateKey) (records.RecordUpdate, error) {
+	scalarKey := resolved
+	scalarKey.values = maps.Clone(resolved.values)
+	out := changes
+	out.References = maps.Clone(changes.References)
+	for _, name := range slices.Sorted(maps.Keys(resolved.values)) {
+		id, lookup := resolved.values[name].GUID()
+		if !lookup {
+			continue
+		}
+		delete(scalarKey.values, name)
+		if _, repeated := changes.Fields[name]; repeated {
+			return records.RecordUpdate{}, records.ErrInvalidUpdate
+		}
+		if _, repeated := changes.Fields["_"+name+"_value"]; repeated {
+			return records.RecordUpdate{}, records.ErrInvalidUpdate
+		}
+		rows, err := tx.Query(ctx, lookupMappings+`SELECT navigation,target_set FROM candidates
+			WHERE source_id=$1::uuid AND logical_name=$2 AND NOT reverse AND NOT many AND matches=1`, route.tableID, name)
+		if err != nil {
+			return records.RecordUpdate{}, err
+		}
+		ref, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (r struct{ nav, target string }, err error) {
+			err = row.Scan(&r.nav, &r.target)
+			return
+		})
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, pgx.ErrTooManyRows) {
+			return records.RecordUpdate{}, records.ErrInvalidAlternateKey
+		}
+		if err != nil {
+			return records.RecordUpdate{}, err
+		}
+		if _, repeated := changes.Fields[ref.nav]; repeated {
+			return records.RecordUpdate{}, records.ErrInvalidUpdate
+		}
+		if _, repeated := out.References[ref.nav]; repeated || len(out.References) >= records.MaxReferenceChanges {
+			return records.RecordUpdate{}, records.ErrInvalidUpdate
+		}
+		if out.References == nil {
+			out.References = make(map[string]*records.RecordReference)
+		}
+		out.References[ref.nav] = &records.RecordReference{EntitySet: ref.target, ID: id}
+	}
+	var err error
+	out.Fields, err = alternateCreateValues(changes.Fields, scalarKey)
+	if err != nil {
+		return records.RecordUpdate{}, err
+	}
+	return out, nil
 }
 
 // A migration-owned trigger must not change the address or identity of the

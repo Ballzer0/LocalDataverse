@@ -38,10 +38,13 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	const manyRel = "28596acc-1c8f-441f-b1e6-c902338889dc"
 	const selfAttr = "28596acc-1c8f-441f-b1e6-c902338889dd"
 	const selfKey = "28596acc-1c8f-441f-b1e6-c902338889de"
+	const newAnchor = "28596acc-1c8f-441f-b1e6-c902338889df"
+	const batchAnchor = "28596acc-1c8f-441f-b1e6-c902338889e0"
+	const dualKey = "28596acc-1c8f-441f-b1e6-c902338889e1"
 	defer func() {
 		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity IN ('lookup_key_rows','lookup_key_refs')`, role)
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='lookup_key_rows'`, role)
-		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation IN ('read','appendto')`, role)
 		exec(`DELETE FROM catalog_many_to_many_relationships WHERE id=$1`, manyRel)
 		exec(`DROP TABLE IF EXISTS record_data.lookup_key_edges`)
 		exec(`DELETE FROM catalog_entity_keys WHERE table_id IN ($1,$2)`, targetTable, sourceTable)
@@ -52,6 +55,7 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 		exec(`DELETE FROM catalog_tables WHERE id IN ($1,$2)`, targetTable, sourceTable)
 		exec(`DROP TABLE IF EXISTS record_data.lookup_key_refs,record_data.lookup_key_rows`)
 		exec(`DROP FUNCTION IF EXISTS record_data.fixture_lookup_key_rename()`)
+		exec(`DELETE FROM record_data.navigation_parents WHERE id IN ($1,$2)`, newAnchor, batchAnchor)
 	}()
 	exec(`CREATE TABLE record_data.lookup_key_rows(id uuid PRIMARY KEY,code text NOT NULL,anchor_lookup uuid UNIQUE REFERENCES record_data.navigation_parents(id),UNIQUE(anchor_lookup,code),optional_lookup uuid REFERENCES record_data.navigation_parents(id),note text,_ldv_version uuid NOT NULL DEFAULT gen_random_uuid())`)
 	exec(`CREATE TABLE record_data.lookup_key_refs(id uuid PRIMARY KEY,title text NOT NULL,linked_lookup uuid REFERENCES record_data.lookup_key_rows(id))`)
@@ -115,7 +119,8 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
 	// Update-only operations require independent Read and Write, and
 	// preserve the exact physical key even if a navigation has a different
-	// name. Create-only and unconditional upsert remain unsupported.
+	// name. The create binding opt-in is still off; unconditional upsert
+	// remains unsupported.
 	match := http.Header{"If-Match": []string{"*"}}
 	request("PATCH", alias, "reader", `{"note":"denied"}`, 403, match)
 	request("DELETE", alias, "reader", "", 403, nil)
@@ -137,7 +142,7 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	request("PUT", composite+"/code", "admin", `{"value":"changed"}`, 400, nil)
 	request("DELETE", composite+"/code", "admin", "", 400, nil)
 	request("PATCH", alias, "admin", `{"code":"changed"}`, 400, nil)
-	request("PATCH", alias, "admin", `{"code":"changed"}`, 400, http.Header{"If-None-Match": []string{"*"}})
+	request("PATCH", alias, "admin", `{"code":"changed"}`, 404, http.Header{"If-None-Match": []string{"*"}})
 	request("PATCH", alias, "admin", `{"_anchor_lookup_value":"`+anchorID+`"}`, 400, match)
 	// Enable the navigation write route so these are key-immutability
 	// failures, not accidental rejections by the disabled route.
@@ -356,4 +361,131 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	request("DELETE", composite, "reader", "", 204, http.Header{"If-Match": []string{h.Get("ETag")}})
 	request("GET", alias, "reader", "", 404, nil)
 	request("PATCH", alias, "reader", `{"note":"no insert"}`, 404, match)
+	// A conditional create materializes every lookup key member through
+	// the normal create-reference gates. No key existence is disclosed
+	// until the caller has authorized target access and source privileges.
+	create := http.Header{"If-None-Match": []string{"*"}}
+	exec(`INSERT INTO record_data.navigation_parents(id,title) VALUES($1,'New anchor'),($2,'Batch anchor')`, newAnchor, batchAnchor)
+	newAlias := rows + "(_anchor_lookup_value=" + newAnchor + ")"
+	newComposite := rows + "(code='south',_anchor_lookup_value=" + newAnchor + ")"
+	request("PATCH", newAlias, "admin", `{"code":"south"}`, 404, create)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_create=true WHERE referencing_attribute_id=$1`, anchorAttr)
+	request("PATCH", newAlias, "reader", `{"code":"south"}`, 403, create)
+	exec(`INSERT INTO role_grants VALUES($1,'lookup_key_rows','create','global')`, role)
+	request("PATCH", newAlias, "reader", `{"code":"south"}`, 403, create)
+	exec(`INSERT INTO role_grants VALUES($1,'navigation_parents','read','global')`, role)
+	request("PATCH", newAlias, "reader", `{"code":"south"}`, 403, create)
+	exec(`INSERT INTO role_grants VALUES($1,'navigation_parents','appendto','global')`, role)
+	for _, g := range [][2]string{{"lookup_key_rows", "read"}, {"lookup_key_rows", "append"}, {"navigation_parents", "read"}, {"navigation_parents", "appendto"}} {
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, g[0], g[1])
+		request("PATCH", newAlias, "reader", `{"code":"south"}`, 403, create)
+		request("PATCH", absent, "reader", `{"code":"missing"}`, 403, create)
+		exec(`INSERT INTO role_grants VALUES($1,$2,$3,'global')`, role, g[0], g[1])
+	}
+	request("PATCH", absent, "reader", `{"code":"missing"}`, 404, create)
+	request("PATCH", newComposite, "reader", `{"code":"wrong"}`, 400, create)
+	request("PATCH", newComposite, "reader", `{"_anchor_lookup_value":"`+newAnchor+`"}`, 400, create)
+	request("PATCH", newComposite, "reader", `{"anchor_lookup":"`+newAnchor+`"}`, 400, create)
+	request("PATCH", newComposite, "reader", `{"anchorRecord@odata.bind":"navigation_parents(`+newAnchor+`)"}`, 400, create)
+	request("PATCH", newComposite, "reader", `{"anchorRecord@odata.bind":"navigation_parents(`+anchorID+`)"}`, 400, create)
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE id=$1`, anchorAttr)
+	request("PATCH", newComposite, "reader", `{}`, 403, create)
+	request("PATCH", newComposite, "admin", `{}`, 400, create)
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE id=$1`, anchorAttr)
+	// A colliding navigation does not let the URL choose an arbitrary FK.
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='anchorRecord' WHERE referencing_attribute_id=$1`, optionalAttr)
+	request("PATCH", newComposite, "reader", `{}`, 400, create)
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='optionalRecord' WHERE referencing_attribute_id=$1`, optionalAttr)
+	request("GET", newAlias, "reader", "", 404, nil)
+	h, _ = request("PATCH", newComposite, "reader", `{"note":"created by composite"}`, 204, create)
+	newID := h.Get("OData-EntityId")
+	if !strings.HasPrefix(newID, rows+"(") || newID == newComposite {
+		t.Fatalf("conditional lookup create identity: %s", newID)
+	}
+	_, raw = request("GET", newAlias+"?$select=code,_anchor_lookup_value,note", "reader", "", 200, nil)
+	var created map[string]any
+	if err := json.Unmarshal([]byte(raw), &created); err != nil || created["code"] != "south" || created["_anchor_lookup_value"] != newAnchor || created["note"] != "created by composite" {
+		t.Fatalf("conditional lookup create: %s", raw)
+	}
+	request("PATCH", newComposite, "reader", `{"note":"must not overwrite"}`, 412, create)
+	request("PATCH", newAlias, "reader", `{"code":"must not overwrite"}`, 412, create)
+	request("PATCH", rows+"(code='different',_anchor_lookup_value="+newAnchor+")", "reader", `{}`, 409, create)
+	request("PATCH", newAlias, "reader", `{"note":"upsert still unsupported"}`, 400, nil)
+	_, raw = request("GET", newID+"/note/$value", "reader", "", 200, nil)
+	if raw != "created by composite" {
+		t.Fatalf("conditional retry overwrote row: %s", raw)
+	}
+
+	// A single-member lookup key plus normal body fields is also valid
+	// without a source Write grant. The earlier row was deleted.
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='lookup_key_rows' AND operation='write'`, role)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_create=true WHERE referencing_attribute_id=$1`, optionalAttr)
+	request("PATCH", alias, "reader", `{"code":"new north","optionalRecord@odata.bind":"navigation_parents(`+newAnchor+`)"}`, 204, create)
+	_, raw = request("GET", alias+"/_optional_lookup_value/$value", "reader", "", 200, nil)
+	if raw != newAnchor {
+		t.Fatalf("explicit non-key binding: %s", raw)
+	}
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_create=false WHERE referencing_attribute_id=$1`, optionalAttr)
+	request("GET", alias+"?$select=code", "reader", "", 200, nil)
+	exec(`INSERT INTO role_grants VALUES($1,'lookup_key_rows','write','global')`, role)
+	// Concurrent single and overlapping composite conditional addresses
+	// must not create two rows or return a mutable conflict as success.
+	raceAlias := rows + "(_anchor_lookup_value=" + batchAnchor + ")"
+	start := make(chan struct{})
+	type attempt struct {
+		status int
+		err    error
+	}
+	results := make(chan attempt, 2)
+	for _, path := range []string{raceAlias, rows + "(code='race',_anchor_lookup_value=" + batchAnchor + ")"} {
+		go func(path string) {
+			<-start
+			req, err := http.NewRequestWithContext(ctx, "PATCH", origin+path, strings.NewReader(`{"code":"race"}`))
+			if err != nil {
+				results <- attempt{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer reader")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("If-None-Match", "*")
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				results <- attempt{err: err}
+				return
+			}
+			res.Body.Close()
+			results <- attempt{status: res.StatusCode}
+		}(path)
+	}
+	close(start)
+	outcomes := map[int]int{}
+	for range 2 {
+		got := <-results
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		outcomes[got.status]++
+	}
+	if outcomes[204] != 1 || outcomes[412] != 1 {
+		t.Fatalf("concurrent lookup create: %v", outcomes)
+	}
+	request("DELETE", raceAlias, "reader", "", 204, nil)
+	// Multiple lookup members share the reference limits and each requires
+	// its own create route. A changeset must not commit a prefix.
+	exec(`ALTER TABLE record_data.lookup_key_rows ADD UNIQUE(anchor_lookup,optional_lookup)`)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'dual_lookup','DualLookup',3)`, dualKey, targetTable)
+	exec(`INSERT INTO catalog_entity_key_attributes VALUES($1,$2,$3,1),($1,$2,$4,2)`, dualKey, targetTable, anchorAttr, optionalAttr)
+	dualAlias := rows + "(_anchor_lookup_value=" + batchAnchor + ",_optional_lookup_value=" + anchorID + ")"
+	request("PATCH", dualAlias, "reader", `{"code":"dual"}`, 404, create)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_create=true WHERE referencing_attribute_id=$1`, optionalAttr)
+	line := "PATCH " + dualAlias + " HTTP/1.1\r\nIf-None-Match: *\r\nContent-Type: application/json\r\n\r\n" + `{"code":"dual"}`
+	batch(false, 412, line, line)
+	request("GET", dualAlias, "reader", "", 404, nil)
+	batch(true, 204, line)
+	_, raw = request("GET", dualAlias+"?$select=code,_anchor_lookup_value,_optional_lookup_value", "reader", "", 200, nil)
+	var dual map[string]any
+	if err := json.Unmarshal([]byte(raw), &dual); err != nil || dual["code"] != "dual" || dual["_anchor_lookup_value"] != batchAnchor || dual["_optional_lookup_value"] != anchorID {
+		t.Fatalf("multiple implicit lookup bindings: %s", raw)
+	}
+
 }

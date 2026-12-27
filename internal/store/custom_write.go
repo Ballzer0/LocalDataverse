@@ -686,14 +686,16 @@ func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
 			return "", records.ErrForbidden
 		}
-		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
+		resolved, err = resolveLookupReadableAlternateKey(ctx, tx, p, route, entitySet, alternate)
 		if err != nil {
 			return "", err
 		}
-		values, err = alternateCreateValues(values, resolved)
+		changes.Fields = values
+		changes, err = alternateCreateInputs(ctx, tx, route, changes, resolved)
 		if err != nil {
 			return "", err
 		}
+		values = changes.Fields
 	}
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", values)
 	if err != nil {
