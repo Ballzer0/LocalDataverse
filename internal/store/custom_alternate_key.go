@@ -32,7 +32,7 @@ func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Princ
 	if err != nil {
 		return records.Record{}, err
 	}
-	alternate, err := resolveAlternateKey(ctx, tx, p, route, entitySet, key)
+	alternate, err := resolveLookupReadableAlternateKey(ctx, tx, p, route, entitySet, key)
 	if err != nil {
 		return records.Record{}, err
 	}
@@ -55,6 +55,16 @@ type resolvedAlternateKey struct {
 }
 
 func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
+	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, false)
+}
+
+// A lookup key can identify an existing readable record, including as the
+// target of a single-valued bind. Do not admit lookup addressing members to
+// write-source paths until immutable key/binding semantics are implemented.
+func resolveLookupReadableAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
+	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, true)
+}
+func resolveAlternateKeyMode(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey, allowLookup bool) (resolvedAlternateKey, error) {
 	var out resolvedAlternateKey
 	if len(key) == 0 || len(key) > records.MaxAlternateKeyFields {
 		return out, records.ErrInvalidAlternateKey
@@ -65,13 +75,20 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	}
 	byName := make(map[string]customColumn, len(columns))
 	for _, c := range columns {
-		byName[c.name] = c
+		if c.kind == "LookupValue" {
+			if allowLookup {
+				byName[c.wireName()] = c
+			}
+		} else {
+			byName[c.name] = c
+		}
 	}
-	out.values = maps.Clone(key)
+	out.values = make(records.AlternateKey, len(key))
 	out.temporalKinds = make(map[string]string)
-	var textColumns, integerColumns, decimalColumns, dateColumns, instantColumns, wallColumns []string
-	for name, value := range key {
-		c, ok := byName[name]
+	var textColumns, integerColumns, decimalColumns, dateColumns, instantColumns, wallColumns, lookupColumns []string
+	for wire, value := range key {
+		c, ok := byName[wire]
+		name := c.name
 		if !ok || !recordIdentifier.MatchString(c.name) {
 			return out, records.ErrInvalidAlternateKey
 		}
@@ -81,7 +98,18 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 		if c.secured || c.primary {
 			return out, records.ErrInvalidAlternateKey
 		}
+		if _, duplicate := out.values[name]; duplicate {
+			return out, records.ErrInvalidAlternateKey
+		}
+		out.values[name] = value
 		switch c.kind {
+		case "LookupValue":
+			id, valid := value.GUID()
+			if !allowLookup || !valid || !validCustomGUID(id) {
+				return out, records.ErrInvalidAlternateKey
+			}
+			lookupColumns = append(lookupColumns, name)
+			out.values[name] = records.GUIDValue(strings.ToLower(id))
 		case temporal.DateOnly, temporal.UserLocal, temporal.TimeZoneIndependent:
 			raw, kind, ok := value.TemporalLiteral()
 			if !ok {
@@ -136,7 +164,7 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 		}
 		exact := true
 		for _, name := range d.Attributes {
-			if _, ok := key[name]; !ok {
+			if _, ok := out.values[name]; !ok {
 				exact = false
 				break
 			}
@@ -168,8 +196,9 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
           OR (a.attname=ANY($5::text[]) AND a.atttypid='pg_catalog.numeric'::regtype)
           OR (a.attname=ANY($6::text[]) AND a.atttypid='pg_catalog.date'::regtype)
           OR (a.attname=ANY($7::text[]) AND a.atttypid='pg_catalog.timestamptz'::regtype)
-          OR (a.attname=ANY($8::text[]) AND a.atttypid='pg_catalog.timestamp'::regtype))
-        `, route.relation, matched.Attributes, textColumns, integerColumns, decimalColumns, dateColumns, instantColumns, wallColumns).Scan(&valid)
+          OR (a.attname=ANY($8::text[]) AND a.atttypid='pg_catalog.timestamp'::regtype)
+          OR (a.attname=ANY($9::text[]) AND a.atttypid='pg_catalog.uuid'::regtype))
+        `, route.relation, matched.Attributes, textColumns, integerColumns, decimalColumns, dateColumns, instantColumns, wallColumns, lookupColumns).Scan(&valid)
 	if err != nil {
 		return out, err
 	}
@@ -188,6 +217,8 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 				return out, fmt.Errorf("invalid resolved temporal key")
 			}
 			cast, parameter = temporalCast, canonical
+		} else if _, ok := value.GUID(); ok {
+			cast = "::uuid"
 		} else if _, ok := value.Integer(); ok {
 			cast = "::integer"
 		} else if d, ok := parameter.(decimal.Value); ok {

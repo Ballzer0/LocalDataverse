@@ -13,7 +13,7 @@ import (
 // Path has already been URL-decoded by net/http. Do not decode twice.
 // Commas and parentheses inside quoted OData strings are literal data;
 // doubled apostrophes escape a single apostrophe.
-var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) *= *('(?:[^']|'')*'|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?)(?: *,|$)`)
+var namedKeyPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}|_[a-z][a-z0-9_]{0,62}_value) *= *('(?:[^']|'')*'|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[+-]?[0-9]+(?:\.[0-9]+)?)(?: *,|$)`)
 
 func alternateKeyPath(path string) (string, records.AlternateKey, bool) {
 	set, rest, found := strings.Cut(path, "(")
@@ -44,7 +44,12 @@ func alternateKeyPredicate(rest string) (records.AlternateKey, bool) {
 		if _, duplicate := key[name]; duplicate {
 			return nil, false
 		}
-		if strings.HasPrefix(literal, "'") {
+		if lookupPropertyName.MatchString(name) {
+			if !guid.MatchString(literal) {
+				return nil, false
+			}
+			key[name] = records.GUIDValue(strings.ToLower(literal))
+		} else if strings.HasPrefix(literal, "'") {
 			value := strings.ReplaceAll(literal[1:len(literal)-1], "''", "'")
 			if !records.ValidAlternateKeyValue(value) {
 				return nil, false

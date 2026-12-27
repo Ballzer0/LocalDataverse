@@ -2532,6 +2532,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	}
 	checkBinding(true) // shape is discoverable even without record permissions
 	testLookupProperty(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeRowID, sortKeyPrefix+"2", navLookupID, navRecordID, routeTableID, role)
+	testLookupAlternateKeys(t, ctx, fixtures, requestWithHeaders, base, srv.URL, navTableID, navRecordID, role)
 	if _, err := fixtures.Exec(ctx, `INSERT INTO catalog_lookup_targets VALUES ($1,'Lookup',$2)`, navLookupID, routeTableID); err != nil {
 		t.Fatal(err)
 	}
