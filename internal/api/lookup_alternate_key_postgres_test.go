@@ -117,7 +117,35 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	exec(`INSERT INTO role_grants VALUES($1,'navigation_parents','read','global')`, role)
 	request("GET", alias+"/anchorRecord?$select=title", "reader", "", 200, nil)
 	request("GET", alias+"?$expand=anchorRecord($select=title)", "reader", "", 200, nil)
+	// An annotated source read must refresh the target display name even
+	// if the source version has not changed.
+	lookupPref := `odata.include-annotations="` + formattedTerm + `"`
+	anchorLabel := "_anchor_lookup_value@" + formattedTerm
+	lookupSelect := alias + "?$select=code,_anchor_lookup_value"
+	h, raw = request("GET", lookupSelect, "reader", "", 200, nil, lookupPref)
+	var display map[string]any
+	if err := json.Unmarshal([]byte(raw), &display); err != nil || display[anchorLabel] != "Navigation target" || h.Get("ETag") == "" {
+		t.Fatalf("alternate lookup formatted: %s", raw)
+	}
+	sourceTag := h.Get("ETag")
+	exec(`UPDATE record_data.navigation_parents SET title='Renamed anchor' WHERE id=$1`, anchorID)
+	h, raw = request("GET", lookupSelect, "reader", "", 200, http.Header{"If-None-Match": {sourceTag}}, lookupPref)
+	if err := json.Unmarshal([]byte(raw), &display); err != nil || display[anchorLabel] != "Renamed anchor" || h.Get("ETag") != sourceTag {
+		t.Fatalf("renamed lookup formatted: %s", raw)
+	}
+	exec(`UPDATE record_data.navigation_parents SET title='Navigation target' WHERE id=$1`, anchorID)
+	media, readBody := batchBody(t, "GET "+lookupSelect+" HTTP/1.1\r\nPrefer: "+lookupPref+"\r\n\r\n", batchGET(lookupSelect))
+	h, readBody = request("POST", base+"$batch", "reader", readBody, 200, http.Header{"Content-Type": {media}})
+	parts := readBatchResults(t, 200, h, io.NopCloser(strings.NewReader(readBody)))
+	if len(parts) != 2 || parts[0].status != 200 || !strings.Contains(parts[0].body, anchorLabel) || parts[1].status != 200 || strings.Contains(parts[1].body, anchorLabel) {
+		t.Fatalf("lookup annotation inner batch: %+v", parts)
+	}
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
+	h, raw = request("GET", lookupSelect, "reader", "", 200, http.Header{"If-None-Match": {sourceTag}}, lookupPref)
+	if strings.Contains(raw, anchorLabel) || strings.Contains(raw, "Navigation target") || h.Get("ETag") != sourceTag {
+		t.Fatalf("revoked lookup label on conditional read: %s", raw)
+	}
+
 	// Update-only operations require independent Read and Write, and
 	// preserve the exact physical key even if a navigation has a different
 	// name. The create binding opt-in is still off for both creating paths.
@@ -159,6 +187,11 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	_, raw = request("GET", alias+"/_optional_lookup_value/$value", "reader", "", 200, nil)
 	if raw != anchorID {
 		t.Fatalf("non-key lookup mutation: %s", raw)
+	}
+	_, raw = request("GET", composite+"?$select=_anchor_lookup_value,_optional_lookup_value", "admin", "", 200, nil, lookupPref)
+	display = map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &display); err != nil || display[anchorLabel] != "Navigation target" || display["_optional_lookup_value@"+formattedTerm] != "Navigation target" {
+		t.Fatalf("same target grouped display: %s", raw)
 	}
 	request("DELETE", composite+"/optionalRecord/$ref", "admin", "", 204, nil)
 	// Even reviewed migration-side triggers cannot silently move the
@@ -231,6 +264,16 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	if raw != targetID {
 		t.Fatalf("resolved binding: %s", raw)
 	}
+	exec(`INSERT INTO role_grants VALUES($1,'navigation_parents','read','global')`, role)
+	_, raw = request("GET", src+"/keyRow?$select=_anchor_lookup_value", "reader", "", 200, nil, lookupPref)
+	if !strings.Contains(raw, anchorLabel) || !strings.Contains(raw, "Navigation target") {
+		t.Fatalf("lookup label in navigation: %s", raw)
+	}
+	_, raw = request("GET", src+"?$expand=keyRow($select=_anchor_lookup_value)", "reader", "", 200, nil, lookupPref)
+	if !strings.Contains(raw, anchorLabel) || !strings.Contains(raw, "Navigation target") {
+		t.Fatalf("lookup label in expanded record: %s", raw)
+	}
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
 	h, _ = request("POST", base+"lookup_key_refs", "reader", `{"title":"created","keyRow@odata.bind":"`+strings.TrimPrefix(alias, base)+`"}`, 204, nil)
 	_, raw = request("GET", h.Get("OData-EntityId")+"/_linked_lookup_value/$value", "reader", "", 200, nil)
 	if raw != targetID {
@@ -344,6 +387,12 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	postRef(selfAlias+"/selfChildren", src, "admin", 400)
 	request("DELETE", selfAlias+"/selfChildren("+sourceID+")/$ref", "admin", "", 400, nil)
 	request("GET", selfAlias, "reader", "", 200, nil)
+	_, raw = request("GET", selfAlias+"?$select=_self_lookup_value", "reader", "", 200, nil, lookupPref)
+	display = map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &display); err != nil || display["_self_lookup_value@"+formattedTerm] != "source" {
+		t.Fatalf("self lookup formatted label: %s", raw)
+	}
+
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='lookup_key_rows' AND operation='read'`, role)
 	request("PATCH", src, "reader", bind, 403, match)
 	request("GET", alias, "reader", "", 403, nil)
@@ -487,6 +536,28 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 		t.Fatalf("multiple implicit lookup bindings: %s", raw)
 	}
 
+	// Two GUIDs on the same target route must map to their own names;
+	// batching may not conflate the source column or target identity.
+	_, raw = request("GET", dualAlias+"?$select=_anchor_lookup_value,_optional_lookup_value", "reader", "", 200, nil, lookupPref)
+	display = map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &display); err != nil || display[anchorLabel] != "Batch anchor" || display["_optional_lookup_value@"+formattedTerm] != "Navigation target" {
+		t.Fatalf("distinct target names in one route: %s", raw)
+	}
+	_, raw = request("GET", rows+"?$select=_anchor_lookup_value,_optional_lookup_value&$orderby=code", "reader", "", 200, nil, lookupPref)
+	var listed struct {
+		Value []map[string]any `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(raw), &listed); err != nil || len(listed.Value) != 3 {
+		t.Fatalf("lookup list annotations: %s", raw)
+	}
+	names := map[string]string{anchorID: "Navigation target", newAnchor: "New anchor", batchAnchor: "Batch anchor"}
+	for _, r := range listed.Value {
+		for _, field := range []string{"_anchor_lookup_value", "_optional_lookup_value"} {
+			if id, ok := r[field].(string); ok && r[field+"@"+formattedTerm] != names[id] {
+				t.Fatalf("cross-row lookup display: %s", raw)
+			}
+		}
+	}
 	// Unconditional upsert is authorized on both branches before the
 	// server checks whether the alias matches an existing row.
 	for _, g := range [][2]string{{"lookup_key_rows", "create"}, {"lookup_key_rows", "write"}, {"lookup_key_rows", "read"}, {"lookup_key_rows", "append"}, {"navigation_parents", "read"}, {"navigation_parents", "appendto"}} {

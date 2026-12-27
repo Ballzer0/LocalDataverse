@@ -281,6 +281,9 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		if err := addChoiceFormattedValues(ctx, tx, route.tableID, projected, page.Rows); err != nil {
 			return records.RecordPage{}, err
 		}
+		if err := addLookupFormattedValues(ctx, tx, p, route, projected, page.Rows); err != nil {
+			return records.RecordPage{}, err
+		}
 	}
 	return page, nil
 }

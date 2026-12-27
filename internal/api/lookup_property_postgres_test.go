@@ -55,6 +55,81 @@ func testLookupProperty(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	}
 	request("GET", first+"/parentAccount", "reader", "", 403, nil)
 	request("GET", base+"navigation_parents("+targetID+")", "reader", "", 403, nil)
+	// The same source GUID is readable without granting target data.
+	pref := `odata.include-annotations="*"`
+	term := alias + "@" + formattedTerm
+	readLabel := func(who string, want *string) {
+		t.Helper()
+		_, body := request("GET", first+"?$select="+alias, who, "", 200, nil, pref)
+		var data map[string]any
+		if err := json.Unmarshal([]byte(body), &data); err != nil || data[alias] != targetID {
+			t.Fatalf("lookup annotation raw GUID: %s", body)
+		}
+		label, exists := data[term]
+		if (want == nil && exists) || (want != nil && (!exists || label != *want)) || strings.Contains(body, "Protected target data") {
+			t.Fatalf("lookup display label: %s", body)
+		}
+	}
+	title := "Navigation target"
+	readLabel("reader", nil)
+	readLabel("admin", &title)
+	exec(`INSERT INTO role_grants VALUES($1,'navigation_parents','read','global')`, role)
+	readLabel("reader", &title)
+	// The target's primary name is independently secured. A target table
+	// Read grant alone must not authorize the display text.
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=(SELECT id FROM catalog_tables WHERE entity_set_name='navigation_parents') AND logical_name='title'`)
+	readLabel("reader", nil)
+	readLabel("admin", &title)
+	exec(`INSERT INTO role_field_grants VALUES($1,'navigation_parents','title','read')`, role)
+	readLabel("reader", &title)
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='navigation_parents' AND field='title'`, role)
+	readLabel("reader", nil)
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=(SELECT id FROM catalog_tables WHERE entity_set_name='navigation_parents') AND logical_name='title'`)
+	// No fallback to arbitrary text or a UUID when the declared name is
+	// absent, non-string, or null; a corrupt physical mapping fails closed
+	// only for an authorized requested annotation.
+	exec(`UPDATE catalog_tables SET primary_name='' WHERE entity_set_name='navigation_parents'`)
+	readLabel("reader", nil)
+	exec(`UPDATE catalog_tables SET primary_name='id' WHERE entity_set_name='navigation_parents'`)
+	readLabel("reader", nil)
+	exec(`UPDATE catalog_tables SET primary_name='title' WHERE entity_set_name='navigation_parents'`)
+	exec(`ALTER TABLE record_data.navigation_parents ALTER COLUMN title DROP NOT NULL`)
+	exec(`UPDATE record_data.navigation_parents SET title=NULL WHERE id=$1`, targetID)
+	readLabel("reader", nil)
+	exec(`UPDATE record_data.navigation_parents SET title=$2 WHERE id=$1`, targetID, title)
+	exec(`ALTER TABLE record_data.navigation_parents ALTER COLUMN title SET NOT NULL`)
+	exec(`ALTER TABLE record_data.navigation_parents ADD COLUMN bad_display integer DEFAULT 42`)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_secured)
+		SELECT gen_random_uuid(),id,'bad_display','BadDisplay','String',true FROM catalog_tables WHERE entity_set_name='navigation_parents'`)
+	exec(`UPDATE catalog_tables SET primary_name='bad_display' WHERE entity_set_name='navigation_parents'`)
+	readLabel("reader", nil)
+	request("GET", first+"?$select="+alias, "admin", "", 500, nil, pref)
+	request("GET", first+"?$select="+alias, "admin", "", 200, nil)
+	exec(`UPDATE catalog_tables SET primary_name='title' WHERE entity_set_name='navigation_parents'`)
+	exec(`DELETE FROM catalog_attributes WHERE table_id=(SELECT id FROM catalog_tables WHERE entity_set_name='navigation_parents') AND logical_name='bad_display'`)
+	exec(`ALTER TABLE record_data.navigation_parents DROP COLUMN bad_display`)
+	readLabel("reader", &title)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
+	readLabel("reader", nil)
+	// A source field revocation removes both the GUID and annotation,
+	// regardless of independently readable target data.
+	exec(`INSERT INTO role_grants VALUES($1,'navigation_parents','read','global')`, role)
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='read'`, role)
+	_, body := request("GET", first+"?$select="+alias, "reader", "", 200, nil, pref)
+	if strings.Contains(body, alias) || strings.Contains(body, title) {
+		t.Fatalf("revoked lookup leaked name: %s", body)
+	}
+	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','parent_lookup','read')`, role)
+	_, body = request("GET", first+"?$select=title", "reader", "", 200, nil, pref)
+	if strings.Contains(body, alias) || strings.Contains(body, title) {
+		t.Fatalf("unprojected lookup leaked name: %s", body)
+	}
+	_, body = request("GET", collection+"("+nullID+")?$select="+alias, "reader", "", 200, nil, pref)
+	if strings.Contains(body, term) {
+		t.Fatalf("null lookup got annotation: %s", body)
+	}
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
+
 	h, raw = request("GET", path, "reader", "", 200, nil)
 	assertJSONProperty(t, h, raw, "$metadata#fixture_records("+sourceID+")/"+alias, targetID)
 	_, raw = request("GET", path+"/$value", "reader", "", 200, nil)
