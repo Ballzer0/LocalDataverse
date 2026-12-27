@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -33,13 +34,19 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	const sourceID = "28596acc-1c8f-441f-b1e6-c902338889d8"
 	const missing = "28596acc-1c8f-441f-b1e6-c902338889d9"
 	const optionalAttr = "28596acc-1c8f-441f-b1e6-c902338889da"
+	const linkedKey = "28596acc-1c8f-441f-b1e6-c902338889db"
+	const manyRel = "28596acc-1c8f-441f-b1e6-c902338889dc"
+	const selfAttr = "28596acc-1c8f-441f-b1e6-c902338889dd"
+	const selfKey = "28596acc-1c8f-441f-b1e6-c902338889de"
 	defer func() {
 		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity IN ('lookup_key_rows','lookup_key_refs')`, role)
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='lookup_key_rows'`, role)
 		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
-		exec(`DELETE FROM catalog_entity_keys WHERE table_id=$1`, targetTable)
-		exec(`DELETE FROM catalog_one_to_many_relationships WHERE referencing_attribute_id IN ($1,$2,$3)`, anchorAttr, linkedAttr, optionalAttr)
-		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id IN ($1,$2,$3)`, anchorAttr, linkedAttr, optionalAttr)
+		exec(`DELETE FROM catalog_many_to_many_relationships WHERE id=$1`, manyRel)
+		exec(`DROP TABLE IF EXISTS record_data.lookup_key_edges`)
+		exec(`DELETE FROM catalog_entity_keys WHERE table_id IN ($1,$2)`, targetTable, sourceTable)
+		exec(`DELETE FROM catalog_one_to_many_relationships WHERE referencing_attribute_id IN ($1,$2,$3,$4)`, anchorAttr, linkedAttr, optionalAttr, selfAttr)
+		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id IN ($1,$2,$3,$4)`, anchorAttr, linkedAttr, optionalAttr, selfAttr)
 		exec(`DELETE FROM catalog_record_routes WHERE table_id IN ($1,$2)`, targetTable, sourceTable)
 		exec(`DELETE FROM catalog_attributes WHERE table_id IN ($1,$2)`, targetTable, sourceTable)
 		exec(`DELETE FROM catalog_tables WHERE id IN ($1,$2)`, targetTable, sourceTable)
@@ -224,6 +231,114 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	if raw != targetID {
 		t.Fatalf("resolved create binding: %s", raw)
 	}
+	// Reverse collection reference mutation through a lookup-key parent
+	// and through a distinct lookup-key child. Disable implicit key rename
+	// regardless of whether the child is addressed by body, $id or segment.
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reverse_navigation=true,allow_reverse_reference_write=true WHERE referencing_attribute_id IN ($1,$2,$3)`, anchorAttr, linkedAttr, optionalAttr)
+	postRef := func(path, target, who string, status int) {
+		request("POST", path+"/$ref", who, `{"@odata.id":"`+origin+target+`"}`, status, nil)
+	}
+	queryRef := func(path, target string) string {
+		return path + "/$ref?$id=" + url.QueryEscape(origin+target)
+	}
+	anchorPath := base + "navigation_parents(" + anchorID + ")"
+	optionalReverse := anchorPath + "/optionalKeyRows"
+	postRef(optionalReverse, composite, "reader", 403)
+	postRef(optionalReverse, composite, "admin", 204)
+	_, raw = request("GET", alias+"/_optional_lookup_value/$value", "reader", "", 200, nil)
+	if raw != anchorID {
+		t.Fatalf("reverse non-key lookup assignment: %s", raw)
+	}
+	request("DELETE", queryRef(optionalReverse, composite), "admin", "", 204, nil)
+	postRef(anchorPath+"/keyRows", alias, "admin", 400)
+	request("DELETE", queryRef(anchorPath+"/keyRows", alias), "admin", "", 400, nil)
+	request("DELETE", anchorPath+"/keyRows(_anchor_lookup_value="+anchorID+")/$ref", "admin", "", 400, nil)
+	request("GET", alias, "reader", "", 200, nil)
+
+	// A lookup-key parent can also address its children through the
+	// normal reverse path. Preserve the parent version.
+	exec(`DELETE FROM record_data.lookup_key_refs WHERE id<>$1`, sourceID)
+	h, _ = request("GET", alias, "reader", "", 200, nil)
+	parentTag := h.Get("ETag")
+	request("DELETE", alias+"/keyRefs("+sourceID+")/$ref", "reader", "", 204, nil)
+	postRef(composite+"/keyRefs", src, "reader", 204)
+	_, raw = request("GET", src+"/_linked_lookup_value/$value", "reader", "", 200, nil)
+	if raw != targetID {
+		t.Fatalf("reverse lookup-key parent: %s", raw)
+	}
+
+	// Now declare a second table's own lookup key. Both directions of
+	// a pure N:N association must accept private GUID resolution without
+	// changing either endpoint's lookup value.
+	exec(`ALTER TABLE record_data.lookup_key_refs ADD UNIQUE(linked_lookup)`)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'linked_key','LinkedKey',1)`, linkedKey, sourceTable)
+	exec(`INSERT INTO catalog_entity_key_attributes VALUES($1,$2,$3,1)`, linkedKey, sourceTable, linkedAttr)
+	linkedAlias := base + "lookup_key_refs(_linked_lookup_value=" + targetID + ")"
+	request("GET", linkedAlias, "reader", "", 200, nil)
+	postRef(alias+"/keyRefs", linkedAlias, "reader", 400)
+	request("DELETE", queryRef(alias+"/keyRefs", linkedAlias), "reader", "", 400, nil)
+	exec(`CREATE TABLE record_data.lookup_key_edges(left_id uuid NOT NULL REFERENCES record_data.lookup_key_rows(id), right_id uuid NOT NULL REFERENCES record_data.lookup_key_refs(id),UNIQUE(left_id,right_id))`)
+	exec(`INSERT INTO catalog_many_to_many_relationships VALUES($1,'LookupKeyMany',$2,$3,'left_id','right_id','manyKeyRefs','manyKeyRows','lookup_key_edges',true,true)`, manyRel, targetTable, sourceTable)
+	manyForward, manyReverse := composite+"/manyKeyRefs", linkedAlias+"/manyKeyRows"
+	queryCount := func(path, who, want string) {
+		t.Helper()
+		_, raw := request("GET", path+"/$count", who, "", 200, nil)
+		if raw != want {
+			t.Fatalf("collection count %s: %s; want %s", path, raw, want)
+		}
+	}
+	postRef(manyForward, linkedAlias, "reader", 403)
+	exec(`INSERT INTO role_grants VALUES($1,'lookup_key_rows','append','global'),($1,'lookup_key_refs','appendto','global')`, role)
+	postRef(manyForward, linkedAlias, "reader", 204)
+	queryCount(manyForward, "reader", "1")
+	queryCount(manyReverse, "reader", "1")
+	postRef(manyReverse, alias, "reader", 204)
+	queryCount(manyForward, "reader", "1")
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='lookup_key_refs' AND operation='appendto'`, role)
+	request("DELETE", queryRef(manyReverse, alias), "reader", "", 403, nil)
+	exec(`INSERT INTO role_grants VALUES($1,'lookup_key_refs','appendto','global')`, role)
+	request("DELETE", manyReverse+"(_anchor_lookup_value="+anchorID+")/$ref", "reader", "", 204, nil)
+	queryCount(manyForward, "reader", "0")
+	postRef(manyReverse, alias, "reader", 204)
+	request("DELETE", queryRef(manyForward, linkedAlias), "reader", "", 204, nil)
+	queryCount(manyReverse, "reader", "0")
+	postRef(manyForward, base+"lookup_key_refs(_linked_lookup_value="+missing+")", "reader", 404)
+	postRef(absent+"/manyKeyRefs", linkedAlias, "reader", 404)
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE id=$1`, linkedAttr)
+	postRef(manyForward, linkedAlias, "reader", 403)
+	postRef(manyForward, linkedAlias, "admin", 400)
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE id=$1`, linkedAttr)
+	exec(`ALTER TABLE record_data.lookup_key_refs DROP CONSTRAINT lookup_key_refs_linked_lookup_key`)
+	postRef(manyForward, linkedAlias, "reader", 500)
+	exec(`ALTER TABLE record_data.lookup_key_refs ADD UNIQUE(linked_lookup)`)
+	// Atomic collection changesets must not leak an edge when the second
+	// operation would rename the child's addressing lookup.
+	postLine := func(path, target string) string {
+		return "POST " + path + "/$ref HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + `{"@odata.id":"` + origin + target + `"}`
+	}
+	batch(false, 400, postLine(manyForward, linkedAlias), postLine(alias+"/keyRefs", linkedAlias))
+	queryCount(manyForward, "reader", "0")
+	batch(true, 204, postLine(manyForward, linkedAlias))
+	queryCount(manyReverse, "reader", "1")
+	batch(true, 204, "DELETE "+manyReverse+"(_anchor_lookup_value="+anchorID+")/$ref HTTP/1.1\r\n\r\n")
+	queryCount(manyForward, "reader", "0")
+	h, _ = request("GET", alias, "reader", "", 200, nil)
+	if h.Get("ETag") != parentTag {
+		t.Fatal("collection mutation changed the non-mutated parent identity or version")
+	}
+	// Self-reverse mutation can otherwise rename the parent's addressing
+	// member when source and GUID-addressed child are the same row.
+	exec(`ALTER TABLE record_data.lookup_key_refs ADD COLUMN self_lookup uuid UNIQUE REFERENCES record_data.lookup_key_refs(id)`)
+	exec(`UPDATE record_data.lookup_key_refs SET self_lookup=id WHERE id=$1`, sourceID)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,allow_lookup_property_read) VALUES($1,$2,'self_lookup','SelfLookup','Lookup',true)`, selfAttr, sourceTable)
+	exec(`INSERT INTO catalog_lookup_targets VALUES($1,'Lookup',$2)`, selfAttr, sourceTable)
+	exec(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reference_write,allow_reverse_navigation,allow_reverse_reference_write) VALUES(gen_random_uuid(),'LookupKeySelf',$1,$2,'selfChildren','selfParent',true,true,true,true)`, selfAttr, sourceTable)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'self_key','SelfKey',2)`, selfKey, sourceTable)
+	exec(`INSERT INTO catalog_entity_key_attributes VALUES($1,$2,$3,1)`, selfKey, sourceTable, selfAttr)
+	selfAlias := base + "lookup_key_refs(_self_lookup_value=" + sourceID + ")"
+	postRef(selfAlias+"/selfChildren", src, "admin", 400)
+	request("DELETE", selfAlias+"/selfChildren("+sourceID+")/$ref", "admin", "", 400, nil)
+	request("GET", selfAlias, "reader", "", 200, nil)
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='lookup_key_rows' AND operation='read'`, role)
 	request("PATCH", src, "reader", bind, 403, match)
 	request("GET", alias, "reader", "", 403, nil)

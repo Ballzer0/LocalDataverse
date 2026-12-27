@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
@@ -59,9 +60,14 @@ func changeCustomCollectionReference(ctx context.Context, tx pgx.Tx, p security.
 	// Validate any alternate target before inspecting either endpoint.
 	var alternate *resolvedAlternateKey
 	if target.Alternate != nil {
-		resolved, err := resolveAlternateKey(ctx, tx, p, child, lookup.targetSet, target.Alternate)
+		resolved, err := resolveLookupReadableAlternateKey(ctx, tx, p, child, lookup.targetSet, target.Alternate)
 		if err != nil {
 			return err
+		}
+		// A reverse association is a real child FK assignment; it cannot
+		// change (or even repeat) a member of the child's addressing key.
+		if slices.Contains(resolved.columns, ref.field.column) {
+			return records.ErrInvalidUpdate
 		}
 		alternate = &resolved
 	}
@@ -85,6 +91,13 @@ func changeCustomCollectionReference(ctx context.Context, tx pgx.Tx, p security.
 			return err
 		}
 	}
+	// In self-relationships the parent address can identify the very
+	// child being changed, even when the child uses a primary GUID.
+	// Protect that addressing key just as we protect the child's key.
+	sameRow := parent.tableID == child.tableID && id == targetID
+	if sameRow && ref.alternate != nil && slices.Contains(ref.alternate.columns, field.column) {
+		return records.ErrInvalidUpdate
+	}
 	if remove {
 		// Never detach a child from a different parent. Lock the matching
 		// child inside this transaction before clearing the shared lookup.
@@ -102,6 +115,16 @@ func changeCustomCollectionReference(ctx context.Context, tx pgx.Tx, p security.
 	}
 	if err := updateCustomFields(ctx, tx, child, targetID, []customWriteField{field}); err != nil {
 		return err
+	}
+	if alternate != nil {
+		if err := requireAlternateIdentity(ctx, tx, child, *alternate, targetID); err != nil {
+			return err
+		}
+	}
+	if sameRow && ref.alternate != nil {
+		if err := requireAlternateIdentity(ctx, tx, parent, *ref.alternate, id); err != nil {
+			return err
+		}
 	}
 	return nil
 }
