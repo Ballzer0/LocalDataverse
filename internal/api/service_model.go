@@ -49,8 +49,13 @@ type csdlPropertyAnnotation struct {
 }
 
 type csdlNavigationProperty struct {
-	Name string `xml:"Name,attr"`
-	Type string `xml:"Type,attr"`
+	Name       string                     `xml:"Name,attr"`
+	Type       string                     `xml:"Type,attr"`
+	Constraint *csdlReferentialConstraint `xml:"ReferentialConstraint,omitempty"`
+}
+type csdlReferentialConstraint struct {
+	Property           string `xml:"Property,attr"`
+	ReferencedProperty string `xml:"ReferencedProperty,attr"`
 }
 
 type csdlNavigationBinding struct {
@@ -109,7 +114,7 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			switch prop.Kind {
 			case "String", "Memo":
 				d.Type = "Edm.String"
-			case "Uniqueidentifier":
+			case "Uniqueidentifier", "LookupValue":
 				d.Type = "Edm.Guid"
 			case "Boolean":
 				d.Type = "Edm.Boolean"
@@ -129,7 +134,7 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			default:
 				return "", fmt.Errorf("unsupported record model property kind")
 			}
-			if prop.ReadOnly && (prop.Kind == "Boolean" || prop.Kind == "Integer" || prop.Kind == "Picklist" || prop.Kind == "Memo" || prop.Kind == "BigInt" || prop.Kind == "Decimal" || prop.Kind == "Double" || prop.Kind == "DateOnly" || prop.Kind == "UserLocal" || prop.Kind == "TimeZoneIndependent") {
+			if prop.ReadOnly && (prop.Kind == "LookupValue" || prop.Kind == "Boolean" || prop.Kind == "Integer" || prop.Kind == "Picklist" || prop.Kind == "Memo" || prop.Kind == "BigInt" || prop.Kind == "Decimal" || prop.Kind == "Double" || prop.Kind == "DateOnly" || prop.Kind == "UserLocal" || prop.Kind == "TimeZoneIndependent") {
 				d.Annotations = []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}
 			}
 			if prop.Name == set.PrimaryKey {
@@ -144,7 +149,11 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			if nav.Collection {
 				targetType = "Collection(" + targetType + ")"
 			}
-			typ.Navigation = append(typ.Navigation, csdlNavigationProperty{Name: nav.Name, Type: targetType})
+			entry := csdlNavigationProperty{Name: nav.Name, Type: targetType}
+			if nav.LookupProperty != "" {
+				entry.Constraint = &csdlReferentialConstraint{Property: nav.LookupProperty, ReferencedProperty: nav.TargetPrimaryKey}
+			}
+			typ.Navigation = append(typ.Navigation, entry)
 			bindingSet.Bindings = append(bindingSet.Bindings, csdlNavigationBinding{Path: nav.Name, Target: nav.TargetSet})
 		}
 		if err := typeEncoder.Encode(typ); err != nil {

@@ -13,7 +13,7 @@ import (
 
 func customPropertyPath(path string) (records.RecordReference, string, bool) {
 	prefix, property, found := strings.Cut(path, "/")
-	if !found || !customProperty.MatchString(property) {
+	if !found || !customReadableProperty(property) {
 		return records.RecordReference{}, "", false
 	}
 	source, ok := parseCustomRecordAddress(prefix)

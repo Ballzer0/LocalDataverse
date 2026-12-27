@@ -1,0 +1,142 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// A lookup property is a source field's GUID, not a navigation grant.
+// The ordinary fixture has different logical and navigation names, and the
+// reader has no target table grant when this scenario begins.
+func testLookupProperty(t *testing.T, ctx context.Context, db *pgxpool.Pool,
+	request func(string, string, string, string, int, http.Header, ...string) (http.Header, string),
+	base, collection, sourceID, nullID, lookupID, targetID, sourceTableID, role string) {
+	t.Helper()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := collection + "(" + sourceID + ")"
+	alias := "_parent_lookup_value"
+	path := first + "/" + alias
+	exec(`UPDATE catalog_attributes SET allow_lookup_property_read=true WHERE id=$1`, lookupID)
+	defer func() {
+		exec(`UPDATE catalog_attributes SET allow_lookup_property_read=false WHERE id=$1`, lookupID)
+		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='read'`, role)
+	}()
+	_, raw := request("GET", first+"?$select="+alias, "reader", "", 200, nil)
+	if strings.Contains(raw, alias) {
+		t.Fatalf("secured lookup GUID leaked: %s", raw)
+	}
+	request("GET", path, "reader", "", 404, nil)
+	request("GET", path+"/$value", "reader", "", 404, nil)
+	request("GET", collection+"/$count?$filter="+url.QueryEscape(alias+" eq "+targetID), "reader", "", 403, nil)
+	h, raw := request("GET", path, "admin", "", 200, nil)
+	assertJSONProperty(t, h, raw, "$metadata#fixture_records("+sourceID+")/"+alias, targetID)
+	exec(`INSERT INTO role_field_grants VALUES($1,'fixture_records','parent_lookup','read')`, role)
+	_, raw = request("GET", first+"?$select="+alias, "reader", "", 200, nil)
+	var row map[string]any
+	if err := json.Unmarshal([]byte(raw), &row); err != nil || row[alias] != targetID || row["id"] != sourceID || len(row) != 3 {
+		t.Fatalf("lookup GUID projection: %s", raw)
+	}
+	_, raw = request("GET", first, "reader", "", 200, nil)
+	if !strings.Contains(raw, `"`+alias+`":"`+targetID+`"`) || strings.Contains(raw, "Protected target data") || strings.Contains(raw, "Navigation target") {
+		t.Fatalf("lookup property default projection: %s", raw)
+	}
+	request("GET", first+"/parentAccount", "reader", "", 403, nil)
+	request("GET", base+"navigation_parents("+targetID+")", "reader", "", 403, nil)
+	h, raw = request("GET", path, "reader", "", 200, nil)
+	assertJSONProperty(t, h, raw, "$metadata#fixture_records("+sourceID+")/"+alias, targetID)
+	_, raw = request("GET", path+"/$value", "reader", "", 200, nil)
+	if raw != targetID {
+		t.Fatalf("lookup raw GUID: %s", raw)
+	}
+	request("GET", collection+"("+nullID+")/"+alias, "reader", "", 204, nil)
+	_, raw = request("GET", collection+"("+nullID+")?$select="+alias, "reader", "", 200, nil)
+	if !strings.Contains(raw, `"`+alias+`":null`) {
+		t.Fatalf("null lookup: %s", raw)
+	}
+	var nonnull, nulls int
+	if err := db.QueryRow(ctx, `SELECT count(*) FILTER(WHERE parent_lookup=$1),count(*) FILTER(WHERE parent_lookup IS NULL) FROM record_data.fixture_records`, targetID).Scan(&nonnull, &nulls); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		filter string
+		count  int
+	}{
+		{alias + " eq " + targetID, nonnull}, {alias + " eq null", nulls}, {alias + " ne null", nonnull},
+		{"not (" + alias + " eq " + targetID + ")", nulls},
+	} {
+		_, raw = request("GET", collection+"/$count?$filter="+url.QueryEscape(tc.filter), "reader", "", 200, nil)
+		if raw != strconv.Itoa(min(tc.count, 5000)) {
+			t.Fatalf("lookup count %s: %s", tc.filter, raw)
+		}
+	}
+	request("GET", collection+"/$count?$filter="+url.QueryEscape(alias+" eq '"+targetID+"'"), "reader", "", 400, nil)
+	request("GET", collection+"?$orderby="+alias, "reader", "", 400, nil)
+	request("GET", collection+"?$orderby=parent_lookup", "reader", "", 400, nil)
+	request("GET", first+"?$select=parent_lookup", "admin", "", 400, nil)
+	request("GET", first+"?$select=_parentAccount_value", "admin", "", 400, nil)
+	request("PATCH", first, "admin", `{"`+alias+`":"`+targetID+`"}`, 400, http.Header{"If-Match": []string{"*"}})
+	request("PUT", path, "admin", `{"value":"`+targetID+`"}`, 400, nil)
+	request("DELETE", path, "admin", "", 400, nil)
+	request("GET", first+"?$expand="+alias, "admin", "", 400, nil)
+	_, raw = request("GET", base+"$metadata", "reader", "", 200, nil)
+	var doc struct {
+		Types []csdlRecordType `xml:"DataServices>Schema>EntityType"`
+	}
+	if err := xml.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatal(err)
+	}
+	found, ref := false, false
+	for _, typ := range doc.Types {
+		if typ.Name == "testcatalogroute" {
+			for _, p := range typ.Properties {
+				if p.Name == alias {
+					found = p.Type == "Edm.Guid" && len(p.Annotations) == 1
+				}
+			}
+			for _, n := range typ.Navigation {
+				if n.Name == "parentAccount" {
+					ref = n.Constraint != nil && n.Constraint.Property == alias && n.Constraint.ReferencedProperty == "id"
+				}
+			}
+		}
+	}
+	if !found || !ref {
+		t.Fatal("lookup CSDL property/constraint missing")
+	}
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='fixture_records' AND field='parent_lookup' AND operation='read'`, role)
+	request("GET", path, "reader", "", 404, nil)
+	request("GET", collection+"/$count?$filter="+url.QueryEscape("title eq 'x' or "+alias+" eq "+targetID), "reader", "", 403, nil)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='fixture_records' AND operation='read'`, role)
+	request("GET", path, "reader", "", 403, nil)
+	exec(`INSERT INTO role_grants VALUES($1,'fixture_records','read','global')`, role)
+	// An extra catalog target makes this ordinary property ambiguous.
+	exec(`INSERT INTO catalog_lookup_targets VALUES ($1,'Lookup',$2)`, lookupID, sourceTableID)
+	request("GET", path, "admin", "", 500, nil)
+	_, raw = request("GET", base+"$metadata", "reader", "", 200, nil)
+	if strings.Contains(raw, `Name="`+alias+`"`) {
+		t.Fatal("ambiguous lookup advertised")
+	}
+	exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id=$1 AND target_table_id=$2`, lookupID, sourceTableID)
+	exec(`ALTER TABLE record_data.fixture_records DROP CONSTRAINT fixture_records_parent_lookup_fkey`)
+	request("GET", path, "admin", "", 500, nil)
+	exec(`ALTER TABLE record_data.fixture_records ADD FOREIGN KEY(parent_lookup) REFERENCES record_data.navigation_parents(id)`)
+	request("GET", path, "admin", "", 200, nil)
+	if _, err := db.Exec(ctx, `UPDATE catalog_attributes SET allow_lookup_property_read=true WHERE table_id=$1 AND logical_name='title'`, sourceTableID); err == nil {
+		t.Fatal("non-Lookup opt-in accepted")
+	}
+	exec(`UPDATE catalog_attributes SET allow_lookup_property_read=false WHERE id=$1`, lookupID)
+	request("GET", path, "admin", "", 404, nil)
+}

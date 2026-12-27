@@ -116,8 +116,8 @@ const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','P
         )`
 
 func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,
-        `+scalarPhysicalColumnSQL+`, a.attribute_type <> 'Picklist' OR `+choiceDefinitionSQL+` IS NOT NULL
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.allow_lookup_property_read THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,
+        CASE WHEN a.allow_lookup_property_read THEN `+lookupPropertyValidSQL+` ELSE `+scalarPhysicalColumnSQL+` END, a.attribute_type <> 'Picklist' OR `+choiceDefinitionSQL+` IS NOT NULL
         FROM catalog_attributes a WHERE a.table_id=$1::uuid ORDER BY a.logical_name`, tableID)
 	if err != nil {
 		return nil, err
@@ -153,7 +153,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	// updating this row. Always return the current projection for such reads.
 	versionSufficient := route.versioned
 	for _, c := range columns {
-		if c.secured && (selected == nil || selected[c.name]) {
+		if (c.secured || c.kind == "LookupValue") && (selected == nil || selected[c.wireName()]) {
 			versionSufficient = false
 			break
 		}
@@ -247,7 +247,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 			if err != nil {
 				return records.Record{}, err
 			}
-			out[column.name] = value
+			out[column.wireName()] = value
 		}
 		return records.Record{Values: out, Version: version, VersionSufficient: version != "" && versionSufficient}, nil
 	}
@@ -452,10 +452,10 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 		if !supportedCustomColumn(c) {
 			continue
 		}
-		available[c.name] = true
+		available[c.wireName()] = true
 		if c.name == primary {
 			primaryFound = c.validPrimary()
-		} else if selected != nil && !selected[c.name] {
+		} else if selected != nil && !selected[c.wireName()] {
 			continue
 		}
 		if security.CanField(p, entitySet, c.name, "read", c.secured) {
@@ -485,7 +485,7 @@ func isTemporalColumn(c customColumn) bool {
 }
 
 func supportedCustomColumn(c customColumn) bool {
-	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist" || c.kind == "BigInt" || c.kind == "Decimal" || c.kind == "Double" || isTemporalColumn(c))
+	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "LookupValue" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist" || c.kind == "BigInt" || c.kind == "Decimal" || c.kind == "Double" || isTemporalColumn(c))
 }
 
 func (c customColumn) validPrimary() bool {
@@ -499,7 +499,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 	}
 	defer tx.Rollback(ctx)
 	rows, err := tx.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,r.allow_update,r.allow_create,
-		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
+		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
         COALESCE((r.allow_create AND a.allow_custom_create) OR (r.allow_update AND a.allow_custom_update),false)
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
@@ -531,7 +531,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 			validKey = false
 		}
 		if supportedCustomColumn(column) {
-			current.Properties = append(current.Properties, records.ReadProperty{Name: column.name, Kind: column.kind, ReadOnly: !writable})
+			current.Properties = append(current.Properties, records.ReadProperty{Name: column.wireName(), Kind: column.kind, ReadOnly: !writable || column.kind == "LookupValue"})
 		}
 		if column.name == key {
 			validKey = column.validPrimary()

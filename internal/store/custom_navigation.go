@@ -108,9 +108,18 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 		if !many && column == lookupOwner.PrimaryKey {
 			continue
 		}
-		src.Navigation = append(src.Navigation, records.ReadNavigation{
-			Name: name, TargetSet: target, TargetLogicalName: dst.LogicalName, Collection: reverse,
-		})
+		nav := records.ReadNavigation{Name: name, TargetSet: target, TargetLogicalName: dst.LogicalName, Collection: reverse}
+		if !reverse && !many {
+			alias := "_" + column + "_value"
+			for _, prop := range src.Properties {
+				if prop.Kind == "LookupValue" && prop.Name == alias {
+					nav.LookupProperty = alias
+					nav.TargetPrimaryKey = dst.PrimaryKey
+					break
+				}
+			}
+		}
+		src.Navigation = append(src.Navigation, nav)
 	}
 	return rows.Err()
 }
@@ -141,7 +150,7 @@ func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, ad
 	if err != nil {
 		return out, err
 	}
-	if structural && recordIdentifier.MatchString(name) {
+	if (structural && recordIdentifier.MatchString(name)) || lookupWireName.MatchString(name) {
 		if collectionOnly || selected != nil || pageRequest.Top >= 0 || pageRequest.Filter != nil || len(pageRequest.Order) > 0 || pageRequest.Count || pageRequest.After != "" {
 			return out, records.ErrInvalidNavigationQuery
 		}

@@ -17,7 +17,7 @@ const maxCustomFilterNesting = 8
 // delimiter separately. Doubled quotes represent one quote in an OData string.
 var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
 
-var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[0-9a-fA-F-]+)(?:$|[ )])`)
+var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}|_[a-z][a-z0-9_]{0,62}_value) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
 	rest      string

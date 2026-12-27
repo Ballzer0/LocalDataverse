@@ -76,7 +76,7 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 
 func customComparisonSQL(p security.Principal, entitySet string, columns []customColumn, match records.ComparisonFilter, kind records.FilterOperator, args *[]any) (string, error) {
 	for _, c := range columns {
-		if c.name != match.Field || !supportedCustomColumn(c) {
+		if c.wireName() != match.Field || !supportedCustomColumn(c) {
 			continue
 		}
 		if !security.CanField(p, entitySet, c.name, "read", c.secured) {
@@ -163,7 +163,7 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 			}
 			*args = append(*args, int32(parsed))
 			return column + op + placeholder + "::integer", nil
-		case match.Kind == records.GUIDLiteral && c.kind == "Uniqueidentifier":
+		case match.Kind == records.GUIDLiteral && (c.kind == "Uniqueidentifier" || c.kind == "LookupValue"):
 			*args = append(*args, match.Value)
 			return column + op + placeholder + "::uuid", nil
 		}

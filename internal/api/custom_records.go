@@ -24,6 +24,12 @@ import (
 var customKeyedPath = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62})\(([0-9a-fA-F-]+)\)$`)
 var customProperty = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
+var lookupPropertyName = regexp.MustCompile(`^_[a-z][a-z0-9_]{0,62}_value$`)
+
+func customReadableProperty(name string) bool {
+	return customProperty.MatchString(name) || lookupPropertyName.MatchString(name)
+}
+
 var customTop = regexp.MustCompile(`^[0-9]+$`)
 
 func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, path string) {
@@ -53,7 +59,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	}
 	if prefix, tail, ok := strings.Cut(path, "/"); ok {
 		nav, count := strings.CutSuffix(tail, "/$count")
-		if source, valid := parseCustomRecordAddress(prefix); valid && customNavigationName.MatchString(nav) {
+		if source, valid := parseCustomRecordAddress(prefix); valid && (customNavigationName.MatchString(nav) || lookupPropertyName.MatchString(nav)) {
 			s.serveCustomMember(w, r, p, source, nav, count)
 			return
 		}
@@ -358,7 +364,7 @@ func parseCustomReadOptionsMode(raw string, keyed, allowExpand bool) (customRead
 			q.selected = map[string]bool{}
 			for _, name := range strings.Split(value, ",") {
 				name = strings.TrimSpace(name)
-				if !customProperty.MatchString(name) || q.selected[name] {
+				if !customReadableProperty(name) || q.selected[name] {
 					return q, false
 				}
 				q.selected[name] = true
