@@ -34,10 +34,9 @@ type metadataLabel struct {
 
 func labelProperty(labels []catalog.LocalizedLabel, language int) metadataLabel {
 	// The emulator has no user-language settings yet; use English (US).
-	const defaultUserLanguage = 1033
 	out := metadataLabel{LocalizedLabels: make([]catalog.LocalizedLabel, 0, len(labels))}
 	for _, label := range labels {
-		if label.LanguageCode == defaultUserLanguage {
+		if label.LanguageCode == catalog.DefaultUserLanguage {
 			copy := label
 			out.UserLocalizedLabel = &copy
 		}

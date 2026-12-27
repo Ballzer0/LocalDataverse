@@ -110,6 +110,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		problem(w, 400, "Unsupported or invalid custom record query.")
 		return
 	}
+	r, includeFormatted := formattedRead(r)
 	version := weakHeaderVersion(r, "If-None-Match")
 	contextURL := "$metadata#" + entitySet
 	var payload any
@@ -123,7 +124,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		var page records.RecordPage
 		page, err = reader.CustomRecords(r.Context(), p, entitySet, query.selected, pageRequest)
 		if err == nil {
-			payload = customListPayload(w, page, entitySet, entitySet, "", query, pageRequest.PageSize, preferred)
+			payload = customListPayload(w, page, entitySet, entitySet, "", query, pageRequest.PageSize, preferred, includeFormatted)
 		}
 	} else if query.expand != nil {
 		expander, ok := s.records.(records.CustomExpander)
@@ -154,7 +155,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 				return
 			}
 			result := make(map[string]any, len(row.Record.Values)+2+len(row.Related))
-			for field, value := range customRecordPayload(row.Record) {
+			for field, value := range customRecordPayload(row.Record, includeFormatted) {
 				result[field] = value
 			}
 			result["@odata.context"] = contextURL + "/$entity"
@@ -165,12 +166,12 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 					if related.Record == nil {
 						result[expand.name] = nil
 					} else {
-						result[expand.name] = customRecordPayload(*related.Record)
+						result[expand.name] = customRecordPayload(*related.Record, includeFormatted)
 					}
 					continue
 				}
 				hasPagedCollection = hasPagedCollection || expand.query.top < 0
-				result[expand.name] = customRecordList(related.Collection.Rows)
+				result[expand.name] = customRecordList(related.Collection.Rows, includeFormatted)
 				if related.Collection.NextAfter != "" {
 					scope := entitySet + "(" + row.SourceID + ")/" + expand.name
 					result[expand.name+"@odata.nextLink"] = customNextLink(entitySet, scope, related.Collection.NextAfter, expand.query, size)
@@ -195,7 +196,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 		}
 		if err == nil {
 			contextURL += "/$entity"
-			data := customRecordPayload(row)
+			data := customRecordPayload(row, includeFormatted)
 			data["@odata.context"] = &contextURL
 			if version != nil && row.Version == "" {
 				operationProblem(w, records.ErrVersionUnsupported)
@@ -205,6 +206,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 				w.Header().Set("ETag", weakRecordETag(row.Version))
 				if version != nil && row.Version == *version && row.VersionSufficient &&
 					!prefersAnnotations(r) {
+					applyFormattedPreference(w, false)
 					w.WriteHeader(http.StatusNotModified)
 					return
 				}
@@ -226,6 +228,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 	case err != nil:
 		operationProblem(w, err)
 	default:
+		applyFormattedPreference(w, includeFormatted)
 		jsonReply(w, 200, payload)
 	}
 }
@@ -250,10 +253,15 @@ func weakRecordETag(version string) string {
 	return `W/"` + version + `"`
 }
 
-func customRecordPayload(row records.Record) map[string]any {
+func customRecordPayload(row records.Record, includeFormatted bool) map[string]any {
 	out := make(map[string]any, len(row.Values)+1)
 	for name, value := range row.Values {
 		out[name] = value.Value()
+		if includeFormatted && !value.IsNull() {
+			if label, ok := row.Formatted[name]; ok {
+				out[name+"@"+formattedTerm] = label
+			}
+		}
 	}
 	if row.Version != "" {
 		tag := weakRecordETag(row.Version)
@@ -262,16 +270,16 @@ func customRecordPayload(row records.Record) map[string]any {
 	return out
 }
 
-func customRecordList(rows []records.Record) []map[string]any {
+func customRecordList(rows []records.Record, includeFormatted bool) []map[string]any {
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, customRecordPayload(row))
+		out = append(out, customRecordPayload(row, includeFormatted))
 	}
 	return out
 }
 
-func customListPayload(w http.ResponseWriter, page records.RecordPage, targetSet, sourceSet, scope string, query customReadQuery, size int, preferred bool) map[string]any {
-	list := map[string]any{"@odata.context": "$metadata#" + targetSet, "value": customRecordList(page.Rows)}
+func customListPayload(w http.ResponseWriter, page records.RecordPage, targetSet, sourceSet, scope string, query customReadQuery, size int, preferred, includeFormatted bool) map[string]any {
+	list := map[string]any{"@odata.context": "$metadata#" + targetSet, "value": customRecordList(page.Rows, includeFormatted)}
 	if page.Count != nil {
 		list["@odata.count"] = int64(*page.Count)
 	}
@@ -453,7 +461,11 @@ func parseCustomCursor(token, entitySet, fingerprint string) (string, int, bool)
 func customPagePreference(headers []string) (int, bool, bool) {
 	size, found := records.MaxCustomTop, false
 	for _, header := range headers {
-		for _, pref := range strings.Split(header, ",") {
+		parts, valid := splitPreferences(header)
+		if !valid {
+			return 0, false, false
+		}
+		for _, pref := range parts {
 			name, value, ok := strings.Cut(pref, "=")
 			if !strings.EqualFold(strings.TrimSpace(name), "odata.maxpagesize") {
 				continue

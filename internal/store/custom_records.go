@@ -277,6 +277,11 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		}
 		page.NextAfter = last
 	}
+	if records.WantsFormattedValues(ctx) {
+		if err := addChoiceFormattedValues(ctx, tx, route.tableID, projected, page.Rows); err != nil {
+			return records.RecordPage{}, err
+		}
+	}
 	return page, nil
 }
 

@@ -1743,6 +1743,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	testCustomBooleanReads(t, ctx, fixtures, request, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	testCustomIntegerRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	testCustomChoiceRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
+	testFormattedRecords(t, ctx, fixtures, requestWithHeaders, base, role)
 	testCustomMemoRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	testCustomBigIntRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)
 	testCustomDecimalRecords(t, ctx, fixtures, requestWithHeaders, base, customCollection, routeTableID, routeRowID, role)

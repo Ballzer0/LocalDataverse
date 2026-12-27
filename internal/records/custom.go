@@ -109,8 +109,10 @@ type ComparisonFilter struct {
 // Record exposes authorized values and an optional opaque row version.
 // The transport chooses how to render the version; it is not a property.
 type Record struct {
-	Values  map[string]Scalar
-	Version string
+	Values map[string]Scalar
+	// Formatted contains display labels only for authorized, projected raw values.
+	Formatted map[string]string
+	Version   string
 	// VersionSufficient is false unless the row version can validate the
 	// selected representation independently of secured-field grants.
 	VersionSufficient bool
