@@ -551,7 +551,8 @@ func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
 	}
-	createValues, updateValues := changes.Fields, changes.Fields
+	createInputs := changes
+	updateValues := changes.Fields
 	var resolved resolvedAlternateKey
 	if alternate != nil {
 		if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
@@ -561,19 +562,19 @@ func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		if err != nil {
 			return "", err
 		}
-		createValues, err = alternateCreateValues(changes.Fields, resolved)
+		createInputs, err = alternateCreateInputs(ctx, tx, route, changes, resolved)
 		if err != nil {
 			return "", err
 		}
 		updateValues = maps.Clone(changes.Fields)
-		for name := range alternate {
+		for name := range resolved.values {
 			delete(updateValues, name)
 		}
 		if len(updateValues)+len(changes.References) == 0 {
 			return "", records.ErrInvalidUpdate
 		}
 	}
-	createFields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", createValues)
+	createFields, err := customWriteFields(ctx, tx, p, route, entitySet, "create", createInputs.Fields)
 	if err != nil {
 		return "", err
 	}
@@ -587,11 +588,39 @@ func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	if err != nil {
 		return "", err
 	}
+	// Explicit bindings are mutation inputs on BOTH branches. The URL's
+	// implicit bindings require create authorization only and must never
+	// enter the update assignments. Validate both sets before any row lock.
+	for _, ref := range references {
+		if slices.Contains(resolved.columns, ref.field.column) {
+			return "", records.ErrInvalidUpdate
+		}
+	}
+	implicit := records.RecordUpdate{References: make(map[string]*records.RecordReference)}
+	for nav, ref := range createInputs.References {
+		if _, explicit := changes.References[nav]; !explicit {
+			implicit.References[nav] = ref
+		}
+	}
+	keyReferences, err := prepareCustomReferences(ctx, tx, p, route, entitySet, "create", createFields, implicit)
+	if err != nil {
+		return "", err
+	}
+	for _, ref := range keyReferences {
+		if !slices.Contains(resolved.columns, ref.field.column) {
+			return "", fmt.Errorf("implicit reference is not an addressing member")
+		}
+	}
 	referenceFields, err := lockReferenceFields(ctx, tx, references)
 	if err != nil {
 		return "", err
 	}
+	keyFields, err := lockReferenceFields(ctx, tx, keyReferences)
+	if err != nil {
+		return "", err
+	}
 	createFields = append(createFields, referenceFields...)
+	createFields = append(createFields, keyFields...)
 	updateFields = append(updateFields, referenceFields...)
 
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
@@ -686,7 +715,7 @@ func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
 			return "", records.ErrForbidden
 		}
-		resolved, err = resolveLookupReadableAlternateKey(ctx, tx, p, route, entitySet, alternate)
+		resolved, err = resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
 		if err != nil {
 			return "", err
 		}

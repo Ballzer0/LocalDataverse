@@ -67,7 +67,7 @@ func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Princi
 	// existence. The edge stores only primary GUIDs.
 	var alternate *resolvedAlternateKey
 	if reference.Alternate != nil {
-		resolved, err := resolveLookupReadableAlternateKey(ctx, tx, p, target, lookup.targetSet, reference.Alternate)
+		resolved, err := resolveAlternateKey(ctx, tx, p, target, lookup.targetSet, reference.Alternate)
 		if err != nil {
 			return err
 		}
@@ -75,7 +75,7 @@ func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Princi
 	}
 	var sourceAlternate *resolvedAlternateKey
 	if address.Alternate != nil {
-		resolved, err := resolveLookupReadableAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
+		resolved, err := resolveAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
 		if err != nil {
 			return err
 		}

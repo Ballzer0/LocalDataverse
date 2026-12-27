@@ -152,7 +152,7 @@ func prepareCustomReference(ctx context.Context, tx pgx.Tx, p security.Principal
 		if ref.Alternate != nil {
 			// Validation only; no target row is inspected until all
 			// supplied relationships have passed their permission checks.
-			resolved, err := resolveLookupReadableAlternateKey(ctx, tx, p, target, lookup.targetSet, ref.Alternate)
+			resolved, err := resolveAlternateKey(ctx, tx, p, target, lookup.targetSet, ref.Alternate)
 			if err != nil {
 				return preparedReference{}, err
 			}

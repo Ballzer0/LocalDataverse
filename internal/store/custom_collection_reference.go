@@ -60,7 +60,7 @@ func changeCustomCollectionReference(ctx context.Context, tx pgx.Tx, p security.
 	// Validate any alternate target before inspecting either endpoint.
 	var alternate *resolvedAlternateKey
 	if target.Alternate != nil {
-		resolved, err := resolveLookupReadableAlternateKey(ctx, tx, p, child, lookup.targetSet, target.Alternate)
+		resolved, err := resolveAlternateKey(ctx, tx, p, child, lookup.targetSet, target.Alternate)
 		if err != nil {
 			return err
 		}

@@ -33,7 +33,7 @@ func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Princ
 	if err != nil {
 		return records.Record{}, err
 	}
-	alternate, err := resolveLookupReadableAlternateKey(ctx, tx, p, route, entitySet, key)
+	alternate, err := resolveAlternateKey(ctx, tx, p, route, entitySet, key)
 	if err != nil {
 		return records.Record{}, err
 	}
@@ -55,17 +55,10 @@ type resolvedAlternateKey struct {
 	temporalKinds map[string]string
 }
 
+// Resolve readable key identities, including ordinary lookup GUIDs. A
+// creating branch must also materialize lookup values through authorized
+// relationship bindings rather than use them as scalar field assignments.
 func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
-	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, false)
-}
-
-// Resolve lookup members for readable identities. A creating branch must
-// additionally materialize them through authorized relationship bindings.
-// Unconditional upsert still uses the conservative scalar-only resolver.
-func resolveLookupReadableAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
-	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, true)
-}
-func resolveAlternateKeyMode(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey, allowLookup bool) (resolvedAlternateKey, error) {
 	var out resolvedAlternateKey
 	if len(key) == 0 || len(key) > records.MaxAlternateKeyFields {
 		return out, records.ErrInvalidAlternateKey
@@ -77,9 +70,7 @@ func resolveAlternateKeyMode(ctx context.Context, tx pgx.Tx, p security.Principa
 	byName := make(map[string]customColumn, len(columns))
 	for _, c := range columns {
 		if c.kind == "LookupValue" {
-			if allowLookup {
-				byName[c.wireName()] = c
-			}
+			byName[c.wireName()] = c
 		} else {
 			byName[c.name] = c
 		}
@@ -106,7 +97,7 @@ func resolveAlternateKeyMode(ctx context.Context, tx pgx.Tx, p security.Principa
 		switch c.kind {
 		case "LookupValue":
 			id, valid := value.GUID()
-			if !allowLookup || !valid || !validCustomGUID(id) {
+			if !valid || !validCustomGUID(id) {
 				return out, records.ErrInvalidAlternateKey
 			}
 			lookupColumns = append(lookupColumns, name)
@@ -242,7 +233,7 @@ func resolveExistingMutationKey(ctx context.Context, tx pgx.Tx, p security.Princ
 	if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
 		return resolvedAlternateKey{}, records.ErrForbidden
 	}
-	resolved, err := resolveLookupReadableAlternateKey(ctx, tx, p, route, entitySet, key)
+	resolved, err := resolveAlternateKey(ctx, tx, p, route, entitySet, key)
 	if err != nil {
 		return resolvedAlternateKey{}, err
 	}

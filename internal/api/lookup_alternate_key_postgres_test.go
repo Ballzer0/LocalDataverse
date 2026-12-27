@@ -55,6 +55,7 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 		exec(`DELETE FROM catalog_tables WHERE id IN ($1,$2)`, targetTable, sourceTable)
 		exec(`DROP TABLE IF EXISTS record_data.lookup_key_refs,record_data.lookup_key_rows`)
 		exec(`DROP FUNCTION IF EXISTS record_data.fixture_lookup_key_rename()`)
+		exec(`DROP FUNCTION IF EXISTS record_data.fixture_lookup_key_no_assign()`)
 		exec(`DELETE FROM record_data.navigation_parents WHERE id IN ($1,$2)`, newAnchor, batchAnchor)
 	}()
 	exec(`CREATE TABLE record_data.lookup_key_rows(id uuid PRIMARY KEY,code text NOT NULL,anchor_lookup uuid UNIQUE REFERENCES record_data.navigation_parents(id),UNIQUE(anchor_lookup,code),optional_lookup uuid REFERENCES record_data.navigation_parents(id),note text,_ldv_version uuid NOT NULL DEFAULT gen_random_uuid())`)
@@ -119,8 +120,7 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
 	// Update-only operations require independent Read and Write, and
 	// preserve the exact physical key even if a navigation has a different
-	// name. The create binding opt-in is still off; unconditional upsert
-	// remains unsupported.
+	// name. The create binding opt-in is still off for both creating paths.
 	match := http.Header{"If-Match": []string{"*"}}
 	request("PATCH", alias, "reader", `{"note":"denied"}`, 403, match)
 	request("DELETE", alias, "reader", "", 403, nil)
@@ -141,7 +141,7 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	request("PATCH", composite, "admin", `{"code":"changed"}`, 400, match)
 	request("PUT", composite+"/code", "admin", `{"value":"changed"}`, 400, nil)
 	request("DELETE", composite+"/code", "admin", "", 400, nil)
-	request("PATCH", alias, "admin", `{"code":"changed"}`, 400, nil)
+	request("PATCH", alias, "admin", `{"code":"changed"}`, 404, nil)
 	request("PATCH", alias, "admin", `{"code":"changed"}`, 404, http.Header{"If-None-Match": []string{"*"}})
 	request("PATCH", alias, "admin", `{"_anchor_lookup_value":"`+anchorID+`"}`, 400, match)
 	// Enable the navigation write route so these are key-immutability
@@ -410,7 +410,6 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	request("PATCH", newComposite, "reader", `{"note":"must not overwrite"}`, 412, create)
 	request("PATCH", newAlias, "reader", `{"code":"must not overwrite"}`, 412, create)
 	request("PATCH", rows+"(code='different',_anchor_lookup_value="+newAnchor+")", "reader", `{}`, 409, create)
-	request("PATCH", newAlias, "reader", `{"note":"upsert still unsupported"}`, 400, nil)
 	_, raw = request("GET", newID+"/note/$value", "reader", "", 200, nil)
 	if raw != "created by composite" {
 		t.Fatalf("conditional retry overwrote row: %s", raw)
@@ -486,6 +485,112 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	var dual map[string]any
 	if err := json.Unmarshal([]byte(raw), &dual); err != nil || dual["code"] != "dual" || dual["_anchor_lookup_value"] != batchAnchor || dual["_optional_lookup_value"] != anchorID {
 		t.Fatalf("multiple implicit lookup bindings: %s", raw)
+	}
+
+	// Unconditional upsert is authorized on both branches before the
+	// server checks whether the alias matches an existing row.
+	for _, g := range [][2]string{{"lookup_key_rows", "create"}, {"lookup_key_rows", "write"}, {"lookup_key_rows", "read"}, {"lookup_key_rows", "append"}, {"navigation_parents", "read"}, {"navigation_parents", "appendto"}} {
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation=$3`, role, g[0], g[1])
+		request("PATCH", newAlias, "reader", `{"note":"denied"}`, 403, nil)
+		request("PATCH", absent, "reader", `{"code":"missing","note":"denied"}`, 403, nil)
+		exec(`INSERT INTO role_grants VALUES($1,$2,$3,'global')`, role, g[0], g[1])
+	}
+	request("PATCH", absent, "reader", `{"code":"missing"}`, 404, nil)
+	request("PATCH", newComposite, "reader", `{"code":"wrong","note":"denied"}`, 400, nil)
+	request("PATCH", newComposite, "reader", `{"anchorRecord@odata.bind":"navigation_parents(`+newAnchor+`)","note":"denied"}`, 400, nil)
+	request("PATCH", newComposite, "reader", `{"anchorRecord@odata.bind":"navigation_parents(`+anchorID+`)","note":"denied"}`, 400, nil)
+	request("PATCH", newComposite, "reader", `{"_anchor_lookup_value":"`+newAnchor+`","note":"denied"}`, 400, nil)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_create=false WHERE referencing_attribute_id=$1`, anchorAttr)
+	request("PATCH", newComposite, "reader", `{"note":"disabled create"}`, 404, nil)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_create=true,allow_reference_write=false,allow_reverse_reference_write=false WHERE referencing_attribute_id=$1`, anchorAttr)
+	// A URL key is not an UPDATE assignment, even to the same value.
+	// The trigger catches any accidental inclusion of the physical FK.
+	exec(`CREATE FUNCTION record_data.fixture_lookup_key_no_assign() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'key assigned during update'; END $$`)
+	exec(`CREATE TRIGGER fixture_lookup_key_no_assign BEFORE UPDATE OF anchor_lookup ON record_data.lookup_key_rows
+		FOR EACH ROW EXECUTE FUNCTION record_data.fixture_lookup_key_no_assign()`)
+	h, _ = request("PATCH", newComposite, "reader", `{"code":"south","note":"updated by upsert"}`, 204, nil)
+	if h.Get("OData-EntityId") != newID {
+		t.Fatalf("lookup upsert renamed identity: %v", h)
+	}
+	_, raw = request("GET", newID+"/note/$value", "reader", "", 200, nil)
+	if raw != "updated by upsert" {
+		t.Fatalf("lookup upsert did not update: %s", raw)
+	}
+	// Non-key explicit bindings require both write and create routes,
+	// even on an existing row. The implicit lookup does not require Write.
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_write=false,allow_reverse_reference_write=false WHERE referencing_attribute_id=$1`, optionalAttr)
+	nonKeyBind := `{"note":"bound","optionalRecord@odata.bind":"navigation_parents(` + anchorID + `)"}`
+	request("PATCH", newComposite, "reader", nonKeyBind, 404, nil)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE referencing_attribute_id=$1`, optionalAttr)
+	request("PATCH", newComposite, "reader", nonKeyBind, 204, nil)
+	_, raw = request("GET", newID+"/_optional_lookup_value/$value", "reader", "", 200, nil)
+	if raw != anchorID {
+		t.Fatalf("lookup upsert non-key reference: %s", raw)
+	}
+	// Multiple implicit members must not be assigned on update.
+	exec(`CREATE TRIGGER fixture_lookup_key_no_optional_assign BEFORE UPDATE OF optional_lookup ON record_data.lookup_key_rows FOR EACH ROW EXECUTE FUNCTION record_data.fixture_lookup_key_no_assign()`)
+	h, _ = request("GET", dualAlias, "reader", "", 200, nil)
+	oldDualTag := h.Get("ETag")
+	request("PATCH", dualAlias, "reader", `{"note":"dual update"}`, 204, nil)
+	h, _ = request("GET", dualAlias, "reader", "", 200, nil)
+	if oldDualTag == h.Get("ETag") {
+		t.Fatal("lookup upsert did not refresh version")
+	}
+	// Create branch from an absent key and a subsequent update in the
+	// same changeset. A duplicate bind must roll back an earlier insert.
+	request("DELETE", dualAlias, "reader", "", 204, nil)
+	upsertLine := func(path, body string) string {
+		return "PATCH " + path + " HTTP/1.1\r\nContent-Type: application/json\r\n\r\n" + body
+	}
+	batch(false, 400, upsertLine(dualAlias, `{"code":"dual"}`), upsertLine(dualAlias, `{"optionalRecord@odata.bind":"navigation_parents(`+anchorID+`)"}`))
+	request("GET", dualAlias, "reader", "", 404, nil)
+	batch(true, 204, upsertLine(dualAlias, `{"code":"dual","note":"inserted"}`), upsertLine(dualAlias, `{"note":"updated in batch"}`))
+	_, raw = request("GET", dualAlias+"/note/$value", "reader", "", 200, nil)
+	if raw != "updated in batch" {
+		t.Fatalf("lookup upsert changeset: %s", raw)
+	}
+	// Standalone competing upserts of the same absent lookup key return
+	// one identity and a complete tuple, not a mixture. Different code
+	// values are ordinary mutable fields when the key contains only the FK.
+	request("DELETE", alias, "reader", "", 204, nil)
+	exec(`DROP TRIGGER fixture_lookup_key_no_optional_assign ON record_data.lookup_key_rows`)
+	type upsertAttempt struct {
+		status int
+		id     string
+		err    error
+	}
+	upsertStart := make(chan struct{})
+	upsertResults := make(chan upsertAttempt, 2)
+	for _, label := range []string{"first", "second"} {
+		go func(label string) {
+			<-upsertStart
+			body := `{"code":"` + label + `","note":"` + label + `"}`
+			req, err := http.NewRequestWithContext(ctx, "PATCH", origin+alias, strings.NewReader(body))
+			if err != nil {
+				upsertResults <- upsertAttempt{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer reader")
+			req.Header.Set("Content-Type", "application/json")
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				upsertResults <- upsertAttempt{err: err}
+				return
+			}
+			res.Body.Close()
+			upsertResults <- upsertAttempt{status: res.StatusCode, id: res.Header.Get("OData-EntityId")}
+		}(label)
+	}
+	close(upsertStart)
+	first, second := <-upsertResults, <-upsertResults
+	if first.err != nil || second.err != nil || first.status != 204 || second.status != 204 || first.id == "" || first.id != second.id {
+		t.Fatalf("concurrent lookup upsert: %+v %+v", first, second)
+	}
+	_, raw = request("GET", alias+"?$select=code,note,_anchor_lookup_value", "reader", "", 200, nil)
+	var winner map[string]any
+	if err := json.Unmarshal([]byte(raw), &winner); err != nil || winner["code"] != winner["note"] || (winner["code"] != "first" && winner["code"] != "second") || winner["_anchor_lookup_value"] != anchorID {
+		t.Fatalf("concurrent lookup upsert mixed tuple: %s", raw)
 	}
 
 }
