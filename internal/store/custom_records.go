@@ -393,7 +393,11 @@ func deleteCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		return err
 	}
 	if alternate != nil {
-		id, err = lockAlternateRecord(ctx, tx, p, route, entitySet, alternate, version)
+		resolved, err := resolveExistingMutationKey(ctx, tx, p, route, entitySet, alternate, version)
+		if err != nil {
+			return err
+		}
+		id, err = lockResolvedAlternateRecord(ctx, tx, route, resolved)
 		if err != nil {
 			return err
 		}

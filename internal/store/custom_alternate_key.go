@@ -58,9 +58,9 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, false)
 }
 
-// A lookup key can identify an existing readable record, including as the
-// target of a single-valued bind. Do not admit lookup addressing members to
-// write-source paths until immutable key/binding semantics are implemented.
+// Resolve lookup members only for operations on existing readable rows.
+// Creating branches still use resolveAlternateKey: URL lookup members
+// cannot be materialized until their reference-create gates are enforced.
 func resolveLookupReadableAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
 	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, true)
 }
@@ -233,22 +233,22 @@ func resolveAlternateKeyMode(ctx context.Context, tx pgx.Tx, p security.Principa
 	return out, nil
 }
 
-// The enclosing update/delete has already authorized the mutation, all
-// supplied fields and references. Require independent Read access because
-// resolving an alternate key reveals its primary GUID. Lock the addressed
-// row in the same transaction; serialization retries re-resolve the key.
-func lockAlternateRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey, version *string) (string, error) {
+// The enclosing update/delete has already authorized its mutation and
+// supplied fields. Read remains independently required because resolving
+// an alternate key reveals the primary GUID. Keep resolution separate from
+// row locking so update can reject every assignment to a key member first.
+func resolveExistingMutationKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey, version *string) (resolvedAlternateKey, error) {
 	if !security.Can(p, entitySet, "read", security.Record{OrganizationOwned: true}) {
-		return "", records.ErrForbidden
+		return resolvedAlternateKey{}, records.ErrForbidden
 	}
-	resolved, err := resolveAlternateKey(ctx, tx, p, route, entitySet, key)
+	resolved, err := resolveLookupReadableAlternateKey(ctx, tx, p, route, entitySet, key)
 	if err != nil {
-		return "", err
+		return resolvedAlternateKey{}, err
 	}
 	if version != nil && !route.versioned {
-		return "", records.ErrVersionUnsupported
+		return resolvedAlternateKey{}, records.ErrVersionUnsupported
 	}
-	return lockResolvedAlternateRecord(ctx, tx, route, resolved)
+	return resolved, nil
 }
 
 func lockResolvedAlternateRecord(ctx context.Context, tx pgx.Tx, route customRoute, resolved resolvedAlternateKey) (string, error) {

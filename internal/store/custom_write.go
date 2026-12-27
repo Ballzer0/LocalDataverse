@@ -94,15 +94,26 @@ func updateCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	if err != nil {
 		return "", err
 	}
+	var resolved resolvedAlternateKey
 	if alternate != nil {
-		// Do not let a payload rename the key used to address the row.
-		// Ordinary GUID writes may still edit alternate key columns.
-		for name := range alternate {
-			if _, present := changes.Fields[name]; present {
+		resolved, err = resolveExistingMutationKey(ctx, tx, p, route, entitySet, alternate, version)
+		if err != nil {
+			return "", err
+		}
+		// Compare physical columns, not URL or navigation names: a bind,
+		// a null navigation clear and a structural update must all preserve
+		// every member of the exact addressing key. Do this before row locks.
+		for _, field := range fields {
+			if slices.Contains(resolved.columns, field.column) {
 				return "", records.ErrInvalidUpdate
 			}
 		}
-		id, err = lockAlternateRecord(ctx, tx, p, route, entitySet, alternate, version)
+		for _, ref := range references {
+			if slices.Contains(resolved.columns, ref.field.column) {
+				return "", records.ErrInvalidUpdate
+			}
+		}
+		id, err = lockResolvedAlternateRecord(ctx, tx, route, resolved)
 		if err != nil {
 			return "", err
 		}
@@ -117,6 +128,11 @@ func updateCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	fields = append(fields, referenceFields...)
 	if err := updateCustomFields(ctx, tx, route, id, fields); err != nil {
 		return "", err
+	}
+	if alternate != nil {
+		if err := requireAlternateIdentity(ctx, tx, route, resolved, id); err != nil {
+			return "", err
+		}
 	}
 	return id, nil
 }
