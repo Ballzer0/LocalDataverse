@@ -71,26 +71,32 @@ func tableProperties(t catalog.Table, language labelSelection) map[string]any {
 }
 
 const (
-	crmTypeNamespace      = "Microsoft.Dynamics.CRM."
-	memoAttributeCast     = crmTypeNamespace + "MemoAttributeMetadata"
-	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
-	booleanAttributeCast  = crmTypeNamespace + "BooleanAttributeMetadata"
-	dateTimeAttributeCast = crmTypeNamespace + "DateTimeAttributeMetadata"
-	moneyAttributeCast    = crmTypeNamespace + "MoneyAttributeMetadata"
-	doubleAttributeCast   = crmTypeNamespace + "DoubleAttributeMetadata"
-	decimalAttributeCast  = crmTypeNamespace + "DecimalAttributeMetadata"
-	bigIntAttributeCast   = crmTypeNamespace + "BigIntAttributeMetadata"
-	integerAttributeCast  = crmTypeNamespace + "IntegerAttributeMetadata"
-	guidAttributeCast     = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
-	lookupAttributeCast   = crmTypeNamespace + "LookupAttributeMetadata"
-	picklistAttributeCast = crmTypeNamespace + "PicklistAttributeMetadata"
+	crmTypeNamespace         = "Microsoft.Dynamics.CRM."
+	memoAttributeCast        = crmTypeNamespace + "MemoAttributeMetadata"
+	stringAttributeCast      = crmTypeNamespace + "StringAttributeMetadata"
+	booleanAttributeCast     = crmTypeNamespace + "BooleanAttributeMetadata"
+	dateTimeAttributeCast    = crmTypeNamespace + "DateTimeAttributeMetadata"
+	moneyAttributeCast       = crmTypeNamespace + "MoneyAttributeMetadata"
+	doubleAttributeCast      = crmTypeNamespace + "DoubleAttributeMetadata"
+	decimalAttributeCast     = crmTypeNamespace + "DecimalAttributeMetadata"
+	bigIntAttributeCast      = crmTypeNamespace + "BigIntAttributeMetadata"
+	integerAttributeCast     = crmTypeNamespace + "IntegerAttributeMetadata"
+	guidAttributeCast        = crmTypeNamespace + "UniqueIdentifierAttributeMetadata"
+	lookupAttributeCast      = crmTypeNamespace + "LookupAttributeMetadata"
+	picklistAttributeCast    = crmTypeNamespace + "PicklistAttributeMetadata"
+	multiSelectAttributeCast = crmTypeNamespace + "MultiSelectPicklistAttributeMetadata"
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == decimalAttributeCast || cast == doubleAttributeCast || cast == moneyAttributeCast || cast == dateTimeAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
+	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == decimalAttributeCast || cast == doubleAttributeCast || cast == moneyAttributeCast || cast == dateTimeAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || choiceAttributeCast(cast)
 }
 
-func matchesAttributeCast(cast, attributeType string) bool {
+func choiceAttributeCast(cast string) bool {
+	return cast == picklistAttributeCast || cast == multiSelectAttributeCast
+}
+
+func matchesAttributeCast(cast string, attribute catalog.Attribute) bool {
+	attributeType := attribute.Type
 	switch cast {
 	case "":
 		return true
@@ -116,6 +122,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return attributeType == "Uniqueidentifier"
 	case picklistAttributeCast:
 		return attributeType == "Picklist"
+	case multiSelectAttributeCast:
+		return attributeType == "Virtual" && attribute.VirtualTypeName != nil && *attribute.VirtualTypeName == "MultiSelectPicklistType"
 	case lookupAttributeCast:
 		return attributeType == "Lookup" || attributeType == "Customer" || attributeType == "Owner"
 	default:
@@ -305,7 +313,7 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 	}
 	out := make([]map[string]any, 0, len(attrs))
 	for _, a := range attrs {
-		if !matchesAttributeCast(query.cast, a.Type) {
+		if !matchesAttributeCast(query.cast, a) {
 			continue
 		}
 		if query.attributeType != "" && a.Type != query.attributeType {

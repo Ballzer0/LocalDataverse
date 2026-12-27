@@ -218,26 +218,27 @@ func TestMetadataServiceModel(t *testing.T) {
 		}
 	}
 	samples := map[string]map[string]any{
-		"EntityKeyMetadata":                 entityKeyProperties(catalog.EntityKey{}, labelSelection{}),
-		"EntityMetadata":                    tableProperties(catalog.Table{}, labelSelection{}),
-		"AttributeMetadata":                 attributeProperties(catalog.Attribute{}, labelSelection{}, ""),
-		"IntegerAttributeMetadata":          attributeProperties(catalog.Attribute{}, labelSelection{}, integerAttributeCast),
-		"BigIntAttributeMetadata":           attributeProperties(catalog.Attribute{}, labelSelection{}, bigIntAttributeCast),
-		"DateTimeAttributeMetadata":         attributeProperties(catalog.Attribute{}, labelSelection{}, dateTimeAttributeCast),
-		"MoneyAttributeMetadata":            attributeProperties(catalog.Attribute{}, labelSelection{}, moneyAttributeCast),
-		"DoubleAttributeMetadata":           attributeProperties(catalog.Attribute{}, labelSelection{}, doubleAttributeCast),
-		"DecimalAttributeMetadata":          attributeProperties(catalog.Attribute{}, labelSelection{}, decimalAttributeCast),
-		"BooleanAttributeMetadata":          attributeProperties(catalog.Attribute{}, labelSelection{}, booleanAttributeCast),
-		"BooleanOptionSetMetadata":          booleanOptionProperties(&catalog.BooleanOptionSet{}, labelSelection{}),
-		"StringAttributeMetadata":           attributeProperties(catalog.Attribute{}, labelSelection{}, stringAttributeCast),
-		"MemoAttributeMetadata":             attributeProperties(catalog.Attribute{}, labelSelection{}, memoAttributeCast),
-		"UniqueIdentifierAttributeMetadata": attributeProperties(catalog.Attribute{}, labelSelection{}, guidAttributeCast),
-		"PicklistAttributeMetadata":         attributeProperties(catalog.Attribute{}, labelSelection{}, picklistAttributeCast),
-		"OptionSetMetadata":                 choiceProperties(&catalog.ChoiceSet{}, labelSelection{}, true),
-		"LookupAttributeMetadata":           attributeProperties(catalog.Attribute{}, labelSelection{}, lookupAttributeCast),
-		"RelationshipMetadataBase":          relationshipProperties(catalog.Relationship{}, ""),
-		"OneToManyRelationshipMetadata":     relationshipProperties(catalog.Relationship{}, oneToManyRelationshipCast),
-		"ManyToManyRelationshipMetadata":    relationshipProperties(catalog.Relationship{}, manyToManyRelationshipCast),
+		"EntityKeyMetadata":                    entityKeyProperties(catalog.EntityKey{}, labelSelection{}),
+		"EntityMetadata":                       tableProperties(catalog.Table{}, labelSelection{}),
+		"AttributeMetadata":                    attributeProperties(catalog.Attribute{}, labelSelection{}, ""),
+		"IntegerAttributeMetadata":             attributeProperties(catalog.Attribute{}, labelSelection{}, integerAttributeCast),
+		"BigIntAttributeMetadata":              attributeProperties(catalog.Attribute{}, labelSelection{}, bigIntAttributeCast),
+		"DateTimeAttributeMetadata":            attributeProperties(catalog.Attribute{}, labelSelection{}, dateTimeAttributeCast),
+		"MoneyAttributeMetadata":               attributeProperties(catalog.Attribute{}, labelSelection{}, moneyAttributeCast),
+		"DoubleAttributeMetadata":              attributeProperties(catalog.Attribute{}, labelSelection{}, doubleAttributeCast),
+		"DecimalAttributeMetadata":             attributeProperties(catalog.Attribute{}, labelSelection{}, decimalAttributeCast),
+		"BooleanAttributeMetadata":             attributeProperties(catalog.Attribute{}, labelSelection{}, booleanAttributeCast),
+		"BooleanOptionSetMetadata":             booleanOptionProperties(&catalog.BooleanOptionSet{}, labelSelection{}),
+		"StringAttributeMetadata":              attributeProperties(catalog.Attribute{}, labelSelection{}, stringAttributeCast),
+		"MemoAttributeMetadata":                attributeProperties(catalog.Attribute{}, labelSelection{}, memoAttributeCast),
+		"UniqueIdentifierAttributeMetadata":    attributeProperties(catalog.Attribute{}, labelSelection{}, guidAttributeCast),
+		"PicklistAttributeMetadata":            attributeProperties(catalog.Attribute{}, labelSelection{}, picklistAttributeCast),
+		"MultiSelectPicklistAttributeMetadata": attributeProperties(catalog.Attribute{}, labelSelection{}, multiSelectAttributeCast),
+		"OptionSetMetadata":                    choiceProperties(&catalog.ChoiceSet{}, labelSelection{}, true),
+		"LookupAttributeMetadata":              attributeProperties(catalog.Attribute{}, labelSelection{}, lookupAttributeCast),
+		"RelationshipMetadataBase":             relationshipProperties(catalog.Relationship{}, ""),
+		"OneToManyRelationshipMetadata":        relationshipProperties(catalog.Relationship{}, oneToManyRelationshipCast),
+		"ManyToManyRelationshipMetadata":       relationshipProperties(catalog.Relationship{}, manyToManyRelationshipCast),
 	}
 	// Resolve inherited fields explicitly; derived casts must match the served model.
 	typeProperties := map[string]map[string]bool{}
@@ -334,7 +335,7 @@ func TestMetadataServiceModel(t *testing.T) {
 				names[name] = true
 			}
 		}
-		if typ.Name == "PicklistAttributeMetadata" {
+		if typ.Name == "PicklistAttributeMetadata" || typ.Name == "MultiSelectPicklistAttributeMetadata" {
 			expectedBase = crmTypeNamespace + "EnumAttributeMetadata"
 		}
 		if typ.Name == "OptionSetMetadata" || typ.Name == "BooleanOptionSetMetadata" {

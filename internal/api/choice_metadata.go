@@ -67,7 +67,7 @@ func (s *server) serveGlobalChoices(w http.ResponseWriter, r *http.Request, path
 	replyMetadata(w, contextURL, key != "", out)
 }
 
-// Both Picklist navigation names expose the configured definition, whether
+// Both choice navigation names expose the configured definition, whether
 // local or global. The catalog still stores only one definition and keeps its
 // real identity and IsGlobal flag. This is the documented Dataverse read behavior.
 func attributeChoice(a catalog.Attribute) *catalog.ChoiceSet {
@@ -78,7 +78,7 @@ func attributeChoice(a catalog.Attribute) *catalog.ChoiceSet {
 }
 
 func validOptionNavigation(cast, nav string) bool {
-	return (cast == picklistAttributeCast && (nav == "OptionSet" || nav == "GlobalOptionSet")) ||
+	return (choiceAttributeCast(cast) && (nav == "OptionSet" || nav == "GlobalOptionSet")) ||
 		(cast == booleanAttributeCast && nav == "OptionSet")
 }
 
@@ -91,7 +91,7 @@ func (s *server) serveAttributeOptionSet(w http.ResponseWriter, r *http.Request,
 		operationProblem(w, err)
 		return
 	}
-	if len(attrs) != 1 || !matchesAttributeCast(query.cast, attrs[0].Type) {
+	if len(attrs) != 1 || !matchesAttributeCast(query.cast, attrs[0]) {
 		problem(w, 404, "Metadata resource not found.")
 		return
 	}

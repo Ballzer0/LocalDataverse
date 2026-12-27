@@ -178,6 +178,7 @@
   <NavigationProperty Name="GlobalOptionSet" Type="Microsoft.Dynamics.CRM.OptionSetMetadata"/>
 </EntityType>
 <EntityType Name="PicklistAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.EnumAttributeMetadata"/>
+<EntityType Name="MultiSelectPicklistAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.EnumAttributeMetadata"/>
 <EntityType Name="OptionSetMetadataBase" BaseType="Microsoft.Dynamics.CRM.MetadataBase" Abstract="true">
   <Property Name="Name" Type="Edm.String"/>
   <Property Name="IsGlobal" Type="Edm.Boolean" Nullable="false"/>

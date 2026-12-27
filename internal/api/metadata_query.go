@@ -229,7 +229,7 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 				out.booleanOptionExpand = true
 				continue
 			}
-			if isAttribute && cast == picklistAttributeCast {
+			if isAttribute && choiceAttributeCast(cast) {
 				out.choiceExpands, ok = parseChoiceExpands(value)
 				if !ok {
 					return metadataQuery{}, false
