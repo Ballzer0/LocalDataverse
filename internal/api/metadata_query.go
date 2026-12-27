@@ -10,15 +10,18 @@ import (
 )
 
 var (
-	attributeTypeNameFilter = regexp.MustCompile(`^AttributeTypeName/Value +eq +'([A-Za-z]+)'$`)
-	attributeEntityFilter   = regexp.MustCompile(`^EntityLogicalName +eq +'([a-z][a-z0-9_]*)'$`)
-	attributeFlagFilter     = regexp.MustCompile(`^(IsPrimaryName|IsPrimaryId|IsSecured) +eq +(true|false)$`)
-	dateTimeBehaviorFilter  = regexp.MustCompile(`^DateTimeBehavior/Value +eq +'(UserLocal|DateOnly|TimeZoneIndependent)'$`)
-	dateTimeFormatFilter    = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.DateTimeFormat'(DateOnly|DateAndTime)'$`)
-	dateTimeCanChangeFilter = regexp.MustCompile(`^CanChangeDateTimeBehavior/Value +eq +(true|false)$`)
-	booleanDefaultFilter    = regexp.MustCompile(`^DefaultValue +eq +(true|false)$`)
-	stringFormatFilter      = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.StringFormat'(Email|Text|TextArea|Url|TickerSymbol|PhoneticGuide|VersionNumber|Phone|Json|RichText)'$`)
-	stringFormatNameFilter  = regexp.MustCompile(`^FormatName/Value +eq +'(Text|Email|TextArea|Url|TickerSymbol|VersionNumber|Phone|Json|RichText)'$`)
+	attributeTypeNameFilter    = regexp.MustCompile(`^AttributeTypeName/Value +eq +'([A-Za-z]+)'$`)
+	attributeEntityFilter      = regexp.MustCompile(`^EntityLogicalName +eq +'([a-z][a-z0-9_]*)'$`)
+	attributeFlagFilter        = regexp.MustCompile(`^(IsPrimaryName|IsPrimaryId|IsSecured) +eq +(true|false)$`)
+	dateTimeBehaviorFilter     = regexp.MustCompile(`^DateTimeBehavior/Value +eq +'(UserLocal|DateOnly|TimeZoneIndependent)'$`)
+	dateTimeFormatFilter       = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.DateTimeFormat'(DateOnly|DateAndTime)'$`)
+	dateTimeCanChangeFilter    = regexp.MustCompile(`^CanChangeDateTimeBehavior/Value +eq +(true|false)$`)
+	moneyPrecisionFilter       = regexp.MustCompile(`^Precision +eq +([0-4])$`)
+	moneyPrecisionSourceFilter = regexp.MustCompile(`^PrecisionSource +eq +([0-2])$`)
+	moneyBaseCurrencyFilter    = regexp.MustCompile(`^IsBaseCurrency +eq +(true|false)$`)
+	booleanDefaultFilter       = regexp.MustCompile(`^DefaultValue +eq +(true|false)$`)
+	stringFormatFilter         = regexp.MustCompile(`^Format +eq +Microsoft\.Dynamics\.CRM\.StringFormat'(Email|Text|TextArea|Url|TickerSymbol|PhoneticGuide|VersionNumber|Phone|Json|RichText)'$`)
+	stringFormatNameFilter     = regexp.MustCompile(`^FormatName/Value +eq +'(Text|Email|TextArea|Url|TickerSymbol|VersionNumber|Phone|Json|RichText)'$`)
 
 	requiredLevelFilter         = regexp.MustCompile(`^RequiredLevel/Value +eq +Microsoft\.Dynamics\.CRM\.AttributeRequiredLevel'(None|SystemRequired|ApplicationRequired|Recommended)'$`)
 	optimisticConcurrencyFilter = regexp.MustCompile("^IsOptimisticConcurrencyEnabled +eq +(true|false)$")
@@ -59,6 +62,8 @@ type metadataQuery struct {
 	dateTimeBehavior                         string
 	dateTimeFormat                           string
 	dateTimeCanChange                        *bool
+	moneyPrecision, moneyPrecisionSource     *int32
+	moneyIsBaseCurrency                      *bool
 	optimisticConcurrency                    *bool
 	tableExpands                             []tableExpand
 	booleanDefault                           *bool
@@ -193,6 +198,17 @@ func parseMetadataOptions(raw, delimiter string, scope metadataScope, decode boo
 			} else if m := dateTimeCanChangeFilter.FindStringSubmatch(value); isAttribute && cast == dateTimeAttributeCast && m != nil {
 				flag := m[1] == "true"
 				out.dateTimeCanChange = &flag
+			} else if m := moneyPrecisionFilter.FindStringSubmatch(value); isAttribute && cast == moneyAttributeCast && m != nil {
+				n, _ := strconv.Atoi(m[1])
+				precision := int32(n)
+				out.moneyPrecision = &precision
+			} else if m := moneyPrecisionSourceFilter.FindStringSubmatch(value); isAttribute && cast == moneyAttributeCast && m != nil {
+				n, _ := strconv.Atoi(m[1])
+				source := int32(n)
+				out.moneyPrecisionSource = &source
+			} else if m := moneyBaseCurrencyFilter.FindStringSubmatch(value); isAttribute && cast == moneyAttributeCast && m != nil {
+				flag := m[1] == "true"
+				out.moneyIsBaseCurrency = &flag
 			} else if m := booleanDefaultFilter.FindStringSubmatch(value); isAttribute && cast == booleanAttributeCast && m != nil {
 				enabled := m[1] == "true"
 				out.booleanDefault = &enabled

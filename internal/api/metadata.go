@@ -72,6 +72,7 @@ const (
 	stringAttributeCast   = crmTypeNamespace + "StringAttributeMetadata"
 	booleanAttributeCast  = crmTypeNamespace + "BooleanAttributeMetadata"
 	dateTimeAttributeCast = crmTypeNamespace + "DateTimeAttributeMetadata"
+	moneyAttributeCast    = crmTypeNamespace + "MoneyAttributeMetadata"
 	doubleAttributeCast   = crmTypeNamespace + "DoubleAttributeMetadata"
 	decimalAttributeCast  = crmTypeNamespace + "DecimalAttributeMetadata"
 	bigIntAttributeCast   = crmTypeNamespace + "BigIntAttributeMetadata"
@@ -82,7 +83,7 @@ const (
 )
 
 func supportedAttributeCast(cast string) bool {
-	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == decimalAttributeCast || cast == doubleAttributeCast || cast == dateTimeAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
+	return cast == stringAttributeCast || cast == memoAttributeCast || cast == booleanAttributeCast || cast == integerAttributeCast || cast == bigIntAttributeCast || cast == decimalAttributeCast || cast == doubleAttributeCast || cast == moneyAttributeCast || cast == dateTimeAttributeCast || cast == guidAttributeCast || cast == lookupAttributeCast || cast == picklistAttributeCast
 }
 
 func matchesAttributeCast(cast, attributeType string) bool {
@@ -101,6 +102,8 @@ func matchesAttributeCast(cast, attributeType string) bool {
 		return attributeType == "BigInt"
 	case dateTimeAttributeCast:
 		return attributeType == "DateTime"
+	case moneyAttributeCast:
+		return attributeType == "Money"
 	case doubleAttributeCast:
 		return attributeType == "Double"
 	case decimalAttributeCast:
@@ -130,6 +133,9 @@ func attributeProperties(a catalog.Attribute, language int, cast string) map[str
 		row["DateTimeBehavior"], row["Format"] = a.DateTimeBehavior, a.DateTimeFormat
 		row["MinSupportedValue"], row["MaxSupportedValue"] = a.DateTimeMinSupported, a.DateTimeMaxSupported
 		row["CanChangeDateTimeBehavior"] = a.DateTimeCanChange
+	case moneyAttributeCast:
+		row["MinValue"], row["MaxValue"], row["Precision"] = a.MoneyMinValue, a.MoneyMaxValue, a.MoneyPrecision
+		row["PrecisionSource"], row["IsBaseCurrency"] = a.MoneyPrecisionSource, a.MoneyIsBaseCurrency
 	case doubleAttributeCast:
 		row["MinValue"], row["MaxValue"], row["Precision"] = a.DoubleMinValue, a.DoubleMaxValue, a.DoublePrecision
 	case decimalAttributeCast:
@@ -328,6 +334,11 @@ func (s *server) metadataAttributes(r *http.Request, tableID, key string, query 
 		if query.dateTimeBehavior != "" && (a.DateTimeBehavior == nil || a.DateTimeBehavior.Value != query.dateTimeBehavior) ||
 			query.dateTimeFormat != "" && (a.DateTimeFormat == nil || *a.DateTimeFormat != query.dateTimeFormat) ||
 			query.dateTimeCanChange != nil && (a.DateTimeCanChange == nil || a.DateTimeCanChange.Value != *query.dateTimeCanChange) {
+			continue
+		}
+		if query.moneyPrecision != nil && (a.MoneyPrecision == nil || *a.MoneyPrecision != *query.moneyPrecision) ||
+			query.moneyPrecisionSource != nil && (a.MoneyPrecisionSource == nil || *a.MoneyPrecisionSource != *query.moneyPrecisionSource) ||
+			query.moneyIsBaseCurrency != nil && (a.MoneyIsBaseCurrency == nil || *a.MoneyIsBaseCurrency != *query.moneyIsBaseCurrency) {
 			continue
 		}
 		if query.booleanDefault != nil && (a.BooleanDefault == nil || *query.booleanDefault != *a.BooleanDefault) {

@@ -136,6 +136,13 @@
   <Member Name="DateOnly" Value="0"/>
   <Member Name="DateAndTime" Value="1"/>
 </EnumType>
+<EntityType Name="MoneyAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
+  <Property Name="MinValue" Type="Edm.Double"/>
+  <Property Name="MaxValue" Type="Edm.Double"/>
+  <Property Name="Precision" Type="Edm.Int32"/>
+  <Property Name="PrecisionSource" Type="Edm.Int32"/>
+  <Property Name="IsBaseCurrency" Type="Edm.Boolean"/>
+</EntityType>
 <EntityType Name="DoubleAttributeMetadata" BaseType="Microsoft.Dynamics.CRM.AttributeMetadata">
   <Property Name="MinValue" Type="Edm.Double"/>
   <Property Name="MaxValue" Type="Edm.Double"/>

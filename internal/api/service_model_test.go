@@ -224,6 +224,7 @@ func TestMetadataServiceModel(t *testing.T) {
 		"IntegerAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, integerAttributeCast),
 		"BigIntAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, bigIntAttributeCast),
 		"DateTimeAttributeMetadata":         attributeProperties(catalog.Attribute{}, 0, dateTimeAttributeCast),
+		"MoneyAttributeMetadata":            attributeProperties(catalog.Attribute{}, 0, moneyAttributeCast),
 		"DoubleAttributeMetadata":           attributeProperties(catalog.Attribute{}, 0, doubleAttributeCast),
 		"DecimalAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, decimalAttributeCast),
 		"BooleanAttributeMetadata":          attributeProperties(catalog.Attribute{}, 0, booleanAttributeCast),

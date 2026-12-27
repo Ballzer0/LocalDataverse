@@ -19,7 +19,7 @@ var _ records.ReadModel = (*Store)(nil)
 var _ records.CustomDeleter = (*Store)(nil)
 
 // Keep member classification and navigation collision rejection in sync.
-const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist','Memo','BigInt','Decimal','Double','DateTime')"
+const customScalarKindsSQL = "('String','Uniqueidentifier','Boolean','Integer','Picklist','Memo','BigInt','Decimal','Double','DateTime','Money')"
 
 var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 

@@ -82,6 +82,11 @@ type Attribute struct {
 	DoubleMinValue           *float64
 	DoubleMaxValue           *float64
 	DoublePrecision          *int32
+	MoneyMinValue            *float64
+	MoneyMaxValue            *float64
+	MoneyPrecision           *int32
+	MoneyPrecisionSource     *int32
+	MoneyIsBaseCurrency      *bool
 	DateTimeBehavior         *DateTimeBehavior
 	DateTimeFormat           *string
 	DateTimeMinSupported     *time.Time
