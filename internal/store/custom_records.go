@@ -277,11 +277,14 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		}
 		page.NextAfter = last
 	}
-	if records.WantsFormattedValues(ctx) {
+	options := records.RequestedAnnotations(ctx)
+	if options.Formatted {
 		if err := addChoiceFormattedValues(ctx, tx, route.tableID, projected, page.Rows); err != nil {
 			return records.RecordPage{}, err
 		}
-		if err := addLookupFormattedValues(ctx, tx, p, route, projected, page.Rows); err != nil {
+	}
+	if options.Formatted || options.LookupRequested() {
+		if err := addLookupAnnotations(ctx, tx, p, route, projected, page.Rows, options); err != nil {
 			return records.RecordPage{}, err
 		}
 	}

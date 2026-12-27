@@ -112,7 +112,9 @@ type Record struct {
 	Values map[string]Scalar
 	// Formatted contains display labels only for authorized, projected raw values.
 	Formatted map[string]string
-	Version   string
+	// LookupIdentities describe only authorized non-null projected lookup properties.
+	LookupIdentities map[string]LookupIdentity
+	Version          string
 	// VersionSufficient is false unless the row version can validate the
 	// selected representation independently of secured-field grants.
 	VersionSufficient bool

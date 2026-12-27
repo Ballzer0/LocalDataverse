@@ -8,7 +8,13 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 )
 
-const formattedTerm = "OData.Community.Display.V1.FormattedValue"
+const (
+	formattedTerm            = "OData.Community.Display.V1.FormattedValue"
+	associatedNavigationTerm = "Microsoft.Dynamics.CRM.associatednavigationproperty"
+	lookupLogicalNameTerm    = "Microsoft.Dynamics.CRM.lookuplogicalname"
+)
+
+var supportedAnnotationTerms = [...]string{formattedTerm, associatedNavigationTerm, lookupLogicalNameTerm}
 
 var annotationPattern = regexp.MustCompile(`^(?:\*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\.\*)?)$`)
 
@@ -38,16 +44,17 @@ func splitPreferences(header string) ([]string, bool) {
 	return append(parts, header[start:]), true
 }
 
-// Only the supported display-value term is selected. More specific
-// patterns override broader ones, and exclusions win ties. Quoted
-// exact names and wildcard patterns are the supported OData grammar.
-func includesFormattedValues(headers []string) bool {
-	best := -1
-	include, found := false, false
+// Evaluate each supported term independently. More specific patterns
+// override broader ones, and exclusions win ties. A malformed or repeated
+// preference cannot enable any annotation.
+func requestedAnnotationOptions(headers []string) records.AnnotationOptions {
+	best := [...]int{-1, -1, -1}
+	var included [len(supportedAnnotationTerms)]bool
+	found := false
 	for _, header := range headers {
 		parts, ok := splitPreferences(header)
 		if !ok {
-			return false
+			return records.AnnotationOptions{}
 		}
 		for _, part := range parts {
 			name, raw, valid := strings.Cut(part, "=")
@@ -55,52 +62,59 @@ func includesFormattedValues(headers []string) bool {
 				continue
 			}
 			if found || !valid {
-				return false
+				return records.AnnotationOptions{}
 			}
 			found = true
 			raw = strings.TrimSpace(raw)
 			if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-				return false
+				return records.AnnotationOptions{}
 			}
 			for _, pattern := range strings.Split(raw[1:len(raw)-1], ",") {
 				pattern = strings.TrimSpace(pattern)
 				positive := !strings.HasPrefix(pattern, "-")
 				pattern = strings.TrimPrefix(pattern, "-")
 				if !annotationPattern.MatchString(pattern) {
-					return false
+					return records.AnnotationOptions{}
 				}
-				score := -1
-				switch {
-				case pattern == "*":
-					score = 0
-				case pattern == formattedTerm:
-					score = len(formattedTerm)
-				case strings.HasSuffix(pattern, ".*") && strings.HasPrefix(formattedTerm, strings.TrimSuffix(pattern, "*")):
-					score = len(pattern) - 1
-				}
-				if score >= 0 && (score > best || score == best && !positive) {
-					best, include = score, positive
+				for i, term := range supportedAnnotationTerms {
+					score := -1
+					switch {
+					case pattern == "*":
+						score = 0
+					case pattern == term:
+						score = len(term)
+					case strings.HasSuffix(pattern, ".*") && strings.HasPrefix(term, strings.TrimSuffix(pattern, "*")):
+						score = len(pattern) - 1
+					}
+					if score >= 0 && (score > best[i] || score == best[i] && !positive) {
+						best[i], included[i] = score, positive
+					}
 				}
 			}
 		}
 	}
-	return include
+	return records.AnnotationOptions{Formatted: included[0], AssociatedNavigation: included[1], LookupLogicalName: included[2]}
 }
 
-func formattedRead(r *http.Request) (*http.Request, bool) {
-	include := includesFormattedValues(r.Header.Values("Prefer"))
-	if include {
-		r = r.WithContext(records.WithFormattedValues(r.Context()))
-	}
-	return r, include
+func annotationRead(r *http.Request) (*http.Request, records.AnnotationOptions) {
+	options := requestedAnnotationOptions(r.Header.Values("Prefer"))
+	// Explicitly replace options even when empty; an inner batch request
+	// must never inherit a representation preference from another request.
+	return r.WithContext(records.WithAnnotations(r.Context(), options)), options
 }
 
-func applyFormattedPreference(w http.ResponseWriter, include bool) {
+func applyAnnotationPreference(w http.ResponseWriter, options records.AnnotationOptions) {
 	w.Header().Add("Vary", "Prefer")
-	if !include {
+	var terms []string
+	for i, include := range [...]bool{options.Formatted, options.AssociatedNavigation, options.LookupLogicalName} {
+		if include {
+			terms = append(terms, supportedAnnotationTerms[i])
+		}
+	}
+	if len(terms) == 0 {
 		return
 	}
-	applied := `odata.include-annotations="` + formattedTerm + `"`
+	applied := `odata.include-annotations="` + strings.Join(terms, ",") + `"`
 	if prior := w.Header().Get("Preference-Applied"); prior != "" {
 		applied = prior + ", " + applied
 	}

@@ -193,6 +193,37 @@ func testLookupAlternateKeys(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	if err := json.Unmarshal([]byte(raw), &display); err != nil || display[anchorLabel] != "Navigation target" || display["_optional_lookup_value@"+formattedTerm] != "Navigation target" {
 		t.Fatalf("same target grouped display: %s", raw)
 	}
+	identityPref := `odata.include-annotations="` + associatedNavigationTerm + "," + lookupLogicalNameTerm + `"`
+	identitySelect := composite + "?$select=_anchor_lookup_value,_optional_lookup_value"
+	_, raw = request("GET", identitySelect, "reader", "", 200, nil, identityPref)
+	display = map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &display); err != nil || display["_anchor_lookup_value@"+associatedNavigationTerm] != "anchorRecord" || display["_optional_lookup_value@"+associatedNavigationTerm] != "optionalRecord" || display["_anchor_lookup_value@"+lookupLogicalNameTerm] != "navigation_parent" || display[anchorLabel] != nil {
+		t.Fatalf("ordinary lookup identities: %s", raw)
+	}
+	// An ambiguous navigation name cannot become a guessed annotation.
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='anchorRecord' WHERE referencing_attribute_id=$1`, optionalAttr)
+	_, raw = request("GET", identitySelect, "reader", "", 200, nil, identityPref)
+	if strings.Contains(raw, associatedNavigationTerm) || strings.Contains(raw, lookupLogicalNameTerm) || !strings.Contains(raw, anchorID) {
+		t.Fatalf("ambiguous navigation identity: %s", raw)
+	}
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='optionalRecord' WHERE referencing_attribute_id=$1`, optionalAttr)
+
+	// A schema-only navigation rename is visible even though the source
+	// row token stays unchanged.
+	h, _ = request("GET", identitySelect, "reader", "", 200, nil, identityPref)
+	identityTag := h.Get("ETag")
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='renamedAnchor' WHERE referencing_attribute_id=$1`, anchorAttr)
+	h, raw = request("GET", identitySelect, "reader", "", 200, http.Header{"If-None-Match": {identityTag}}, identityPref)
+	if !strings.Contains(raw, "renamedAnchor") || h.Get("ETag") != identityTag {
+		t.Fatalf("identity annotation refresh: %s", raw)
+	}
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='anchorRecord' WHERE referencing_attribute_id=$1`, anchorAttr)
+	identityMedia, identityBody := batchBody(t, "GET "+identitySelect+" HTTP/1.1\r\nPrefer: "+identityPref+"\r\n\r\n", batchGET(identitySelect))
+	h, identityBody = request("POST", base+"$batch", "reader", identityBody, 200, http.Header{"Content-Type": {identityMedia}})
+	identityParts := readBatchResults(t, 200, h, io.NopCloser(strings.NewReader(identityBody)))
+	if len(identityParts) != 2 || identityParts[0].status != 200 || !strings.Contains(identityParts[0].body, associatedNavigationTerm) || strings.Contains(identityParts[0].body, formattedTerm) || identityParts[1].status != 200 || strings.Contains(identityParts[1].body, associatedNavigationTerm) {
+		t.Fatalf("identity preference batch isolation: %+v", identityParts)
+	}
 	request("DELETE", composite+"/optionalRecord/$ref", "admin", "", 204, nil)
 	// Even reviewed migration-side triggers cannot silently move the
 	// existing composite identity during an update-only request.

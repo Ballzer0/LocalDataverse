@@ -17,12 +17,12 @@ type lookupDisplayGroup struct {
 	ids     map[string]bool
 }
 
-// addLookupFormattedValues uses only the already-authorized source
+// addLookupAnnotations uses only the already-authorized source
 // projection and the GUIDs actually returned on this page. Unlike the
 // raw lookup, displaying the target's name requires independent target
 // table and primary-name field access. No target record is queried before
 // those checks. Group by target route to avoid per-record queries.
-func addLookupFormattedValues(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, projected []customColumn, rows []records.Record) error {
+func addLookupAnnotations(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, projected []customColumn, rows []records.Record, options records.AnnotationOptions) error {
 	wanted := make(map[string]map[string]bool)
 	for _, column := range projected {
 		if column.kind != "LookupValue" {
@@ -48,15 +48,16 @@ func addLookupFormattedValues(ctx context.Context, tx pgx.Tx, p security.Princip
 	}
 	// Use exactly the same unambiguous forward navigation mappings as
 	// direct navigation. This excludes polymorphic and colliding paths.
-	mapped, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,target_set
-		FROM candidates WHERE source_id=$1::uuid AND logical_name=ANY($2::text[])
-		AND NOT reverse AND NOT many AND matches=1`, source.tableID, slices.Sorted(maps.Keys(wanted)))
+	mapped, err := tx.Query(ctx, lookupMappings+`SELECT c.logical_name,c.target_set,c.navigation,t.logical_name
+		FROM candidates c JOIN catalog_tables t ON t.id=c.target_id
+		WHERE c.source_id=$1::uuid AND c.logical_name=ANY($2::text[])
+		AND NOT c.reverse AND NOT c.many AND c.matches=1`, source.tableID, slices.Sorted(maps.Keys(wanted)))
 	if err != nil {
 		return err
 	}
-	type mapping struct{ column, set string }
+	type mapping struct{ column, set, navigation, logicalName string }
 	mappings, err := pgx.CollectRows(mapped, func(row pgx.CollectableRow) (m mapping, e error) {
-		e = row.Scan(&m.column, &m.set)
+		e = row.Scan(&m.column, &m.set, &m.navigation, &m.logicalName)
 		return
 	})
 	if err != nil {
@@ -69,6 +70,27 @@ func addLookupFormattedValues(ctx context.Context, tx pgx.Tx, p security.Princip
 			return fmt.Errorf("invalid lookup display mapping")
 		}
 		seen[m.column] = true
+		// The logical name and navigation are already-discoverable schema
+		// metadata for this ordinary non-null lookup, not target row data.
+		// Never read names merely because either identity term is requested.
+		if options.LookupRequested() {
+			if m.logicalName == "" || m.navigation == "" {
+				return fmt.Errorf("invalid lookup identity metadata")
+			}
+			wire := "_" + m.column + "_value"
+			for i := range rows {
+				if rows[i].Values[wire].IsNull() {
+					continue
+				}
+				if rows[i].LookupIdentities == nil {
+					rows[i].LookupIdentities = make(map[string]records.LookupIdentity)
+				}
+				rows[i].LookupIdentities[wire] = records.LookupIdentity{Navigation: m.navigation, LogicalName: m.logicalName}
+			}
+		}
+		if !options.Formatted {
+			continue
+		}
 		group := groups[m.set]
 		if group == nil {
 			group = &lookupDisplayGroup{ids: make(map[string]bool)}

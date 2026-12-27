@@ -106,7 +106,11 @@ func testFormattedRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		if _, present := row["private_stage"+suffix]; present {
 			t.Fatalf("denied annotation present: %v", row)
 		}
-		if row["stage"] != float64(7) || row["stage"+suffix] != "Open" || row["enabled"] != true || row["enabled"+suffix] != "Enabled" || row["private_stage"] != nil || row["private_stage"+suffix] != nil || h.Get("Preference-Applied") != exact {
+		applied := exact
+		if pref == wild {
+			applied = `odata.include-annotations="` + formattedTerm + "," + associatedNavigationTerm + "," + lookupLogicalNameTerm + `"`
+		}
+		if row["stage"] != float64(7) || row["stage"+suffix] != "Open" || row["enabled"] != true || row["enabled"+suffix] != "Enabled" || row["private_stage"] != nil || row["private_stage"+suffix] != nil || h.Get("Preference-Applied") != applied {
 			t.Fatalf("formatted projection: %v %v", h, row)
 		}
 	}
@@ -155,7 +159,7 @@ func testFormattedRecords(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatalf("expand annotation: %v", row)
 	}
 	h, row = get(set+"?$select=stage&$orderby=title", "reader", 200, nil, wild, "odata.maxpagesize=1")
-	if !strings.Contains(h.Get("Preference-Applied"), exact) || !strings.Contains(h.Get("Preference-Applied"), "odata.maxpagesize=1") || row["@odata.nextLink"] == nil {
+	if !strings.Contains(h.Get("Preference-Applied"), formattedTerm) || !strings.Contains(h.Get("Preference-Applied"), lookupLogicalNameTerm) || !strings.Contains(h.Get("Preference-Applied"), "odata.maxpagesize=1") || row["@odata.nextLink"] == nil {
 		t.Fatalf("combined paging preference: %v %v", h, row)
 	}
 	// Malformed labels must not affect unauthenticated/denied/unprojected

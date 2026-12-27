@@ -135,7 +135,7 @@ func (s *server) serveCustomMember(w http.ResponseWriter, r *http.Request, p sec
 		_, onlySelect := parseCustomReadOptions(r.URL.RawQuery, true)
 		collectionOnly = !onlySelect || preferred
 	}
-	r, includeFormatted := formattedRead(r)
+	r, annotationOptions := annotationRead(r)
 	member, err := reader.CustomRecordMember(r.Context(), p, source, name, query.selected, page, collectionOnly)
 	if err == nil && member.Property != nil {
 		if member.Related != nil || !guid.MatchString(member.Property.SourceID) {
@@ -186,16 +186,16 @@ func (s *server) serveCustomMember(w http.ResponseWriter, r *http.Request, p sec
 			return
 		}
 		scope = source.EntitySet + "(" + related.SourceID + ")/" + name
-		data := customListPayload(w, *related.Collection, related.EntitySet, source.EntitySet, scope, query, page.PageSize, preferred, includeFormatted)
-		applyFormattedPreference(w, includeFormatted)
+		data := customListPayload(w, *related.Collection, related.EntitySet, source.EntitySet, scope, query, page.PageSize, preferred, annotationOptions)
+		applyAnnotationPreference(w, annotationOptions)
 		jsonReply(w, 200, data)
 	case related.Record == nil:
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		contextURL := "$metadata#" + related.EntitySet + "/$entity"
-		data := customRecordPayload(*related.Record, includeFormatted)
+		data := customRecordPayload(*related.Record, annotationOptions)
 		data["@odata.context"] = &contextURL
-		applyFormattedPreference(w, includeFormatted)
+		applyAnnotationPreference(w, annotationOptions)
 		jsonReply(w, 200, data)
 	}
 }

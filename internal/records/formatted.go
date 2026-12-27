@@ -2,15 +2,27 @@ package records
 
 import "context"
 
-type formattedValuesKey struct{}
-
-// WithFormattedValues opts a record read into computing display labels.
-// This is a request-local representation option, not a security grant.
-func WithFormattedValues(ctx context.Context) context.Context {
-	return context.WithValue(ctx, formattedValuesKey{}, true)
+// AnnotationOptions are typed request-local representation options, never
+// security grants. Metadata-only lookup terms need no target row fetch.
+type AnnotationOptions struct {
+	Formatted, AssociatedNavigation, LookupLogicalName bool
 }
 
-func WantsFormattedValues(ctx context.Context) bool {
-	requested, _ := ctx.Value(formattedValuesKey{}).(bool)
-	return requested
+func (o AnnotationOptions) LookupRequested() bool {
+	return o.AssociatedNavigation || o.LookupLogicalName
+}
+
+type annotationOptionsKey struct{}
+
+func WithAnnotations(ctx context.Context, options AnnotationOptions) context.Context {
+	return context.WithValue(ctx, annotationOptionsKey{}, options)
+}
+
+func RequestedAnnotations(ctx context.Context) AnnotationOptions {
+	options, _ := ctx.Value(annotationOptionsKey{}).(AnnotationOptions)
+	return options
+}
+
+type LookupIdentity struct {
+	Navigation, LogicalName string
 }

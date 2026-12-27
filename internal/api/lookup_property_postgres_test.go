@@ -73,6 +73,33 @@ func testLookupProperty(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	title := "Navigation target"
 	readLabel("reader", nil)
 	readLabel("admin", &title)
+	identityPref := `odata.include-annotations="` + associatedNavigationTerm + "," + lookupLogicalNameTerm + `"`
+	logicalTerm := alias + "@" + lookupLogicalNameTerm
+	navTerm := alias + "@" + associatedNavigationTerm
+	readIdentity := func(who, pref string, logical, nav bool) {
+		t.Helper()
+		h, raw := request("GET", first+"?$select="+alias, who, "", 200, nil, pref)
+		var data map[string]any
+		if err := json.Unmarshal([]byte(raw), &data); err != nil || data[alias] != targetID {
+			t.Fatalf("lookup metadata projection: %s", raw)
+		}
+		l, lOK := data[logicalTerm]
+		n, nOK := data[navTerm]
+		if lOK != logical || nOK != nav || (logical && l != "navigation_parent") || (nav && n != "parentAccount") || data[term] != nil || strings.Contains(raw, "Protected target data") {
+			t.Fatalf("lookup identity: %s", raw)
+		}
+		if logical && nav && h.Get("Preference-Applied") != identityPref {
+			t.Fatalf("combined identity preference: %v", h)
+		}
+	}
+	// Schema metadata may accompany the authorized GUID without reading
+	// the target row or granting direct target navigation.
+	readIdentity("reader", identityPref, true, true)
+	readIdentity("reader", `odata.include-annotations="`+lookupLogicalNameTerm+`"`, true, false)
+	readIdentity("reader", `odata.include-annotations="Microsoft.Dynamics.CRM.*,-`+lookupLogicalNameTerm+`"`, false, true)
+	readIdentity("reader", `odata.include-annotations="*,-Microsoft.Dynamics.CRM.*"`, false, false)
+	request("GET", first+"/parentAccount", "reader", "", 403, nil)
+
 	exec(`INSERT INTO role_grants VALUES($1,'navigation_parents','read','global')`, role)
 	readLabel("reader", &title)
 	// The target's primary name is independently secured. A target table
@@ -104,6 +131,8 @@ func testLookupProperty(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`UPDATE catalog_tables SET primary_name='bad_display' WHERE entity_set_name='navigation_parents'`)
 	readLabel("reader", nil)
 	request("GET", first+"?$select="+alias, "admin", "", 500, nil, pref)
+	// Identity-only annotations do not touch the malformed target name.
+	readIdentity("admin", identityPref, true, true)
 	request("GET", first+"?$select="+alias, "admin", "", 200, nil)
 	exec(`UPDATE catalog_tables SET primary_name='title' WHERE entity_set_name='navigation_parents'`)
 	exec(`DELETE FROM catalog_attributes WHERE table_id=(SELECT id FROM catalog_tables WHERE entity_set_name='navigation_parents') AND logical_name='bad_display'`)
@@ -125,7 +154,7 @@ func testLookupProperty(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatalf("unprojected lookup leaked name: %s", body)
 	}
 	_, body = request("GET", collection+"("+nullID+")?$select="+alias, "reader", "", 200, nil, pref)
-	if strings.Contains(body, term) {
+	if strings.Contains(body, term) || strings.Contains(body, logicalTerm) || strings.Contains(body, navTerm) {
 		t.Fatalf("null lookup got annotation: %s", body)
 	}
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='navigation_parents' AND operation='read'`, role)
