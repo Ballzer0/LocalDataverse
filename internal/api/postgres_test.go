@@ -202,6 +202,7 @@ func TestPostgresHTTPBoundary(t *testing.T) {
 	request("GET", meta+"("+customID+")", "reader", "", 200)
 	testAttributeIdentityMetadata(t, ctx, fixtures, request, base, customID)
 	testMultiSelectMetadata(t, ctx, fixtures, request, base)
+	testMultiSelectRecordReads(t, ctx, fixtures, requestWithHeaders, base, role)
 	_, raw = request("GET", keyed+"/Attributes(LogicalName='name')?$select=DisplayName,Description", "reader", "", 200)
 	var labels struct{ DisplayName, Description metadataLabel }
 	if err := json.Unmarshal([]byte(raw), &labels); err != nil {

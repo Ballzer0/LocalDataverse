@@ -1,8 +1,10 @@
 package records
 
 import (
-	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"strconv"
+	"strings"
+
+	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 )
 
 // Scalar is a structural record value. Its zero value represents explicit
@@ -32,6 +34,26 @@ func BigIntValue(value int64) Scalar          { return Scalar{kind: bigIntLitera
 func DoubleInput(raw string) Scalar           { return Scalar{kind: doubleInputLiteral, text: raw} }
 func DoubleValue(value float64) Scalar        { return Scalar{kind: DoubleLiteral, double: value} }
 func DecimalValue(value decimal.Value) Scalar { return Scalar{kind: DecimalLiteral, decimal: value} }
+
+// MaxMultiSelectValues is the Dataverse maximum number of selected options.
+// The scalar is encoded as a separate tagged wire string, not a text value.
+const MaxMultiSelectValues = 150
+
+func MultiSelectValue(values []int32) (Scalar, bool) {
+	if len(values) > MaxMultiSelectValues {
+		return Scalar{}, false
+	}
+	seen := make(map[int32]bool, len(values))
+	parts := make([]string, len(values))
+	for i, n := range values {
+		if seen[n] {
+			return Scalar{}, false
+		}
+		seen[n] = true
+		parts[i] = strconv.FormatInt(int64(n), 10)
+	}
+	return Scalar{kind: multiSelectLiteral, text: strings.Join(parts, ",")}, true
+}
 
 // WithStringIntegerEncoding records the negotiated input representation.
 // The catalog, not the parser, decides whether a string is text or Int64.
@@ -118,7 +140,7 @@ func (v Scalar) Boolean() (bool, bool) { return v.flag, v.kind == BooleanLiteral
 // Value returns the native value for JSON projection or validated parameter binding.
 func (v Scalar) Value() any {
 	switch v.kind {
-	case StringLiteral, GUIDLiteral, DateLiteral, DateTimeOffsetLiteral:
+	case StringLiteral, GUIDLiteral, DateLiteral, DateTimeOffsetLiteral, multiSelectLiteral:
 		return v.text
 	case BooleanLiteral:
 		return v.flag

@@ -2,11 +2,12 @@ package store
 
 import (
 	"fmt"
+	"math"
+
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/temporal"
 	"github.com/jackc/pgx/v5/pgtype"
-	"math"
 )
 
 // The destination is selected only from validated migration metadata, not
@@ -21,10 +22,13 @@ type customReadCell struct {
 	date    pgtype.Date
 	instant pgtype.Timestamptz
 	wall    pgtype.Timestamp
+	multi   pgtype.Array[pgtype.Int4]
 }
 
 func (c *customReadCell) destination(kind string) any {
 	switch kind {
+	case "MultiSelect":
+		return &c.multi
 	case temporal.DateOnly:
 		return &c.date
 	case temporal.UserLocal:
@@ -48,6 +52,8 @@ func (c *customReadCell) destination(kind string) any {
 
 func (c customReadCell) value() (records.Scalar, error) {
 	switch {
+	case c.multi.Valid:
+		return multiSelectReadValue(c.multi)
 	case c.date.Valid:
 		if c.date.InfinityModifier != pgtype.Finite {
 			return records.Scalar{}, fmt.Errorf("invalid stored date")

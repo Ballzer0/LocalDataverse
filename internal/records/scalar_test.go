@@ -85,3 +85,25 @@ func TestStringIntegerEncodingResolvesAgainstType(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiSelectScalarWireTag(t *testing.T) {
+	v, ok := MultiSelectValue([]int32{2, 1, -2147483648, 2147483647})
+	if !ok || v.IsNull() || v.Value() != "2,1,-2147483648,2147483647" {
+		t.Fatalf("multi-select wire value: %v", v.Value())
+	}
+	if _, text := v.Text(); text {
+		t.Fatal("multi-select value accepted as ordinary text")
+	}
+	if v.SameLiteral(TextValue("2,1,-2147483648,2147483647")) {
+		t.Fatal("multi-select value confused with text")
+	}
+	if empty, ok := MultiSelectValue(nil); !ok || empty.IsNull() || empty.Value() != "" {
+		t.Fatalf("empty selection: %v %t", empty.Value(), ok)
+	}
+	if _, ok := MultiSelectValue([]int32{1, 1}); ok {
+		t.Fatal("duplicate selections accepted")
+	}
+	if _, ok := MultiSelectValue(make([]int32, MaxMultiSelectValues+1)); ok {
+		t.Fatal("oversized selection accepted")
+	}
+}

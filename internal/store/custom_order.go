@@ -46,6 +46,9 @@ func authorizeCustomOrder(p security.Principal, entitySet, primary string, colum
 			if !security.CanField(p, entitySet, c.name, "read", c.secured) {
 				return customOrder{}, records.ErrForbidden
 			}
+			if c.kind == "MultiSelect" {
+				return customOrder{}, records.ErrInvalidOrder
+			}
 			cast := "::text"
 			if c.kind == "Uniqueidentifier" {
 				cast = "::uuid"

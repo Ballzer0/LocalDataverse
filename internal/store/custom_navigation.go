@@ -51,7 +51,7 @@ const lookupMappings = `WITH ordinary AS (
 	SELECT d.*,t.entity_set_name AS target_set,count(*) OVER (PARTITION BY d.source_id,d.navigation) AS matches
 	FROM directions d JOIN catalog_tables t ON t.id=d.target_id
 	WHERE NOT EXISTS (SELECT 1 FROM catalog_attributes p WHERE p.table_id=d.source_id
-		AND p.logical_name=d.navigation AND p.attribute_type IN ` + customScalarKindsSQL + `)
+		AND p.logical_name=d.navigation AND (p.attribute_type IN ` + customScalarKindsSQL + ` OR p.allow_multiselect_read))
 )
 `
 
@@ -146,7 +146,7 @@ func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, ad
 	// scalar properties against colliding navigation names.
 	var structural bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_attributes
-        WHERE table_id=$1::uuid AND logical_name=$2 AND attribute_type IN `+customScalarKindsSQL+`)`, source.tableID, name).Scan(&structural)
+        WHERE table_id=$1::uuid AND logical_name=$2 AND (attribute_type IN `+customScalarKindsSQL+` OR allow_multiselect_read))`, source.tableID, name).Scan(&structural)
 	if err != nil {
 		return out, err
 	}

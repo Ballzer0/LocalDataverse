@@ -1,0 +1,247 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func testMultiSelectRecordReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
+	request func(string, string, string, string, int, http.Header, ...string) (http.Header, string), base, role string) {
+	t.Helper()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reject := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err == nil {
+			t.Fatalf("invalid opt-in accepted: %s", sql)
+		}
+	}
+	const table = "c5d44801-4e1c-48a7-a81b-133713aa1201"
+	const choice = "c5d44801-4e1c-48a7-a81b-133713aa1202"
+	const parent = "c5d44801-4e1c-48a7-a81b-133713aa1203"
+	const child = "c5d44801-4e1c-48a7-a81b-133713aa1204"
+	const empty = "c5d44801-4e1c-48a7-a81b-133713aa1205"
+	const lookup = "c5d44801-4e1c-48a7-a81b-133713aa1206"
+	const local = "c5d44801-4e1c-48a7-a81b-133713aa1207"
+	exec(`CREATE TABLE record_data.multiselect_reads(id uuid PRIMARY KEY,title text,choices integer[],secured_choices integer[],hidden_choices integer[],parent_lookup uuid REFERENCES record_data.multiselect_reads(id),_ldv_version uuid NOT NULL DEFAULT gen_random_uuid())`)
+	defer func() {
+		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='multiselect_reads'`, role)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='multiselect_reads'`, role)
+		exec(`DELETE FROM catalog_one_to_many_relationships WHERE referencing_attribute_id=$1`, lookup)
+		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id=$1`, lookup)
+		exec(`DELETE FROM catalog_record_routes WHERE table_id=$1`, table)
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1`, table)
+		exec(`DELETE FROM catalog_choices WHERE id=$1`, choice)
+		exec(`DELETE FROM catalog_tables WHERE id=$1`, table)
+		exec(`DROP TABLE record_data.multiselect_reads`)
+	}()
+	exec(`CREATE TRIGGER ldv_version BEFORE INSERT OR UPDATE ON record_data.multiselect_reads FOR EACH ROW EXECUTE FUNCTION record_data.refresh_record_version()`)
+	exec(`INSERT INTO record_data.multiselect_reads(id,title,choices,secured_choices,hidden_choices,parent_lookup) VALUES
+ ($1,'Parent',ARRAY[2,1,0,-2147483648,2147483647],ARRAY[7,55],ARRAY[99],NULL),
+ ($2,'Child',NULL,ARRAY[NULL]::integer[],ARRAY[99],$1),
+ ($3,'Empty',ARRAY[]::integer[],NULL,NULL,NULL)`, parent, child, empty)
+	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
+ VALUES($1,'multiselect_read','MultiSelectRead','multiselect_reads','id','title','OrganizationOwned','multiselect_reads')`, table)
+	exec(`INSERT INTO catalog_choices(id,name) VALUES($1,'multiselect_read_global')`, choice)
+	exec(`INSERT INTO catalog_choice_options(choice_id,value,position) VALUES($1,2,0),($1,1,1),($1,7,2)`, choice)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,virtual_attribute_type_name,is_primary_id,is_secured,global_choice_id,allow_multiselect_read) VALUES
+ (gen_random_uuid(),$1,'id','Id','Uniqueidentifier',NULL,true,false,NULL,false),
+ (gen_random_uuid(),$1,'title','Title','String',NULL,false,false,NULL,false),
+ (gen_random_uuid(),$1,'choices','Choices','Virtual','MultiSelectPicklistType',false,false,$2,true),
+ (gen_random_uuid(),$1,'secured_choices','SecuredChoices','Virtual','MultiSelectPicklistType',false,true,NULL,true),
+ (gen_random_uuid(),$1,'hidden_choices','HiddenChoices','Virtual','MultiSelectPicklistType',false,false,$2,false),
+ ($3,$1,'parent_lookup','ParentLookup','Lookup',NULL,false,false,NULL,false)`, table, choice, lookup)
+	exec(`INSERT INTO catalog_choices(id,attribute_id,attribute_type,name) SELECT $2,id,'Virtual','multiselect_read_local' FROM catalog_attributes WHERE table_id=$1 AND logical_name='secured_choices'`, table, local)
+	exec(`INSERT INTO catalog_choice_options(choice_id,value,position) VALUES($1,7,0),($1,55,1)`, local)
+	exec(`INSERT INTO catalog_record_routes(table_id,relation_name,allow_create,allow_update,emit_version) VALUES($1,'multiselect_reads',true,true,true)`, table)
+	exec(`INSERT INTO catalog_lookup_targets VALUES($1,'Lookup',$2)`, lookup, table)
+	exec(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reverse_navigation)
+ VALUES(gen_random_uuid(),'MultiSelectParent',$1,$2,'children','parentRecord',true,true)`, lookup, table)
+	reject(`UPDATE catalog_attributes SET allow_multiselect_read=true WHERE table_id=$1 AND logical_name='title'`, table)
+	reject(`UPDATE catalog_attributes SET virtual_attribute_type_name=NULL WHERE table_id=$1 AND logical_name='choices'`, table)
+	set := base + "multiselect_reads"
+	path := func(id string) string { return set + "(" + id + ")" }
+	get := func(p, who string, want int, h http.Header, prefs ...string) (http.Header, string) {
+		t.Helper()
+		return request("GET", p, who, "", want, h, prefs...)
+	}
+	decode := func(raw string) map[string]any {
+		t.Helper()
+		var row map[string]any
+		if err := json.Unmarshal([]byte(raw), &row); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	_, _ = get(path(parent), "reader", 403, nil)
+	exec(`INSERT INTO role_grants VALUES($1,'multiselect_reads','read','global')`, role)
+	h, raw := get(path(parent)+"?$select=choices,secured_choices", "reader", 200, nil)
+	row := decode(raw)
+	const value = "2,1,0,-2147483648,2147483647"
+	if row["choices"] != value || row["secured_choices"] != nil || h.Get("ETag") == "" {
+		t.Fatalf("projected choices or ETag: %v %v", h, row)
+	}
+	if _, present := row["secured_choices"]; present {
+		t.Fatal("secured choices field present")
+	}
+	_, raw = get(path(parent)+"/choices", "reader", 200, nil)
+	if decode(raw)["value"] != value {
+		t.Fatalf("JSON property: %s", raw)
+	}
+	_, raw = get(path(parent)+"/choices/$value", "reader", 200, nil)
+	if raw != value {
+		t.Fatalf("raw property: %s", raw)
+	}
+	_, _ = get(path(parent)+"/secured_choices", "reader", 404, nil)
+	_, _ = get(path(parent)+"/secured_choices/$value", "reader", 404, nil)
+	_, _ = get(path(parent)+"?$select=hidden_choices", "admin", 400, nil)
+	_, _ = get(path(child)+"/choices/$value", "reader", 204, nil)
+	_, raw = get(path(empty)+"?$select=choices", "reader", 200, nil)
+	if decode(raw)["choices"] != "" {
+		t.Fatalf("empty array: %s", raw)
+	}
+	_, raw = get(path(child)+"?$select=choices,secured_choices", "reader", 200, nil)
+	if v, present := decode(raw)["choices"]; !present || v != nil {
+		t.Fatalf("null array: %s", raw)
+	}
+	_, raw = get(set+"?$select=id,choices&$filter="+url.QueryEscape("choices eq null")+"&$count=true", "reader", 200, nil)
+	if decode(raw)["@odata.count"] != float64(1) {
+		t.Fatalf("null filter: %s", raw)
+	}
+	_, _ = get(set+"?$filter="+url.QueryEscape("secured_choices ne null"), "reader", 403, nil)
+	_, _ = get(set+"?$orderby=secured_choices", "reader", 403, nil)
+	_, _ = get(set+"?$orderby=choices", "reader", 400, nil)
+	for _, f := range []string{"choices eq '2,1'", "choices eq 2", "contains(choices,'2')", "choices gt 2"} {
+		_, _ = get(set+"?$filter="+url.QueryEscape(f), "reader", 400, nil)
+	}
+	h, raw = get(set+"?$select=choices", "reader", 200, nil, "odata.maxpagesize=1")
+	page := decode(raw)
+	if len(page["value"].([]any)) != 1 || page["@odata.nextLink"] == nil {
+		t.Fatalf("paged row: %v %v", h, page)
+	}
+	next := page["@odata.nextLink"].(string)
+	_, raw = get(next, "reader", 200, nil)
+	if len(decode(raw)["value"].([]any)) != 1 {
+		t.Fatalf("next page: %s", raw)
+	}
+	_, raw = get(path(child)+"/parentRecord?$select=choices", "reader", 200, nil)
+	if decode(raw)["choices"] != value {
+		t.Fatalf("navigation: %s", raw)
+	}
+	_, raw = get(path(parent)+"?$select=id&$expand=children($select=choices)", "reader", 200, nil)
+	children := decode(raw)["children"].([]any)
+	if len(children) != 1 || children[0].(map[string]any)["choices"] != nil {
+		t.Fatalf("expanded children: %s", raw)
+	}
+	exec(`INSERT INTO role_field_grants VALUES($1,'multiselect_reads','secured_choices','read')`, role)
+	h, raw = get(path(parent)+"?$select=secured_choices", "reader", 200, nil)
+	if decode(raw)["secured_choices"] != "7,55" {
+		t.Fatalf("granted field: %s", raw)
+	}
+	_, _ = get(path(child)+"?$select=secured_choices", "reader", 500, nil)
+	tag := h.Get("ETag")
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='multiselect_reads'`, role)
+	h, raw = get(path(parent)+"?$select=secured_choices", "reader", 200, http.Header{"If-None-Match": {tag}})
+	if _, present := decode(raw)["secured_choices"]; present || tag == "" || h.Get("ETag") != tag {
+		t.Fatalf("revoked field conditional response: %v %s", h, raw)
+	}
+	_, _ = get(path(child)+"?$select=secured_choices", "reader", 200, nil)
+	// A colliding ordinary navigation cannot bypass a secured multi-select
+	// field or claim its name through expansion.
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='secured_choices' WHERE referencing_attribute_id=$1`, lookup)
+	_, _ = get(path(child)+"/secured_choices", "reader", 404, nil)
+	_, _ = get(path(child)+"?$select=id&$expand=secured_choices", "admin", 404, nil)
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='parentRecord' WHERE referencing_attribute_id=$1`, lookup)
+	// Corrupt operator-supplied values fail closed only for returned projected
+	// fields. A denied field never reaches the decoder.
+	for _, invalid := range []string{"ARRAY[1,1]", "ARRAY[NULL]::integer[]", "ARRAY[[1,2],[3,4]]", "'[0:1]={1,2}'::integer[]", "ARRAY(SELECT generate_series(1,151))"} {
+		exec("UPDATE record_data.multiselect_reads SET choices="+invalid+" WHERE id=$1", parent)
+		_, _ = get(path(parent)+"?$select=title", "reader", 200, nil)
+		_, _ = get(path(parent)+"?$select=choices", "reader", 500, nil)
+	}
+	exec(`UPDATE record_data.multiselect_reads SET choices=ARRAY(SELECT generate_series(1,150)) WHERE id=$1`, parent)
+	_, raw = get(path(parent)+"?$select=choices", "reader", 200, nil)
+	if len(strings.Split(decode(raw)["choices"].(string), ",")) != 150 {
+		t.Fatalf("150 value limit: %s", raw)
+	}
+	exec(`UPDATE record_data.multiselect_reads SET choices=ARRAY[2,1,0,-2147483648,2147483647] WHERE id=$1`, parent)
+	media, body := batchBody(t, batchGET(path(parent)+"?$select=choices"), batchGET(path(child)+"/choices/$value"))
+	h, raw = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": {media}})
+	result := readBatchResults(t, 200, h, io.NopCloser(strings.NewReader(raw)))
+	if len(result) != 2 || result[0].status != 200 || decode(result[0].body)["choices"] != value || result[1].status != 204 {
+		t.Fatalf("batch records: %+v", result)
+	}
+	// CSDL advertises the opted-in fields as read-only Edm.String, not
+	// the unsupported Virtual fields or physical array type.
+	_, raw = get(base+"$metadata", "reader", 200, nil)
+	type prop struct {
+		Name        string `xml:"Name,attr"`
+		Type        string `xml:"Type,attr"`
+		Annotations []struct {
+			Term string `xml:"Term,attr"`
+		} `xml:"Annotation"`
+	}
+	var model struct {
+		Schemas []struct {
+			Types []struct {
+				Name       string `xml:"Name,attr"`
+				Properties []prop `xml:"Property"`
+			} `xml:"EntityType"`
+		} `xml:"DataServices>Schema"`
+	}
+	if err := xml.Unmarshal([]byte(raw), &model); err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, schema := range model.Schemas {
+		for _, typ := range schema.Types {
+			if typ.Name == "multiselect_read" {
+				for _, p := range typ.Properties {
+					if p.Name == "hidden_choices" {
+						t.Fatal("unopted property in CSDL")
+					}
+					if p.Name == "choices" || p.Name == "secured_choices" {
+						if p.Type != "Edm.String" || len(p.Annotations) != 1 || p.Annotations[0].Term != "Org.OData.Core.V1.Permissions" {
+							t.Fatalf("incorrect CSDL: %+v", p)
+						}
+						found++
+					}
+				}
+			}
+		}
+	}
+	if found != 2 {
+		t.Fatalf("missing CSDL properties: %d", found)
+	}
+	request("PATCH", path(parent), "admin", `{"choices":"1"}`, 400, nil)
+	request("POST", set, "admin", `{"choices":"1"}`, 400, nil)
+	request("PUT", path(parent)+"/choices", "admin", `{"value":"1"}`, 400, nil)
+	// Removing the migration-managed definition makes an enabled route
+	// invalid; it cannot silently expose an arbitrary PostgreSQL array.
+	exec(`UPDATE catalog_attributes SET global_choice_id=NULL WHERE table_id=$1 AND logical_name='choices'`, table)
+	_, _ = get(path(parent)+"?$select=choices", "admin", 500, nil)
+	_, raw = get(base+"$metadata", "admin", 200, nil)
+	if strings.Contains(raw, `<Property Name="choices" Type="Edm.String"`) {
+		t.Fatal("unbound mapping advertised")
+	}
+	exec(`UPDATE catalog_attributes SET global_choice_id=$2 WHERE table_id=$1 AND logical_name='choices'`, table, choice)
+	// A physically incompatible enabled mapping fails closed and isn't advertised.
+	exec(`ALTER TABLE record_data.multiselect_reads ALTER COLUMN choices TYPE text USING choices::text`)
+	_, _ = get(path(parent)+"?$select=choices", "admin", 500, nil)
+	_, raw = get(base+"$metadata", "admin", 200, nil)
+	if strings.Contains(raw, `<Property Name="choices" Type="Edm.String"`) {
+		t.Fatal("invalid mapping advertised")
+	}
+}
