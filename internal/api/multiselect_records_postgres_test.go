@@ -175,6 +175,41 @@ func testMultiSelectRecordReads(t *testing.T, ctx context.Context, db *pgxpool.P
 	if len(filterResults) != 2 || filterResults[0].status != 200 || decode(filterResults[0].body)["@odata.count"] != float64(1) || filterResults[1].status != 403 {
 		t.Fatalf("batch membership authorization: %+v", filterResults)
 	}
+	// The documented alias form uses typed request-local bindings. The same
+	// table/field grants apply after resolution, including counts and batches.
+	const aliasMember = "Microsoft.Dynamics.CRM.ContainValues(PropertyName=@f,PropertyValues=@v)"
+	aliasOptions := func(field, value string) url.Values {
+		return url.Values{"$filter": {aliasMember}, "@f": {"'" + field + "'"}, "@v": {"['" + value + "']"}}
+	}
+	aliasQuery := aliasOptions("choices", "2")
+	aliasQuery.Set("$select", "title")
+	aliasQuery.Set("$count", "true")
+	_, raw = get(set+"?"+aliasQuery.Encode(), "reader", 200, nil)
+	if row := decode(raw); row["@odata.count"] != float64(1) || row["value"].([]any)[0].(map[string]any)["title"] != "Parent" {
+		t.Fatalf("alias membership: %s", raw)
+	}
+	negativeAlias := aliasOptions("choices", "2")
+	negativeAlias.Set("$filter", "Microsoft.Dynamics.CRM.DoesNotContainValues(PropertyValues=@v,PropertyName=@f)")
+	negativeAlias.Set("$select", "title")
+	_, raw = get(set+"?"+negativeAlias.Encode(), "reader", 200, nil)
+	if rows := decode(raw)["value"].([]any); len(rows) != 1 || rows[0].(map[string]any)["title"] != "Empty" {
+		t.Fatalf("negative alias membership: %s", raw)
+	}
+	_, raw = get(set+"/$count?"+aliasOptions("choices", "2").Encode(), "reader", 200, nil)
+	if raw != "1" {
+		t.Fatalf("alias count segment: %s", raw)
+	}
+	_, _ = get(set+"/$count?"+aliasOptions("secured_choices", "7").Encode(), "reader", 403, nil)
+	_, _ = get(set+"?"+aliasOptions("hidden_choices", "99").Encode(), "admin", 400, nil)
+	_, _ = get(set+"?"+aliasOptions("title", "2").Encode(), "reader", 400, nil)
+	_, _ = get(set+"?"+url.Values{"$filter": {aliasMember}, "@v": {"['2']"}}.Encode(), "reader", 400, nil)
+	_, _ = get(path(parent)+"?"+url.Values{"$expand": {"children($filter=" + aliasMember + ")"}, "@f": {"'choices'"}, "@v": {"['2']"}}.Encode(), "reader", 400, nil)
+	aliasBatchMedia, aliasBatchBody := batchBody(t, batchGET(set+"?"+aliasQuery.Encode()), batchGET(set+"?"+url.Values{"$filter": {aliasMember}}.Encode()))
+	aliasBatchHeaders, aliasBatchRaw := request("POST", base+"$batch", "reader", aliasBatchBody, 200, http.Header{"Content-Type": {aliasBatchMedia}})
+	aliasResults := readBatchResults(t, 200, aliasBatchHeaders, io.NopCloser(strings.NewReader(aliasBatchRaw)))
+	if len(aliasResults) != 2 || aliasResults[0].status != 200 || decode(aliasResults[0].body)["@odata.count"] != float64(1) || aliasResults[1].status != 400 {
+		t.Fatalf("batch alias scope: %+v", aliasResults)
+	}
 	// Exercise nested and standalone relationship collection filters and
 	// continuation authorization using two matching rows.
 	exec(`UPDATE record_data.multiselect_reads SET choices=ARRAY[2],secured_choices=ARRAY[7] WHERE id=$1`, child)
@@ -198,8 +233,38 @@ func testMultiSelectRecordReads(t *testing.T, ctx context.Context, db *pgxpool.P
 	if len(decode(raw)["value"].([]any)) != 1 {
 		t.Fatalf("membership continuation: %s", raw)
 	}
+	securedAliased := aliasOptions("secured_choices", "7")
+	securedAliased.Set("$select", "title")
+	securedAliased.Set("$count", "true")
+	_, raw = get(set+"?"+securedAliased.Encode(), "reader", 200, nil, "odata.maxpagesize=1")
+	aliasPage := decode(raw)
+	if aliasPage["@odata.count"] != float64(2) || aliasPage["@odata.nextLink"] == nil {
+		t.Fatalf("aliased paging: %s", raw)
+	}
+	aliasNext := aliasPage["@odata.nextLink"].(string)
+	nextURL, err := url.Parse(aliasNext)
+	if err != nil || nextURL.Query().Get("@f") != "'secured_choices'" || nextURL.Query().Get("@v") != "['7']" {
+		t.Fatalf("alias bindings lost in continuation: %s %v", aliasNext, err)
+	}
+	_, raw = get(aliasNext, "reader", 200, nil)
+	if len(decode(raw)["value"].([]any)) != 1 {
+		t.Fatalf("aliased next page: %s", raw)
+	}
+	tampered := nextURL.Query()
+	tampered.Set("@f", "'choices'")
+	nextURL.RawQuery = tampered.Encode()
+	_, _ = get(nextURL.String(), "reader", 400, nil)
+	tampered.Set("@f", "'secured_choices'")
+	tampered.Set("@v", "['55']")
+	nextURL.RawQuery = tampered.Encode()
+	_, _ = get(nextURL.String(), "reader", 400, nil)
+	_, raw = get(path(parent)+"/children?"+aliasQuery.Encode(), "reader", 200, nil)
+	if decode(raw)["@odata.count"] != float64(1) {
+		t.Fatalf("navigation alias: %s", raw)
+	}
 	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='multiselect_reads'`, role)
 	_, _ = get(filterNext, "reader", 403, nil)
+	_, _ = get(aliasNext, "reader", 403, nil)
 	exec(`UPDATE record_data.multiselect_reads SET choices=NULL,secured_choices=ARRAY[NULL]::integer[] WHERE id=$1`, child)
 	h, raw = get(set+"?$select=choices", "reader", 200, nil, "odata.maxpagesize=1")
 	page := decode(raw)

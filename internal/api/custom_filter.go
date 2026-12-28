@@ -17,43 +17,91 @@ const maxCustomFilterNesting = 8
 // delimiter separately. Doubled quotes represent one quote in an OData string.
 var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
 
-// The documented single-option inline form is deliberately bounded. Named
-// arguments may appear in either order; the function must use its namespace.
-var customChoiceFunctionPrefix = regexp.MustCompile(`^Microsoft\.Dynamics\.CRM\.(ContainValues|DoesNotContainValues)\( *PropertyName *= *'([a-z][a-z0-9_]{0,62})' *, *PropertyValues *= *\[ *'(-?[0-9]{1,10})' *\] *\)`)
-var customChoiceFunctionReversePrefix = regexp.MustCompile(`^Microsoft\.Dynamics\.CRM\.(ContainValues|DoesNotContainValues)\( *PropertyValues *= *\[ *'(-?[0-9]{1,10})' *\] *, *PropertyName *= *'([a-z][a-z0-9_]{0,62})' *\)`)
+// Named arguments may appear in either order. An alias is a distinct token,
+// not text to interpolate into the filter expression. Literal values from
+// either source must pass the same anchored, argument-specific validation.
+const choiceParameterAlias = `@[A-Za-z_][A-Za-z0-9_]{0,62}`
+const choicePropertyLiteral = `'[a-z][a-z0-9_]{0,62}'`
+const choiceInt32Token = `-?[0-9]{1,10}`
+const choiceValuesLiteral = `\[ *'` + choiceInt32Token + `' *\]`
 
-func choiceFunctionOperand(text string) (records.FilterOperator, records.ComparisonFilter, int, bool) {
-	m := customChoiceFunctionPrefix.FindStringSubmatch(text)
+var customAliasName = regexp.MustCompile(`^` + choiceParameterAlias + `$`)
+var customChoicePropertyLiteral = regexp.MustCompile(`^` + choicePropertyLiteral + `$`)
+var customChoiceValuesLiteral = regexp.MustCompile(`^\[ *'(` + choiceInt32Token + `)' *\]$`)
+
+const choiceFunctionName = `^Microsoft\.Dynamics\.CRM\.(ContainValues|DoesNotContainValues)\( *`
+const choicePropertyArgument = `PropertyName *= *(` + choicePropertyLiteral + `|` + choiceParameterAlias + `)`
+
+// The signed Int32 is extracted in a separate validation step; the
+// function pattern captures only the complete argument tokens.
+const choiceValuesArgument = `PropertyValues *= *(` + choiceValuesLiteral + `|` + choiceParameterAlias + `)`
+
+var customChoiceFunctionPrefix = regexp.MustCompile(choiceFunctionName + choicePropertyArgument + ` *, *` + choiceValuesArgument + ` *\)`)
+var customChoiceFunctionReversePrefix = regexp.MustCompile(choiceFunctionName + choiceValuesArgument + ` *, *` + choicePropertyArgument + ` *\)`)
+
+func (p *customFilterParser) resolveChoiceArgument(token string) (string, bool) {
+	if !strings.HasPrefix(token, "@") {
+		return token, true
+	}
+	value, ok := p.aliases[token]
+	if !ok {
+		return "", false
+	}
+	p.usedAliases[token] = true
+	return value, true
+}
+
+func (p *customFilterParser) choiceFunctionOperand() (records.FilterOperator, records.ComparisonFilter, int, bool) {
+	m := customChoiceFunctionPrefix.FindStringSubmatch(p.rest)
 	if m == nil {
-		m = customChoiceFunctionReversePrefix.FindStringSubmatch(text)
+		m = customChoiceFunctionReversePrefix.FindStringSubmatch(p.rest)
 		if m == nil {
 			return 0, records.ComparisonFilter{}, 0, false
 		}
 		m[2], m[3] = m[3], m[2]
 	}
-	n, err := strconv.ParseInt(m[3], 10, 32)
-	if err != nil || strconv.FormatInt(n, 10) != m[3] {
+	property, ok := p.resolveChoiceArgument(m[2])
+	if !ok || !customChoicePropertyLiteral.MatchString(property) {
+		return 0, records.ComparisonFilter{}, 0, false
+	}
+	values, ok := p.resolveChoiceArgument(m[3])
+	if !ok {
+		return 0, records.ComparisonFilter{}, 0, false
+	}
+	match := customChoiceValuesLiteral.FindStringSubmatch(values)
+	if match == nil {
+		return 0, records.ComparisonFilter{}, 0, false
+	}
+	n, err := strconv.ParseInt(match[1], 10, 32)
+	if err != nil || strconv.FormatInt(n, 10) != match[1] {
 		return 0, records.ComparisonFilter{}, 0, false
 	}
 	op := records.FilterContainValues
 	if m[1] == "DoesNotContainValues" {
 		op = records.FilterDoesNotContainValues
 	}
-	return op, records.ComparisonFilter{Field: m[2], Kind: records.IntegerLiteral, Value: m[3]}, len(m[0]), true
+	return op, records.ComparisonFilter{Field: property[1 : len(property)-1], Kind: records.IntegerLiteral, Value: match[1]}, len(m[0]), true
 }
 
 var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}|_[a-z][a-z0-9_]{0,62}_value) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
-	rest      string
-	terms     int
-	negations int
+	rest        string
+	terms       int
+	negations   int
+	aliases     map[string]string
+	usedAliases map[string]bool
 }
 
 func parseCustomFilter(text string) (*records.FilterExpression, bool) {
-	p := &customFilterParser{rest: text}
+	return parseCustomFilterWithAliases(text, nil)
+}
+
+func parseCustomFilterWithAliases(text string, aliases map[string]string) (*records.FilterExpression, bool) {
+	p := &customFilterParser{rest: text, aliases: aliases, usedAliases: make(map[string]bool)}
 	expr := p.parseOr(0)
-	return expr, expr != nil && strings.Trim(p.rest, " ") == ""
+	// Only aliases actually consumed by supported predicates are allowed.
+	return expr, expr != nil && strings.Trim(p.rest, " ") == "" && len(p.usedAliases) == len(aliases)
 }
 
 func (p *customFilterParser) take(op string) bool {
@@ -124,7 +172,7 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 	if p.terms >= records.MaxCustomFilterTerms {
 		return nil
 	}
-	if op, f, n, ok := choiceFunctionOperand(p.rest); ok {
+	if op, f, n, ok := p.choiceFunctionOperand(); ok {
 		p.rest = p.rest[n:]
 		p.terms++
 		return &records.FilterExpression{Op: op, Comparison: f}

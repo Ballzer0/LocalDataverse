@@ -318,6 +318,7 @@ type customReadQuery struct {
 	top                int
 	cursor, filterText string
 	filter             *records.FilterExpression
+	aliases            map[string]string
 	count              bool
 	order              []records.RecordOrder
 	expand             []customExpansion
@@ -330,6 +331,9 @@ func (q customReadQuery) linkOptions() url.Values {
 	}
 	if q.filter != nil {
 		options.Set("$filter", q.filterText)
+		for name, value := range q.aliases {
+			options.Set(name, value)
+		}
 	}
 	if q.count {
 		options.Set("$count", "true")
@@ -373,7 +377,25 @@ func parseCustomReadOptionsMode(raw string, keyed, allowExpand bool) (customRead
 	if err != nil || len(values) == 0 {
 		return q, false
 	}
+	// Resolve only request-local definitions, before interpreting options.
+	// Up to two aliases per bounded filter term, never in $expand or $orderby.
 	for key, entries := range values {
+		if !strings.HasPrefix(key, "@") {
+			continue
+		}
+		if keyed || !values.Has("$filter") || !customAliasName.MatchString(key) || len(entries) != 1 ||
+			len(q.aliases) >= 2*records.MaxCustomFilterTerms {
+			return q, false
+		}
+		if q.aliases == nil {
+			q.aliases = make(map[string]string)
+		}
+		q.aliases[key] = entries[0]
+	}
+	for key, entries := range values {
+		if strings.HasPrefix(key, "@") {
+			continue // Validated above; parser requires every binding be consumed.
+		}
 		if len(entries) != 1 {
 			return q, false
 		}
@@ -429,7 +451,7 @@ func parseCustomReadOptionsMode(raw string, keyed, allowExpand bool) (customRead
 			}
 			q.cursor = value
 		case "$filter":
-			f, ok := parseCustomFilter(value)
+			f, ok := parseCustomFilterWithAliases(value, q.aliases)
 			if keyed || !ok {
 				return q, false
 			}
@@ -869,7 +891,13 @@ func parseCountRequest(w http.ResponseWriter, r *http.Request) (records.PageRequ
 		return records.PageRequest{}, false
 	}
 	options, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || (len(options) > 0 && (len(options) != 1 || !options.Has("$filter"))) || len(r.Header.Values("Prefer")) != 0 {
+	onlyFilter := true
+	for key := range options {
+		if key != "$filter" && !customAliasName.MatchString(key) {
+			onlyFilter = false
+		}
+	}
+	if err != nil || !onlyFilter || (len(options) > 0 && !options.Has("$filter")) || len(r.Header.Values("Prefer")) != 0 {
 		problem(w, 400, "Only $filter is supported on the count segment.")
 		return records.PageRequest{}, false
 	}

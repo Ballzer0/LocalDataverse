@@ -1,7 +1,10 @@
 package api
 
 import (
+	"net/url"
 	"strings"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"testing"
 )
 
@@ -78,6 +81,76 @@ func TestCustomFilterLimitsAndSyntax(t *testing.T) {
 		expr, ok := parseCustomFilter(tc.filter)
 		if ok != tc.valid || (ok && expr == nil) {
 			t.Errorf("parseCustomFilter(%q) = %v, want %v", tc.filter, ok, tc.valid)
+		}
+	}
+}
+
+func TestChoiceFunctionParameterAliases(t *testing.T) {
+	const both = "Microsoft.Dynamics.CRM.ContainValues(PropertyName=@field,PropertyValues=@values)"
+	const mixed = "Microsoft.Dynamics.CRM.DoesNotContainValues(PropertyValues=@values,PropertyName='choices')"
+	for _, tc := range []struct {
+		name, filter string
+		aliases      url.Values
+		valid        bool
+	}{
+		{"both", both, url.Values{"@field": {"'choices'"}, "@values": {"['2']"}}, true},
+		{"mixed", mixed, url.Values{"@values": {"[ '-2147483648' ]"}}, true},
+		{"repeated", both + " and not " + both, url.Values{"@field": {"'choices'"}, "@values": {"['2']"}}, true},
+		{"undefined", both, url.Values{"@field": {"'choices'"}}, false},
+		{"unused", both, url.Values{"@field": {"'choices'"}, "@values": {"['2']"}, "@extra": {"'foo'"}}, false},
+		{"duplicate", both, url.Values{"@field": {"'choices'", "'secured_choices'"}, "@values": {"['2']"}}, false},
+		{"wrong type", both, url.Values{"@field": {"['2']"}, "@values": {"'choices'"}}, false},
+		{"chain", both, url.Values{"@field": {"@other"}, "@values": {"['2']"}, "@other": {"'choices'"}}, false},
+		{"multiple", both, url.Values{"@field": {"'choices'"}, "@values": {"['1','2']"}}, false},
+		{"overflow", both, url.Values{"@field": {"'choices'"}, "@values": {"['2147483648']"}}, false},
+		{"unquoted", both, url.Values{"@field": {"choices"}, "@values": {"[2]"}}, false},
+		{"null", both, url.Values{"@field": {"'choices'"}, "@values": {"null"}}, false},
+		{"expression injection", both, url.Values{"@field": {"'choices'"}, "@values": {"['2']) or title ne null"}}, false},
+		{"field injection", both, url.Values{"@field": {"'choices' or title ne null"}, "@values": {"['2']"}}, false},
+		{"literal at sign", "title eq '@field'", url.Values{"@field": {"'choices'"}}, false},
+		{"other operator", "title eq @field", url.Values{"@field": {"'choices'"}}, false},
+		{"same alias wrong type", "Microsoft.Dynamics.CRM.ContainValues(PropertyName=@field,PropertyValues=@field)", url.Values{"@field": {"'choices'"}}, false},
+		{"case sensitive", both, url.Values{"@Field": {"'choices'"}, "@values": {"['2']"}}, false},
+		{"bad alias name", both, url.Values{"@field": {"'choices'"}, "@values": {"['2']"}, "@x.y": {"'title'"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.aliases.Set("$filter", tc.filter)
+			q, ok := parseCustomReadOptions(tc.aliases.Encode(), false)
+			if ok != tc.valid {
+				t.Fatalf("parsed %s: %v, want %v", tc.aliases.Encode(), ok, tc.valid)
+			}
+			if !ok {
+				return
+			}
+			q2, ok := parseCustomReadOptions(q.linkOptions().Encode(), false)
+			if !ok || q.fingerprint("") != q2.fingerprint("") {
+				t.Fatal("alias query failed continuation roundtrip")
+			}
+		})
+	}
+	v := url.Values{"$filter": {both}, "@field": {"'choices'"}, "@values": {"['2']"}}
+	q, ok := parseCustomReadOptions(v.Encode(), false)
+	if !ok || q.filter.Op != records.FilterContainValues || q.filter.Comparison.Field != "choices" || q.filter.Comparison.Value != "2" || q.filter.Comparison.Kind != records.IntegerLiteral {
+		t.Fatalf("incorrectly typed alias expression: %+v", q.filter)
+	}
+	v.Set("@values", "['3']")
+	changed, ok := parseCustomReadOptions(v.Encode(), false)
+	if !ok || q.fingerprint("") == changed.fingerprint("") {
+		t.Fatal("alias mutation not reflected in fingerprint")
+	}
+	if _, ok := parseCustomReadOptions(v.Encode()+"&@field=%27other%27", false); ok {
+		t.Fatal("duplicate decoded alias accepted")
+	}
+	if _, ok := parseCustomReadOptions(v.Encode()+"&$orderby=@field", false); ok {
+		t.Fatal("unsupported alias order accepted")
+	}
+	for _, raw := range []string{
+		url.Values{"@field": {"'choices'"}}.Encode(),
+		url.Values{"$orderby": {"@field"}, "@field": {"choices"}}.Encode(),
+		url.Values{"$expand": {"children($filter=" + both + ")"}, "@field": {"'choices'"}, "@values": {"['2']"}}.Encode(),
+	} {
+		if _, ok := parseCustomReadOptionsMode(raw, true, true); ok {
+			t.Fatalf("unexpected alias in unsupported query: %s", raw)
 		}
 	}
 }
