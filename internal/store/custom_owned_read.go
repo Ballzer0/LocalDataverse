@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/jackc/pgx/v5"
 )
 
 // A reviewed migration supplies three private native UUID ownership columns.
@@ -29,7 +30,7 @@ func ownedReadConfigurationSQL(relation, primary string) string {
 // or BU. Missing, double or orphaned owner/BU facts fail closed even for an
 // administrator. The signed group ID supplies team membership; the explicit
 // stored owning BU can differ from the owner's home unit.
-func ownedReadPredicate(p security.Principal, entity string, args *[]any) string {
+func ownedReadPredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
 	const owner = customRecordSource + `._ldv_owner_id`
 	const team = customRecordSource + `._ldv_owner_team`
 	const bu = customRecordSource + `._ldv_business_unit`
@@ -54,6 +55,16 @@ func ownedReadPredicate(p security.Principal, entity string, args *[]any) string
 	}
 	if len(scope.DeepUnits) > 0 {
 		classes = append(classes, bu+" IN (WITH RECURSIVE descendants(id) AS (SELECT id FROM public.business_units WHERE id::text=ANY("+bind(scope.DeepUnits)+"::text[]) UNION SELECT child.id FROM public.business_units child JOIN descendants parent ON child.parent_id=parent.id) SELECT id FROM descendants)")
+	}
+	if scope.Shared {
+		// A share is scoped to the immutable catalog table ID and native
+		// record key, never just the GUID or a caller-controlled alias.
+		grantee := "(NOT sh.grantee_is_team AND sh.grantee_id::text=" + bind(p.ID) + "::text)"
+		if len(p.Teams) > 0 {
+			grantee += " OR (sh.grantee_is_team AND sh.grantee_id::text=ANY(" + bind(p.Teams) + "::text[]))"
+		}
+		key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
+		classes = append(classes, "EXISTS(SELECT 1 FROM public.custom_record_shares sh WHERE sh.table_id="+bind(route.tableID)+"::uuid AND sh.record_id="+key+" AND sh.operation='read' AND ("+grantee+"))")
 	}
 	if len(classes) == 0 {
 		return "FALSE"

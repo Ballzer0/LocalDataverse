@@ -15,7 +15,7 @@ var runtimeRoleName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 // add its runtime-readable tables here; arbitrary public tables are not grants.
 var runtimeReadTables = []string{
 	"business_units", "principals", "roles", "principal_roles", "group_roles",
-	"role_grants", "role_field_grants", "account_shares",
+	"role_grants", "role_field_grants", "account_shares", "custom_record_shares",
 	"catalog_tables", "catalog_attributes", "catalog_lookup_targets",
 	"catalog_choices", "catalog_choice_options", "catalog_boolean_options",
 	"catalog_record_routes", "catalog_one_to_many_relationships",

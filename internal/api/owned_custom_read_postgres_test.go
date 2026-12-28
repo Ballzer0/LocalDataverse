@@ -24,6 +24,7 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		}
 	}
 	const table = "df27e30a-25f0-4cb9-b264-d38aad7e5201"
+	const otherTable = "df27e30a-25f0-4cb9-b264-d38aad7e5211"
 	const child = "df27e30a-25f0-4cb9-b264-d38aad7e5202"
 	const outside = "df27e30a-25f0-4cb9-b264-d38aad7e5203"
 	const otherTeam = "df27e30a-25f0-4cb9-b264-d38aad7e5204"
@@ -42,7 +43,19 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		(gen_random_uuid(),$1,'title','Title','String',false,false),
 		(gen_random_uuid(),$1,'private_note','PrivateNote','String',false,true)`, table)
 	exec(`INSERT INTO catalog_record_routes(table_id,relation_name) VALUES($1,'owned_read_rows')`, table)
+	exec(`CREATE TABLE record_data.other_owned_read_rows(LIKE record_data.owned_read_rows INCLUDING ALL)`)
+	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
+		VALUES($1,'other_owned_read_row','OtherOwnedReadRow','other_owned_read_rows','id','title','UserOwned','other_owned_read_rows')`, otherTable)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id,is_secured)
+		SELECT gen_random_uuid(),$1,logical_name,schema_name,attribute_type,is_primary_id,is_secured FROM catalog_attributes WHERE table_id=$2`, otherTable, table)
+	exec(`INSERT INTO catalog_record_routes(table_id,relation_name,allow_owned_read) VALUES($1,'other_owned_read_rows',true)`, otherTable)
 	defer func() {
+		exec(`DELETE FROM custom_record_shares WHERE table_id IN ($1,$2)`, table, otherTable)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='other_owned_read_rows'`, directRole)
+		exec(`DELETE FROM catalog_record_routes WHERE table_id=$1`, otherTable)
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1`, otherTable)
+		exec(`DELETE FROM catalog_tables WHERE id=$1`, otherTable)
+		exec(`DROP TABLE record_data.other_owned_read_rows`)
 		exec(`UPDATE group_roles SET direct_basic=true WHERE role_id=$1 AND group_id=$2`, groupRole, testGroup)
 		exec(`DELETE FROM role_field_grants WHERE role_id IN ($1,$2) AND entity=$3`, directRole, groupRole, setName)
 		exec(`DELETE FROM role_grants WHERE role_id IN ($1,$2) AND entity=$3`, directRole, groupRole, setName)
@@ -169,12 +182,79 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2`, directRole, setName)
 	assertTitles("reader", "own", "team", "local", "child", "outside", "unrelated-team")
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, directRole, setName)
+	// Migration/operator supplied read shares can widen a valid underlying
+	// privilege, but not substitute for one, escape the table or reveal a
+	// secured field. The shared physical ID also exists in another table.
+	exec(`INSERT INTO record_data.other_owned_read_rows SELECT * FROM record_data.owned_read_rows WHERE id=$1`, id(4))
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation) VALUES
+		($1,$2,$3,false,'read'),($1,$4,$5,true,'read'),
+		($1,$6,$3,false,'read'),($1,$7,$5,false,'read'),
+		($1,$7,$3,true,'read'),($1,$7,$8,true,'read')`,
+		table, id(4), readerID, id(6), testGroup, id(7), id(3), otherTeam)
+	if _, err := db.Exec(ctx, `INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation) VALUES($1,$2,$3,false,'write')`, table, id(2), readerID); err == nil {
+		t.Fatal("unsupported share operation accepted")
+	}
+	if _, err := db.Exec(ctx, `UPDATE catalog_record_routes SET allow_owned_read=false WHERE table_id=$1`, table); err == nil {
+		t.Fatal("route with live shares could be disabled")
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation) VALUES($1,$2,$3,false,'read')`, table, id(4), readerID); err == nil {
+		t.Fatal("duplicate read share accepted")
+	}
+	_, _ = get(path, "reader", 403)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic'),($1,'other_owned_read_rows','read','basic')`, directRole, setName)
+	assertTitles("reader", "own", "team", "outside", "unrelated-team")
+	_, raw = get(key(4)+"?$select=title,private_note", "reader", 200)
+	sharedRow := decode(raw)
+	_, disclosed := sharedRow["private_note"]
+	if sharedRow["title"] != "outside" || disclosed {
+		t.Fatalf("share did not respect field security: %s", raw)
+	}
+	_, _ = get(key(4), "reader-no-groups", 200)
+	_, _ = get(key(6), "reader-no-groups", 404)
+	exec(`UPDATE principals SET active=false WHERE id=$1`, readerID)
+	_, _ = get(key(4), "reader", 403)
+	exec(`UPDATE principals SET active=true WHERE id=$1`, readerID)
+	_, _ = get(base+"other_owned_read_rows("+id(4)+")", "reader", 404)
+	// Shares cannot be seeded for routes without the owned-read opt-in.
+	exec(`UPDATE catalog_record_routes SET allow_owned_read=false WHERE table_id=$1`, otherTable)
+	if _, err := db.Exec(ctx, `INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation) VALUES($1,$2,$3,false,'read')`, otherTable, id(4), readerID); err == nil {
+		t.Fatal("share accepted for disabled route")
+	}
+	exec(`UPDATE catalog_record_routes SET allow_owned_read=true WHERE table_id=$1`, otherTable)
+	_, _ = get(key(3), "reader", 404)
+	_, _ = get(key(7), "reader", 404)
+	_, raw = get(path+"/$count?$filter="+url.QueryEscape("title eq 'outside' or title eq 'local'"), "reader", 200)
+	if raw != "1" {
+		t.Fatalf("shared count: %s", raw)
+	}
+	// Both orderings must reject a continuation whose share-only anchor is revoked.
+	for _, query := range []string{"?$filter=" + url.QueryEscape("title eq 'outside' or title eq 'team'"), "?$filter=" + url.QueryEscape("title eq 'outside' or title eq 'team'") + "&$orderby=title"} {
+		_, raw = get(path+query, "reader", 200, "odata.maxpagesize=1")
+		page := decode(raw)
+		if page["value"].([]any)[0].(map[string]any)["title"] != "outside" {
+			t.Fatalf("unexpected share anchor: %s", raw)
+		}
+		next := page["@odata.nextLink"].(string)
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3`, table, id(4), readerID)
+		_, _ = get(next, "reader", 400)
+		_, _ = get(key(4), "reader", 404)
+		exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation) VALUES($1,$2,$3,false,'read')`, table, id(4), readerID)
+	}
+	media, body = batchBody(t, batchGET(key(4)), batchGET(key(3)))
+	bh, br = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": {media}})
+	results = readBatchResults(t, 200, bh, io.NopCloser(strings.NewReader(br)))
+	if len(results) != 2 || results[0].status != 200 || results[1].status != 404 {
+		t.Fatalf("batch share scope: %+v", results)
+	}
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, directRole, setName)
 	// Team ownership is scoped to the actual granting team. With direct-basic
 	// inheritance off, the group must not grant caller-owned rows.
 	exec(`UPDATE group_roles SET direct_basic=false WHERE role_id=$1 AND group_id=$2`, groupRole, testGroup)
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, groupRole, setName)
 	assertTitles("reader", "team")
 	exec(`UPDATE group_roles SET direct_basic=true WHERE role_id=$1 AND group_id=$2`, groupRole, testGroup)
+	assertTitles("reader", "own", "team", "outside", "unrelated-team")
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1`, table)
 	assertTitles("reader", "own", "team")
 	_, raw = get(base+"$metadata", "reader", 200)
 	if !strings.Contains(raw, `EntitySet Name="owned_read_rows"`) || strings.Contains(raw, "_ldv_owner_id") {

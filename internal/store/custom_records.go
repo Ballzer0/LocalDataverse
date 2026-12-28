@@ -175,7 +175,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		args := []any{id}
 		where := " WHERE " + keyColumn + "=$1::uuid"
 		if route.ownedRead {
-			where += " AND " + ownedReadPredicate(p, entitySet, &args)
+			where += " AND " + ownedReadPredicate(p, entitySet, route, &args)
 		}
 		rows, err = tx.Query(ctx, q+from+where+" LIMIT 2", args...)
 	} else if alternate != nil {
@@ -195,7 +195,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 			where, args = " WHERE "+condition, params
 		}
 		if route.ownedRead {
-			predicate := ownedReadPredicate(p, entitySet, &args)
+			predicate := ownedReadPredicate(p, entitySet, route, &args)
 			if where == "" {
 				where = " WHERE " + predicate
 			} else {

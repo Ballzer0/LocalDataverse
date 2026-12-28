@@ -193,7 +193,12 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 	if err = restricted.DeleteCustomRecord(ctx, p, "runtime_grants_rows", id, nil); err != nil {
 		t.Fatalf("runtime delete: %v", err)
 	}
+	if _, err = pool.Exec(ctx, "SELECT * FROM public.custom_record_shares"); err != nil {
+		t.Fatalf("runtime share read: %v", err)
+	}
 	for _, q := range []string{
+		"INSERT INTO public.custom_record_shares(table_id,record_id,grantee_id,operation) VALUES(gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'read')",
+		"UPDATE public.custom_record_shares SET operation='read'", "DELETE FROM public.custom_record_shares",
 		"CREATE TEMP TABLE unsafe(id int)", "CREATE SCHEMA unsafe", "CREATE TABLE public.unsafe(id int)",
 		"CREATE TABLE record_data.unsafe(id int)", "ALTER TABLE record_data.runtime_grants_rows ADD COLUMN unsafe int",
 		"UPDATE public.principals SET active=false", "UPDATE public.catalog_attributes SET allow_custom_update=true",

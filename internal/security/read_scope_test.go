@@ -6,7 +6,7 @@ import (
 )
 
 // Can is the existing per-record policy oracle; the new set-oriented scope
-// must agree on every unshared record before compiling it to SQL.
+// must agree on every record before compiling it to SQL.
 func TestReadScopeMatchesPerRecordPolicy(t *testing.T) {
 	var grants []Grant
 	for _, depth := range []string{"basic", "local", "deep", "global", "invalid"} {
@@ -27,6 +27,8 @@ func TestReadScopeMatchesPerRecordPolicy(t *testing.T) {
 					r.Ancestors = []string{"west"}
 				}
 				records = append(records, r)
+				r.Shared = true
+				records = append(records, r)
 			}
 		}
 	}
@@ -40,7 +42,7 @@ func TestReadScopeMatchesPerRecordPolicy(t *testing.T) {
 		if r.OrganizationOwned {
 			return false
 		}
-		if s.Own && r.OwnerID == p.ID || slices.Contains(s.OwnerTeams, r.OwnerTeam) || slices.Contains(s.LocalUnits, r.BusinessUnit) || slices.Contains(s.DeepUnits, r.BusinessUnit) {
+		if s.Shared && r.Shared || s.Own && r.OwnerID == p.ID || slices.Contains(s.OwnerTeams, r.OwnerTeam) || slices.Contains(s.LocalUnits, r.BusinessUnit) || slices.Contains(s.DeepUnits, r.BusinessUnit) {
 			return true
 		}
 		for _, bu := range r.Ancestors {
