@@ -17,6 +17,31 @@ const maxCustomFilterNesting = 8
 // delimiter separately. Doubled quotes represent one quote in an OData string.
 var customStringFunctionPrefix = regexp.MustCompile(`^(contains|startswith|endswith)\( *([a-z][a-z0-9_]{0,62}) *, *('(?:[^']|'')*') *\)`)
 
+// The documented single-option inline form is deliberately bounded. Named
+// arguments may appear in either order; the function must use its namespace.
+var customChoiceFunctionPrefix = regexp.MustCompile(`^Microsoft\.Dynamics\.CRM\.(ContainValues|DoesNotContainValues)\( *PropertyName *= *'([a-z][a-z0-9_]{0,62})' *, *PropertyValues *= *\[ *'(-?[0-9]{1,10})' *\] *\)`)
+var customChoiceFunctionReversePrefix = regexp.MustCompile(`^Microsoft\.Dynamics\.CRM\.(ContainValues|DoesNotContainValues)\( *PropertyValues *= *\[ *'(-?[0-9]{1,10})' *\] *, *PropertyName *= *'([a-z][a-z0-9_]{0,62})' *\)`)
+
+func choiceFunctionOperand(text string) (records.FilterOperator, records.ComparisonFilter, int, bool) {
+	m := customChoiceFunctionPrefix.FindStringSubmatch(text)
+	if m == nil {
+		m = customChoiceFunctionReversePrefix.FindStringSubmatch(text)
+		if m == nil {
+			return 0, records.ComparisonFilter{}, 0, false
+		}
+		m[2], m[3] = m[3], m[2]
+	}
+	n, err := strconv.ParseInt(m[3], 10, 32)
+	if err != nil || strconv.FormatInt(n, 10) != m[3] {
+		return 0, records.ComparisonFilter{}, 0, false
+	}
+	op := records.FilterContainValues
+	if m[1] == "DoesNotContainValues" {
+		op = records.FilterDoesNotContainValues
+	}
+	return op, records.ComparisonFilter{Field: m[2], Kind: records.IntegerLiteral, Value: m[3]}, len(m[0]), true
+}
+
 var customComparisonPrefix = regexp.MustCompile(`^([a-z][a-z0-9_]{0,62}|_[a-z][a-z0-9_]{0,62}_value) +(eq|ne|gt|ge|lt|le) +('(?:[^']|'')*'|null|true|false|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2}))?|[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[0-9a-fA-F-]+)(?:$|[ )])`)
 
 type customFilterParser struct {
@@ -72,7 +97,8 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 		}
 		p.rest = strings.TrimLeft(suffix, " ")
 		// A comparison must be bracketed: "not (field eq value)".
-		if !strings.HasPrefix(p.rest, "(") && !strings.HasPrefix(p.rest, "not ") && !customStringFunctionPrefix.MatchString(p.rest) {
+		if !strings.HasPrefix(p.rest, "(") && !strings.HasPrefix(p.rest, "not ") && !customStringFunctionPrefix.MatchString(p.rest) &&
+			!customChoiceFunctionPrefix.MatchString(p.rest) && !customChoiceFunctionReversePrefix.MatchString(p.rest) {
 			return nil
 		}
 		p.negations++
@@ -97,6 +123,11 @@ func (p *customFilterParser) parseTerm(depth int) *records.FilterExpression {
 	}
 	if p.terms >= records.MaxCustomFilterTerms {
 		return nil
+	}
+	if op, f, n, ok := choiceFunctionOperand(p.rest); ok {
+		p.rest = p.rest[n:]
+		p.terms++
+		return &records.FilterExpression{Op: op, Comparison: f}
 	}
 	if m := customStringFunctionPrefix.FindStringSubmatchIndex(p.rest); m != nil {
 		value := p.rest[m[6]:m[7]]

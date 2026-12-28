@@ -126,6 +126,81 @@ func testMultiSelectRecordReads(t *testing.T, ctx context.Context, db *pgxpool.P
 	for _, f := range []string{"choices eq '2,1'", "choices eq 2", "contains(choices,'2')", "choices gt 2"} {
 		_, _ = get(set+"?$filter="+url.QueryEscape(f), "reader", 400, nil)
 	}
+	member := func(op, field, option string) string {
+		return "Microsoft.Dynamics.CRM." + op + "(PropertyName='" + field + "',PropertyValues=['" + option + "'])"
+	}
+	contains2 := member("ContainValues", "choices", "2")
+	excludes2 := member("DoesNotContainValues", "choices", "2")
+	filterPath := func(route, expr string) string {
+		return route + "?$select=title&$count=true&$filter=" + url.QueryEscape(expr)
+	}
+	for _, tc := range []struct {
+		expr, title string
+		count       int
+	}{
+		{contains2, "Parent", 1},
+		{excludes2, "Empty", 1},
+		{"not " + contains2, "Empty", 1},
+		{"not (" + excludes2 + ")", "Parent", 1},
+		{member("ContainValues", "choices", "-2147483648"), "Parent", 1},
+		{member("ContainValues", "choices", "2147483647"), "Parent", 1},
+		{member("ContainValues", "choices", "0"), "Parent", 1},
+		{member("ContainValues", "choices", "21"), "", 0},
+		{contains2 + " and title eq 'Parent'", "Parent", 1},
+		{"not (" + contains2 + " or choices eq null)", "Empty", 1},
+		{"Microsoft.Dynamics.CRM.ContainValues(PropertyValues=['2'],PropertyName='choices')", "Parent", 1},
+	} {
+		_, raw = get(filterPath(set, tc.expr), "reader", 200, nil)
+		result := decode(raw)
+		rows := result["value"].([]any)
+		if result["@odata.count"] != float64(tc.count) || len(rows) != tc.count || (tc.count == 1 && rows[0].(map[string]any)["title"] != tc.title) {
+			t.Fatalf("membership %s: %s", tc.expr, raw)
+		}
+	}
+	_, raw = get(set+"/$count?$filter="+url.QueryEscape(contains2), "reader", 200, nil)
+	if raw != "1" {
+		t.Fatalf("membership count segment: %s", raw)
+	}
+	_, _ = get(filterPath(set, member("ContainValues", "title", "2")), "reader", 400, nil)
+	_, _ = get(filterPath(set, member("ContainValues", "hidden_choices", "99")), "admin", 400, nil)
+	securedMember := member("ContainValues", "secured_choices", "7")
+	_, _ = get(filterPath(set, "title ne null or "+securedMember), "reader", 403, nil)
+	_, _ = get(set+"/$count?$filter="+url.QueryEscape(securedMember), "reader", 403, nil)
+	_, _ = get(filterPath(set, member("DoesNotContainValues", "secured_choices", "7")), "reader", 403, nil)
+	_, _ = get(path(parent)+"?$select=id&$expand="+url.QueryEscape("children($select=title;$top=0;$filter="+securedMember+")"), "reader", 403, nil)
+	// Inner batch reads use the same count and field-level authorization.
+	filterMedia, filterBody := batchBody(t, batchGET(filterPath(set, contains2)), batchGET(set+"/$count?$filter="+url.QueryEscape(securedMember)))
+	batchHeaders, batchRaw := request("POST", base+"$batch", "reader", filterBody, 200, http.Header{"Content-Type": {filterMedia}})
+	filterResults := readBatchResults(t, 200, batchHeaders, io.NopCloser(strings.NewReader(batchRaw)))
+	if len(filterResults) != 2 || filterResults[0].status != 200 || decode(filterResults[0].body)["@odata.count"] != float64(1) || filterResults[1].status != 403 {
+		t.Fatalf("batch membership authorization: %+v", filterResults)
+	}
+	// Exercise nested and standalone relationship collection filters and
+	// continuation authorization using two matching rows.
+	exec(`UPDATE record_data.multiselect_reads SET choices=ARRAY[2],secured_choices=ARRAY[7] WHERE id=$1`, child)
+	_, raw = get(filterPath(path(parent)+"/children", contains2), "reader", 200, nil)
+	if row := decode(raw); row["@odata.count"] != float64(1) || row["value"].([]any)[0].(map[string]any)["title"] != "Child" {
+		t.Fatalf("related membership: %s", raw)
+	}
+	_, raw = get(path(parent)+"?$select=id&$expand="+url.QueryEscape("children($select=title;$filter="+contains2+")"), "reader", 200, nil)
+	related := decode(raw)["children"].([]any)
+	if len(related) != 1 || related[0].(map[string]any)["title"] != "Child" {
+		t.Fatalf("nested membership: %s", raw)
+	}
+	exec(`INSERT INTO role_field_grants VALUES($1,'multiselect_reads','secured_choices','read')`, role)
+	_, raw = get(filterPath(set, securedMember), "reader", 200, nil, "odata.maxpagesize=1")
+	filteredPage := decode(raw)
+	if filteredPage["@odata.count"] != float64(2) || len(filteredPage["value"].([]any)) != 1 || filteredPage["@odata.nextLink"] == nil {
+		t.Fatalf("membership paging: %s", raw)
+	}
+	filterNext := filteredPage["@odata.nextLink"].(string)
+	_, raw = get(filterNext, "reader", 200, nil)
+	if len(decode(raw)["value"].([]any)) != 1 {
+		t.Fatalf("membership continuation: %s", raw)
+	}
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='multiselect_reads'`, role)
+	_, _ = get(filterNext, "reader", 403, nil)
+	exec(`UPDATE record_data.multiselect_reads SET choices=NULL,secured_choices=ARRAY[NULL]::integer[] WHERE id=$1`, child)
 	h, raw = get(set+"?$select=choices", "reader", 200, nil, "odata.maxpagesize=1")
 	page := decode(raw)
 	if len(page["value"].([]any)) != 1 || page["@odata.nextLink"] == nil {
@@ -265,6 +340,12 @@ func testMultiSelectRecordReads(t *testing.T, ctx context.Context, db *pgxpool.P
 		exec("UPDATE record_data.multiselect_reads SET choices="+invalid+" WHERE id=$1", parent)
 		_, _ = get(path(parent)+"?$select=title", "reader", 200, nil)
 		_, _ = get(path(parent)+"?$select=choices", "reader", 500, nil)
+		for _, f := range []string{member("ContainValues", "choices", "1"), member("DoesNotContainValues", "choices", "1"), "not " + member("ContainValues", "choices", "1")} {
+			_, raw = get(filterPath(set, "title eq 'Parent' and ("+f+")"), "reader", 200, nil)
+			if decode(raw)["@odata.count"] != float64(0) {
+				t.Fatalf("malformed selection participated in membership: %s", raw)
+			}
+		}
 	}
 	exec(`UPDATE record_data.multiselect_reads SET choices=ARRAY(SELECT generate_series(1,150)) WHERE id=$1`, parent)
 	_, raw = get(path(parent)+"?$select=choices", "reader", 200, nil)

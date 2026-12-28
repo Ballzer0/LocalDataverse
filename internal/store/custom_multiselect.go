@@ -86,3 +86,32 @@ func requireMultiSelectOptions(ctx context.Context, tx pgx.Tx, choiceID string, 
 	}
 	return nil
 }
+
+// multiSelectMembershipSQL is reached only after source field read permission
+// and physical route validation. The bound operand is a single Int32, not SQL
+// text or a substring. Null and malformed arrays produce unknown for either
+// operator, including when the enclosing filter negates it. Legacy empty
+// arrays are valid, with no selected values.
+func multiSelectMembershipSQL(c customColumn, match records.ComparisonFilter, op records.FilterOperator, placeholder string, args *[]any) (string, error) {
+	if c.kind != "MultiSelect" || match.Kind != records.IntegerLiteral ||
+		(op != records.FilterContainValues && op != records.FilterDoesNotContainValues) {
+		return "", records.ErrInvalidFilter
+	}
+	n, err := strconv.ParseInt(match.Value, 10, 32)
+	if err != nil || strconv.FormatInt(n, 10) != match.Value {
+		return "", records.ErrInvalidFilter
+	}
+	column := pgx.Identifier{customRecordSource, c.name}.Sanitize()
+	*args = append(*args, []int32{int32(n)})
+	predicate := column + " @> " + placeholder + "::integer[]"
+	if op == records.FilterDoesNotContainValues {
+		predicate = "NOT (" + predicate + ")"
+	}
+	// Count distinct non-null members only for bounded, one-dimensional arrays.
+	// CASE avoids scanning very large or malformed operator-supplied arrays.
+	return fmt.Sprintf(`CASE WHEN cardinality(%[1]s)=0 THEN %[2]s
+		WHEN cardinality(%[1]s) BETWEEN 1 AND %[3]d AND array_ndims(%[1]s)=1 AND array_lower(%[1]s,1)=1 THEN
+			CASE WHEN (SELECT count(DISTINCT option_value) FROM unnest(%[1]s) AS selected_option(option_value))=cardinality(%[1]s)
+				THEN %[2]s END
+		END`, column, predicate, records.MaxMultiSelectValues), nil
+}

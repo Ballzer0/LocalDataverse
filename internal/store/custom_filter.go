@@ -25,7 +25,8 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 		switch node.Op {
 		case records.FilterEqual, records.FilterNotEqual,
 			records.FilterGreaterThan, records.FilterGreaterOrEqual, records.FilterLessThan, records.FilterLessOrEqual,
-			records.FilterContains, records.FilterStartsWith, records.FilterEndsWith:
+			records.FilterContains, records.FilterStartsWith, records.FilterEndsWith,
+			records.FilterContainValues, records.FilterDoesNotContainValues:
 			if node.Left != nil || node.Right != nil {
 				return "", records.ErrInvalidFilter
 			}
@@ -42,7 +43,7 @@ func compileCustomFilter(p security.Principal, entitySet string, columns []custo
 			}
 			sql, err := customComparisonSQL(p, entitySet, columns, node.Comparison, op, &args)
 			if err == nil && negate {
-				sql = "NOT (" + sql + ")" // String functions retain unknown; range predicates are two-valued.
+				sql = "NOT (" + sql + ")" // String and membership functions retain unknown; range predicates are two-valued.
 			}
 			return sql, err
 		case records.FilterNot:
@@ -84,6 +85,9 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 		}
 		column := pgx.Identifier{c.name}.Sanitize()
 		placeholder := fmt.Sprintf("$%d", len(*args)+1)
+		if kind == records.FilterContainValues || kind == records.FilterDoesNotContainValues {
+			return multiSelectMembershipSQL(c, match, kind, placeholder, args)
+		}
 		if kind == records.FilterContains || kind == records.FilterStartsWith || kind == records.FilterEndsWith {
 			if match.Kind != records.StringLiteral || !isTextColumn(c) {
 				return "", records.ErrInvalidFilter

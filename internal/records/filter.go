@@ -18,6 +18,8 @@ const (
 	FilterGreaterOrEqual
 	FilterLessThan
 	FilterLessOrEqual
+	FilterContainValues
+	FilterDoesNotContainValues
 )
 
 // FilterExpression has a predicate operand, one child (Not), or two children.
