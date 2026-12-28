@@ -77,7 +77,7 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		return records.RecordPage{}, err
 	}
 	defer tx.Rollback(ctx)
-	route, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
+	route, err := loadCustomRouteMode(ctx, tx, p, entitySet, "read", true)
 	if err != nil {
 		return records.RecordPage{}, err
 	}
@@ -139,6 +139,9 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 }
 
 func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate *resolvedAlternateKey, selected map[string]bool, request records.PageRequest, related *relatedConstraint) (records.RecordPage, error) {
+	if route.ownedRead && (alternate != nil || related != nil) {
+		return records.RecordPage{}, records.ErrNotFound
+	}
 	relation, primary := route.relation, route.primary
 	columns, err := loadCustomColumns(ctx, tx, route.tableID)
 	if err != nil {
@@ -169,7 +172,12 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	var count *int
 	var rows pgx.Rows
 	if id != "" {
-		rows, err = tx.Query(ctx, q+from+" WHERE "+keyColumn+"=$1::uuid LIMIT 2", id)
+		args := []any{id}
+		where := " WHERE " + keyColumn + "=$1::uuid"
+		if route.ownedRead {
+			where += " AND " + ownedReadPredicate(p, entitySet, &args)
+		}
+		rows, err = tx.Query(ctx, q+from+where+" LIMIT 2", args...)
 	} else if alternate != nil {
 		rows, err = tx.Query(ctx, q+from+" WHERE "+alternate.predicate+" LIMIT 2", alternate.args...)
 	} else {
@@ -185,6 +193,14 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 				return records.RecordPage{}, err
 			}
 			where, args = " WHERE "+condition, params
+		}
+		if route.ownedRead {
+			predicate := ownedReadPredicate(p, entitySet, &args)
+			if where == "" {
+				where = " WHERE " + predicate
+			} else {
+				where = " WHERE (" + strings.TrimPrefix(where, " WHERE ") + ") AND " + predicate
+			}
 		}
 		if related != nil {
 			op := " WHERE "
@@ -214,6 +230,19 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 			return records.RecordPage{Rows: []records.Record{}, Count: count}, nil
 		}
 		if request.After != "" {
+			if route.ownedRead && order.terms[0].column == order.key {
+				// Key-only order normally needs no sort-field anchor. Owned
+				// scopes also require the anchor to remain visible after
+				// changes to ownership, business unit or role grants.
+				var exists bool
+				anchorArgs := append(append([]any(nil), args...), request.After)
+				if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+from+where+" AND "+keyColumn+fmt.Sprintf("=$%d::uuid)", len(anchorArgs)), anchorArgs...).Scan(&exists); err != nil {
+					return records.RecordPage{}, err
+				}
+				if !exists {
+					return records.RecordPage{}, records.ErrInvalidContinuation
+				}
+			}
 			where, args, err = order.after(ctx, tx, from, where, args, request.After)
 			if err != nil {
 				return records.RecordPage{}, err
@@ -294,15 +323,23 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 type customRoute struct {
 	tableID, relation, primary string
 	versioned                  bool
+	ownedRead                  bool
 }
 
 func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string) (customRoute, error) {
+	return loadCustomRouteMode(ctx, tx, p, entitySet, op, false)
+}
+
+// Only direct GUID/collection reads may opt into the first ownership slice.
+// Existing alternate-key, navigation, property and mutation entry points
+// retain their OrganizationOwned-only loader until individually audited.
+func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string, allowOwnedDirect bool) (customRoute, error) {
 	var route customRoute
 	var ownership string
 	var allowDelete, allowUpdate, allowCreate bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned)
+		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -310,14 +347,32 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 		return customRoute{}, err
 	}
 	enabled := op == "read" || (op == "delete" && allowDelete) || (op == "write" && allowUpdate) || (op == "create" && allowCreate)
-	if ownership != "OrganizationOwned" || !enabled {
-		return customRoute{}, records.ErrNotFound
-	}
-	if !security.Can(p, entitySet, op, security.Record{OrganizationOwned: true}) {
-		return customRoute{}, records.ErrForbidden
+	if route.ownedRead {
+		if ownership != "UserOwned" || !allowOwnedDirect || op != "read" || allowDelete || allowUpdate || allowCreate || route.versioned {
+			return customRoute{}, records.ErrNotFound
+		}
+		if !security.HasPrivilege(p, entitySet, op) {
+			return customRoute{}, records.ErrForbidden
+		}
+	} else {
+		if ownership != "OrganizationOwned" || !enabled {
+			return customRoute{}, records.ErrNotFound
+		}
+		if !security.Can(p, entitySet, op, security.Record{OrganizationOwned: true}) {
+			return customRoute{}, records.ErrForbidden
+		}
 	}
 	if !recordIdentifier.MatchString(route.relation) || !recordIdentifier.MatchString(route.primary) {
 		return customRoute{}, fmt.Errorf("invalid custom record route")
+	}
+	if route.ownedRead {
+		var valid bool
+		if err = tx.QueryRow(ctx, "SELECT "+ownedReadConfigurationSQL("$1", "$2"), route.relation, route.primary).Scan(&valid); err != nil {
+			return customRoute{}, err
+		}
+		if !valid {
+			return customRoute{}, fmt.Errorf("user-owned custom route lacks valid private ownership columns")
+		}
 	}
 	if route.versioned {
 		if err := validateVersionedRoute(ctx, tx, route); err != nil {
@@ -522,7 +577,8 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
         COALESCE((r.allow_create AND a.allow_custom_create) OR (r.allow_update AND a.allow_custom_update),false)
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
-		WHERE t.ownership='OrganizationOwned'
+		WHERE (t.ownership='OrganizationOwned' AND NOT r.allow_owned_read)
+			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`)
 		ORDER BY t.entity_set_name COLLATE "C",a.logical_name COLLATE "C"`)
 	if err != nil {
 		return nil, err

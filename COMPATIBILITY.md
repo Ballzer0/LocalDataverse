@@ -538,3 +538,25 @@ The local Compose workflow now has a successful-completion dependency chain: dat
 The API container receives only its separate runtime credential; `serve` requires a direct login (session user equals current user), no elevated or owner privileges, and the same effective managed-object ACL audit before opening HTTP or initializing Entra. Each new pooled runtime connection has a fixed search path and repeats the runtime privilege audit. Bootstrap is run explicitly through the operator migrate service, not the API. Stop the API before upgrades; failed dependencies prevent a new start, not termination of an old running container.
 
 Testing exercises the actual provisioning and startup validation against disposable PostgreSQL, including a password-authenticated SCRAM cluster, seeded legacy migration upgrade and preserved data, repeated setup, incorrect password and elevated login rejection, missing and excessive grants, ordinary CRUD, and startup rejection of the operator credential. Static YAML assertions verify the dependency order, distinct credentials and no database port exposure. The current execution environment does not have a Docker engine, so a live clean-volume/upgrade Compose run remains unverified; full security audit and differential parity remain open.
+
+## Migration 46: opt-in user-owned custom table direct reads
+
+Microsoft describes [user/team ownership and business-unit privilege depths](https://learn.microsoft.com/en-us/power-platform/admin/security-roles-privileges) as core Dataverse row-level security. Existing custom routes remain OrganizationOwned by default. A reviewed migration may opt in a catalog `UserOwned` native record table by installing private UUID ownership facts and setting `catalog_record_routes.allow_owned_read=true`. The opt-in is incompatible with create/update/delete, version exposure, or an OrganizationOwned table. The implementation accepts only an ordinary physical table, exact UUID primary key and three private, native UUID columns:
+
+```sql
+-- Example for an already registered UserOwned custom route. Backfill real
+-- migration-owned ownership facts before making the business unit NOT NULL.
+ALTER TABLE record_data.example ADD COLUMN _ldv_owner_id uuid REFERENCES principals(id),
+    ADD COLUMN _ldv_owner_team uuid,
+    ADD COLUMN _ldv_business_unit uuid REFERENCES business_units(id);
+-- Backfill distinct valid user/team ownership and owning BU in this migration.
+ALTER TABLE record_data.example ALTER COLUMN _ldv_business_unit SET NOT NULL;
+ALTER TABLE record_data.example ADD CHECK ((_ldv_owner_id IS NULL) <> (_ldv_owner_team IS NULL));
+UPDATE catalog_record_routes SET allow_owned_read=true WHERE relation_name='example';
+```
+
+The private ownership facts cannot be projected, filtered or mutated by HTTP callers. Rows with missing or double ownership, an orphaned user owner or an orphaned business unit are excluded even for the administrator. Team IDs use the existing signed group-membership and role assignment model; there is not yet a separate Team entity/ownership registry. The explicit owning BU can differ from the owner's home BU. The pure ReadScope plan uses the same grant applicability and union rules as the existing per-record policy: caller ownership, permitted owner team, assigned local BU, recursive descendant BU, or global/administrator. No generic custom-record sharing is yet implemented. The SQL predicate is bound and applied before projection, filtered counts and paging; keyed reads of inaccessible rows return 404. Both sorted and GUID-only continuations recheck the anchor under current grants and facts. Secured field reads, filters and sorting remain independent requirements.
+
+The first slice supports direct GUID and collection GET, segment/inline counts, grouping, supported scalar filtering and ordering, paging and independent batch reads. CSDL and service root advertise only valid enabled routes read-only; navigation bindings involving UserOwned routes are not advertised. Existing alternate-key, property, relationship and mutation paths retain their original OrganizationOwned-only route gate. Those paths, public owning-user/team/BU properties, shares and Assign/Share actions remain separate compatibility milestones; no remote ownership or hierarchy equivalence is claimed.
+
+Tests compare the scope plan to the existing unshared per-record policy over combinations of roles, depths and team inheritance, and exercise HTTP/PostgreSQL row membership, independent field grants, malformed records/physical mapping, counts, both forms of anchor revocation, batch denial, disabled route/mutation paths and CSDL. The versioned migration defaults off and refuses a populated active-opt-in downgrade. Data-preserving upgrades are checked independently of the hidden application schema.

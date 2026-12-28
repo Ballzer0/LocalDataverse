@@ -84,8 +84,8 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 		bySet[sets[i].EntitySet] = &sets[i]
 	}
 	rows, err := tx.Query(ctx, lookupMappings+`SELECT s.entity_set_name,c.navigation,c.target_set,c.logical_name,c.reverse,c.many,c.bridge,c.bridge_source,c.bridge_target
-		FROM candidates c JOIN catalog_tables s ON s.id=c.source_id
-		WHERE c.matches=1 ORDER BY c.navigation COLLATE "C"`)
+		FROM candidates c JOIN catalog_tables s ON s.id=c.source_id JOIN catalog_tables t ON t.id=c.target_id
+		WHERE c.matches=1 AND s.ownership='OrganizationOwned' AND t.ownership='OrganizationOwned' ORDER BY c.navigation COLLATE "C"`)
 	if err != nil {
 		return err
 	}

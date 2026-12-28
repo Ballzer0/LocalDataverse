@@ -1,0 +1,72 @@
+package security
+
+import (
+	"slices"
+	"testing"
+)
+
+// Can is the existing per-record policy oracle; the new set-oriented scope
+// must agree on every unshared record before compiling it to SQL.
+func TestReadScopeMatchesPerRecordPolicy(t *testing.T) {
+	var grants []Grant
+	for _, depth := range []string{"basic", "local", "deep", "global", "invalid"} {
+		for _, team := range []string{"", "a", "b", "nonmember"} {
+			for _, direct := range []bool{false, true} {
+				for _, bu := range []string{"", "west", "east"} {
+					grants = append(grants, Grant{Entity: "rows", Operation: "read", Depth: depth, Team: team, DirectBasic: direct, BusinessUnit: bu})
+				}
+			}
+		}
+	}
+	records := []Record{{OrganizationOwned: true}}
+	for _, owner := range []string{"u", "other", ""} {
+		for _, team := range []string{"", "a", "b", "nonmember"} {
+			for _, bu := range []string{"west", "east", "child", "outside"} {
+				r := Record{OwnerID: owner, OwnerTeam: team, BusinessUnit: bu}
+				if bu == "child" {
+					r.Ancestors = []string{"west"}
+				}
+				records = append(records, r)
+			}
+		}
+	}
+	allowed := func(p Principal, s ReadScope, r Record) bool {
+		if !s.Granted {
+			return false
+		}
+		if s.Global {
+			return true
+		}
+		if r.OrganizationOwned {
+			return false
+		}
+		if s.Own && r.OwnerID == p.ID || slices.Contains(s.OwnerTeams, r.OwnerTeam) || slices.Contains(s.LocalUnits, r.BusinessUnit) || slices.Contains(s.DeepUnits, r.BusinessUnit) {
+			return true
+		}
+		for _, bu := range r.Ancestors {
+			if slices.Contains(s.DeepUnits, bu) {
+				return true
+			}
+		}
+		return false
+	}
+	matrix := func(p Principal) {
+		t.Helper()
+		s := ScopeForRead(p, "rows")
+		if s.Granted != HasPrivilege(p, "rows", "read") {
+			t.Fatalf("grant mismatch: %+v", p)
+		}
+		for _, r := range records {
+			if allowed(p, s, r) != Can(p, "rows", "read", r) {
+				t.Fatalf("scope mismatch p=%+v r=%+v scope=%+v", p, r, s)
+			}
+		}
+	}
+	for i, g := range grants {
+		matrix(Principal{ID: "u", Teams: []string{"a", "b"}, Grants: []Grant{g, {Entity: "other", Operation: "read", Depth: "global"}, {Entity: "rows", Operation: "write", Depth: "global"}}})
+		matrix(Principal{ID: "u", Teams: []string{"a"}, Grants: []Grant{g, grants[(i+17)%len(grants)]}})
+	}
+	matrix(Principal{ID: "u", Admin: true})
+	matrix(Principal{Admin: true})
+	matrix(Principal{ID: "u"})
+}
