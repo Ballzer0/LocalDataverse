@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/jackc/pgx/v5"
@@ -17,11 +16,25 @@ const choiceDefinitionSQL = `COALESCE(a.global_choice_id,
 // stored by an operator may be historical; projection and filtering do not
 // rewrite them. Lock the exact option while the authorized mutation commits.
 func requireChoiceOption(ctx context.Context, tx pgx.Tx, choiceID string, option int32) error {
-	var matched int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM catalog_choice_options WHERE choice_id=$1::uuid AND value=$2::integer FOR KEY SHARE`,
-		choiceID, option).Scan(&matched)
-	if errors.Is(err, pgx.ErrNoRows) {
+	return requireChoiceOptions(ctx, tx, choiceID, []int32{option})
+}
+
+// Lock exactly the selected live options in deterministic numeric order.
+// No binding is emitted until every member belongs to the same definition.
+func requireChoiceOptions(ctx context.Context, tx pgx.Tx, choiceID string, values []int32) error {
+	if len(values) == 0 || len(values) > records.MaxMultiSelectValues {
 		return records.ErrInvalidUpdate
 	}
-	return err
+	rows, err := tx.Query(ctx, `SELECT value FROM ldv_internal.lock_choice_options($1::uuid,$2::integer[]) AS locked(value)`, choiceID, values)
+	if err != nil {
+		return err
+	}
+	matched, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+	if err != nil {
+		return err
+	}
+	if len(matched) != len(values) {
+		return records.ErrInvalidUpdate
+	}
+	return nil
 }

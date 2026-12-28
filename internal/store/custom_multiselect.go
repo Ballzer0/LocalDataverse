@@ -1,7 +1,6 @@
 package store
 
 import (
-	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -67,24 +66,6 @@ func parseMultiSelectWrite(raw string) ([]int32, bool) {
 		values = append(values, int32(n))
 	}
 	return values, true
-}
-
-// Lock exactly the selected live options in deterministic numeric order.
-// No binding is emitted until every member belongs to the same definition.
-func requireMultiSelectOptions(ctx context.Context, tx pgx.Tx, choiceID string, values []int32) error {
-	rows, err := tx.Query(ctx, `SELECT value FROM catalog_choice_options
- WHERE choice_id=$1::uuid AND value=ANY($2::integer[]) ORDER BY value FOR KEY SHARE`, choiceID, values)
-	if err != nil {
-		return err
-	}
-	matched, err := pgx.CollectRows(rows, pgx.RowTo[int32])
-	if err != nil {
-		return err
-	}
-	if len(matched) != len(values) {
-		return records.ErrInvalidUpdate
-	}
-	return nil
 }
 
 // multiSelectMembershipSQL is reached only after source field read permission

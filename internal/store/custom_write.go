@@ -304,7 +304,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 				if !valid {
 					return nil, records.ErrInvalidUpdate
 				}
-				if err := requireMultiSelectOptions(ctx, tx, *c.choiceID, multiSelect); err != nil {
+				if err := requireChoiceOptions(ctx, tx, *c.choiceID, multiSelect); err != nil {
 					return nil, err
 				}
 			}

@@ -200,7 +200,7 @@ func (s *Store) CreateAccount(ctx context.Context, p security.Principal, name st
 	e = tx.QueryRow(ctx, `SELECT p.business_unit::text,ARRAY(WITH RECURSIVE parents(id) AS (
  SELECT parent_id FROM business_units WHERE id=p.business_unit AND parent_id IS NOT NULL
  UNION SELECT b.parent_id FROM business_units b JOIN parents t ON b.id=t.id WHERE b.parent_id IS NOT NULL
- ) SELECT id::text FROM parents) FROM principals p WHERE p.id=$1::uuid AND p.active FOR SHARE OF p`, p.ID).Scan(&facts.BusinessUnit, &facts.Ancestors)
+ ) SELECT id::text FROM parents) FROM ldv_internal.lock_active_principal($1::uuid) AS p(business_unit)`, p.ID).Scan(&facts.BusinessUnit, &facts.Ancestors)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return records.Account{}, records.ErrForbidden
 	}

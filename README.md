@@ -96,6 +96,7 @@ See [migration readiness and conformance gates](COMPATIBILITY.md) for the path f
 
 | Area | Implemented | Not implemented |
 | --- | --- | --- |
+| Database privilege separation | Migration 45 introduces private, migration-owned choice and principal row-lock helpers with no default PUBLIC execution; restricted effective-role tests verify record mutations without catalog or policy UPDATE privileges. | Dedicated runtime login and Compose credential split, full database permission audit and live Compose verification. |
 | Identity | Single-tenant Entra v2 delegated bearer tokens; signed group IDs; provisioned active local users | App-only auth, Microsoft Graph group-overage resolution, multi-tenancy |
 | Roles | Cumulative direct and group assignments; 8 operation names; basic, BU, descendant-BU and organization privilege depths; team inheritance and record shares in policy | Full hierarchy, access-team, miscellaneous/privacy behavior, field sharing, and Dataverse administration APIs |
 | Record and field access | User-owned Accounts data, record-scope enforcement on CRUD, separate secured-column create/read/write grants, and local System Administrator bypass of those permissions | General custom-table metadata, team-owner creation over HTTP, assignment/sharing actions, relationship operations |

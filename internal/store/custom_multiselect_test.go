@@ -58,7 +58,7 @@ func TestMultiSelectOptionsLockedUntilTransactionEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if err = requireMultiSelectOptions(ctx, tx, choice, []int32{2, 1}); err != nil {
+	if err = requireChoiceOptions(ctx, tx, choice, []int32{2, 1}); err != nil {
 		t.Fatal(err)
 	}
 	for _, v := range []int32{1, 2, 3} {
@@ -91,7 +91,7 @@ func TestMultiSelectOptionsLockedUntilTransactionEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer after.Rollback(ctx)
-	if err = requireMultiSelectOptions(ctx, after, choice, []int32{1, 2}); !errors.Is(err, records.ErrInvalidUpdate) {
+	if err = requireChoiceOptions(ctx, after, choice, []int32{1, 2}); !errors.Is(err, records.ErrInvalidUpdate) {
 		t.Fatalf("retired option accepted: %v", err)
 	}
 }
