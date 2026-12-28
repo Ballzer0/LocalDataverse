@@ -139,7 +139,10 @@ func readCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route
 }
 
 func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate *resolvedAlternateKey, selected map[string]bool, request records.PageRequest, related *relatedConstraint) (records.RecordPage, error) {
-	if route.ownedRead && (alternate != nil || related != nil) {
+	if id != "" && alternate != nil {
+		return records.RecordPage{}, records.ErrInvalidAlternateKey
+	}
+	if route.ownedRead && related != nil {
 		return records.RecordPage{}, records.ErrNotFound
 	}
 	relation, primary := route.relation, route.primary
@@ -171,15 +174,20 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	q := "SELECT " + strings.Join(projection, ",")
 	var count *int
 	var rows pgx.Rows
-	if id != "" {
+	if id != "" || alternate != nil {
+		// Resolve the address and enforce the same row scope in one SQL
+		// statement. Never resolve an owned alternate key to an unscoped
+		// GUID, even as an intermediate step.
 		args := []any{id}
-		where := " WHERE " + keyColumn + "=$1::uuid"
-		if route.ownedRead {
-			where += " AND " + ownedReadPredicate(p, entitySet, route, &args)
+		where := keyColumn + "=$1::uuid"
+		if alternate != nil {
+			args = append([]any(nil), alternate.args...)
+			where = alternate.predicate
 		}
-		rows, err = tx.Query(ctx, q+from+where+" LIMIT 2", args...)
-	} else if alternate != nil {
-		rows, err = tx.Query(ctx, q+from+" WHERE "+alternate.predicate+" LIMIT 2", alternate.args...)
+		if route.ownedRead {
+			where = "(" + where + ") AND " + ownedReadPredicate(p, entitySet, route, &args)
+		}
+		rows, err = tx.Query(ctx, q+from+" WHERE "+where+" LIMIT 2", args...)
 	} else {
 		limit := request.Top
 		if request.Top < 0 {
@@ -330,9 +338,9 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 	return loadCustomRouteMode(ctx, tx, p, entitySet, op, false)
 }
 
-// Only direct GUID/collection reads may opt into the first ownership slice.
-// Existing alternate-key, navigation, property and mutation entry points
-// retain their OrganizationOwned-only loader until individually audited.
+// Only audited direct record and structural property reads may opt into
+// owned scopes. Navigation, expansion and mutation paths retain the
+// OrganizationOwned-only loader until individually audited.
 func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string, allowOwnedDirect bool) (customRoute, error) {
 	var route customRoute
 	var ownership string

@@ -29,19 +29,28 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	const outside = "df27e30a-25f0-4cb9-b264-d38aad7e5203"
 	const otherTeam = "df27e30a-25f0-4cb9-b264-d38aad7e5204"
 	const orphan = "df27e30a-25f0-4cb9-b264-d38aad7e5205"
+	const titleKey = "df27e30a-25f0-4cb9-b264-d38aad7e5221"
+	const compositeKey = "df27e30a-25f0-4cb9-b264-d38aad7e5222"
 	const directRole = "owned-read-fixture"
 	const setName = "owned_read_rows"
 	id := func(n int) string { return fmt.Sprintf("df27e30a-25f0-4cb9-b264-d38aad7e53%02d", n) }
 	exec(`INSERT INTO business_units(id,parent_id) VALUES($1,$2),($3,NULL)`, child, unit, outside)
 	exec(`INSERT INTO roles(id) VALUES($1)`, directRole)
 	exec(`INSERT INTO principal_roles VALUES($1,$2)`, readerID, directRole)
-	exec(`CREATE TABLE record_data.owned_read_rows(id uuid PRIMARY KEY,title text,private_note text,_ldv_owner_id uuid,_ldv_owner_team uuid,_ldv_business_unit uuid NOT NULL)`)
+	exec(`CREATE TABLE record_data.owned_read_rows(id uuid PRIMARY KEY,title text,private_note text,_ldv_owner_id uuid,_ldv_owner_team uuid,_ldv_business_unit uuid NOT NULL,rank_code integer DEFAULT 7, CONSTRAINT owned_title_key UNIQUE(title), CONSTRAINT owned_composite_key UNIQUE(title,rank_code))`)
 	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
 		VALUES($1,'owned_read_row','OwnedReadRow','owned_read_rows','id','title','UserOwned','owned_read_rows')`, table)
 	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id,is_secured) VALUES
 		(gen_random_uuid(),$1,'id','Id','Uniqueidentifier',true,false),
 		(gen_random_uuid(),$1,'title','Title','String',false,false),
-		(gen_random_uuid(),$1,'private_note','PrivateNote','String',false,true)`, table)
+		(gen_random_uuid(),$1,'private_note','PrivateNote','String',false,true),
+		(gen_random_uuid(),$1,'rank_code','RankCode','Integer',false,false)`, table)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES
+		($1,$3,'owned_title','OwnedTitle',1),($2,$3,'owned_composite','OwnedComposite',2)`, titleKey, compositeKey, table)
+	exec(`INSERT INTO catalog_entity_key_attributes(key_id,table_id,attribute_id,position)
+		SELECT $1::uuid,$3::uuid,id,1 FROM catalog_attributes WHERE table_id=$3 AND logical_name='title'
+		UNION ALL SELECT $2::uuid,$3::uuid,id,CASE WHEN logical_name='title' THEN 1 ELSE 2 END
+		FROM catalog_attributes WHERE table_id=$3 AND logical_name IN ('title','rank_code')`, titleKey, compositeKey, table)
 	exec(`INSERT INTO catalog_record_routes(table_id,relation_name) VALUES($1,'owned_read_rows')`, table)
 	exec(`CREATE TABLE record_data.other_owned_read_rows(LIKE record_data.owned_read_rows INCLUDING ALL)`)
 	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
@@ -61,6 +70,7 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		exec(`DELETE FROM role_grants WHERE role_id IN ($1,$2) AND entity=$3`, directRole, groupRole, setName)
 		exec(`DELETE FROM principal_roles WHERE principal_id=$1 AND role_id=$2`, readerID, directRole)
 		exec(`DELETE FROM roles WHERE id=$1`, directRole)
+		exec(`DELETE FROM catalog_entity_keys WHERE table_id=$1`, table)
 		exec(`DELETE FROM catalog_record_routes WHERE table_id=$1`, table)
 		exec(`DELETE FROM catalog_attributes WHERE table_id=$1`, table)
 		exec(`DELETE FROM catalog_tables WHERE id=$1`, table)
@@ -99,6 +109,8 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		return row
 	}
 	key := func(n int) string { return path + "(" + id(n) + ")" }
+	alt := func(title string) string { return path + "(title='" + title + "')" }
+	composite := func(title string) string { return path + "(rank_code=7,title='" + title + "')" }
 	_, _ = get(path, "admin", 404)
 	exec(`UPDATE catalog_record_routes SET allow_owned_read=true WHERE table_id=$1`, table)
 	if _, err := db.Exec(ctx, `UPDATE catalog_record_routes SET allow_create=true WHERE table_id=$1`, table); err == nil {
@@ -106,6 +118,8 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	}
 
 	_, _ = get(path, "reader", 403)
+	_, _ = get(alt("own"), "reader", 403)
+	_, _ = get(key(1)+"/title", "reader", 403)
 	assertTitles := func(who string, want ...string) {
 		t.Helper()
 		_, raw := get(path+"?$select=title,private_note&$orderby=title&$count=true", who, 200)
@@ -136,6 +150,37 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	assertTitles("reader", "own", "team")
 	_, _ = get(key(1), "reader", 200)
 	_, _ = get(key(2), "reader", 404)
+	for _, address := range []string{alt("own"), composite("own")} {
+		h, body := get(address+"?$select=title,private_note", "reader", 200)
+		row := decode(body)
+		if row["id"] != id(1) || row["title"] != "own" || h.Get("ETag") != "" {
+			t.Fatalf("owned alternate row: %s", body)
+		}
+		if _, present := row["private_note"]; present {
+			t.Fatal("alternate-key field grant bypass")
+		}
+	}
+	for _, address := range []string{key(1), alt("own"), composite("own")} {
+		h, body := get(address+"/title", "reader", 200)
+		assertJSONProperty(t, h, body, "$metadata#owned_read_rows("+id(1)+")/title", "own")
+		h, body = get(address+"/title/$value", "reader", 200)
+		if body != "own" || !strings.HasPrefix(h.Get("Content-Type"), "text/plain") {
+			t.Fatalf("raw owned property: %v %s", h, body)
+		}
+		_, _ = get(address+"/private_note", "reader", 404)
+		_, _ = get(address+"/private_note/$value", "reader", 404)
+		_, _ = get(address+"/title?$select=title", "reader", 400)
+		_, _ = get(address+"/title/$count", "reader", 400)
+		_, _ = get(address+"/_ldv_owner_id_value/$value", "admin", 404)
+	}
+	for _, address := range []string{alt("local"), composite("local"), alt("absent"), key(2)} {
+		_, _ = get(address, "reader", 404)
+		_, _ = get(address+"/title", "reader", 404)
+		_, _ = get(address+"/title/$value", "reader", 404)
+	}
+	_, _ = get(path+"(rank_code=7)", "reader", 400)
+	_, _ = get(path+"(rank_code='7',title='own')", "reader", 400)
+	_, _ = get(path+"(private_note='private')", "reader", 403)
 	_, raw := get(path+"/$count?$filter="+url.QueryEscape("title eq 'local' or title eq 'own'"), "reader", 200)
 	if raw != "1" {
 		t.Fatalf("filter count crossed scope: %s", raw)
@@ -150,7 +195,23 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatal("authorized field not returned")
 	}
 	_, _ = get(key(2)+"?$select=private_note", "reader", 404)
+	h, raw := get(alt("own")+"/private_note", "reader", 200)
+	assertJSONProperty(t, h, raw, "$metadata#owned_read_rows("+id(1)+")/private_note", "private")
+	_, _ = get(path+"(private_note='private')", "reader", 400)
+	exec(`UPDATE record_data.owned_read_rows SET private_note=NULL WHERE id=$1`, id(1))
+	_, _ = get(alt("own")+"/private_note", "reader", 204)
+	_, _ = get(alt("own")+"/private_note/$value", "reader", 204)
+	exec(`UPDATE record_data.owned_read_rows SET private_note='' WHERE id=$1`, id(1))
+	h, raw = get(composite("own")+"/private_note", "reader", 200)
+	assertJSONProperty(t, h, raw, "$metadata#owned_read_rows("+id(1)+")/private_note", "")
+	_, raw = get(composite("own")+"/private_note/$value", "reader", 200)
+	if raw != "" {
+		t.Fatal("empty property changed")
+	}
+	exec(`UPDATE record_data.owned_read_rows SET private_note='private' WHERE id=$1`, id(1))
 	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity=$2`, directRole, setName)
+	_, _ = get(alt("own")+"/private_note", "reader", 404)
+	_, _ = get(composite("own")+"/private_note/$value", "reader", 404)
 	// Anchor must remain in the currently authorized set.
 	_, raw = get(path+"?$select=title&$orderby=title&$count=true", "reader", 200, "odata.maxpagesize=1")
 	page := decode(raw)
@@ -177,8 +238,12 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	// Assigned BU is the grant's BU, not an assumed caller-wide BU.
 	exec(`UPDATE role_grants SET depth='local' WHERE role_id=$1 AND entity=$2`, directRole, setName)
 	assertTitles("reader", "own", "team", "local")
+	_, _ = get(alt("local"), "reader", 200)
+	_, _ = get(composite("child")+"/title", "reader", 404)
 	exec(`UPDATE role_grants SET depth='deep' WHERE role_id=$1 AND entity=$2`, directRole, setName)
 	assertTitles("reader", "own", "team", "local", "child")
+	_, _ = get(composite("child")+"/title", "reader", 200)
+	_, _ = get(alt("outside")+"/title/$value", "reader", 404)
 	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2`, directRole, setName)
 	assertTitles("reader", "own", "team", "local", "child", "outside", "unrelated-team")
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, directRole, setName)
@@ -210,6 +275,14 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatalf("share did not respect field security: %s", raw)
 	}
 	_, _ = get(key(4), "reader-no-groups", 200)
+	for _, address := range []string{alt("outside"), composite("outside"), alt("unrelated-team")} {
+		_, _ = get(address, "reader", 200)
+		_, _ = get(address+"/title", "reader", 200)
+		_, _ = get(address+"/title/$value", "reader", 200)
+	}
+	_, _ = get(alt("unrelated-team"), "reader-no-groups", 404)
+	_, _ = get(alt("unrelated-team")+"/title/$value", "reader-no-groups", 404)
+	_, _ = get(alt("double-owner"), "admin", 404)
 	_, _ = get(key(6), "reader-no-groups", 404)
 	exec(`UPDATE principals SET active=false WHERE id=$1`, readerID)
 	_, _ = get(key(4), "reader", 403)
@@ -238,12 +311,15 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3`, table, id(4), readerID)
 		_, _ = get(next, "reader", 400)
 		_, _ = get(key(4), "reader", 404)
+		_, _ = get(alt("outside"), "reader", 404)
+		_, _ = get(composite("outside")+"/title", "reader", 404)
+		_, _ = get(alt("outside")+"/title/$value", "reader", 404)
 		exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation) VALUES($1,$2,$3,false,'read')`, table, id(4), readerID)
 	}
-	media, body = batchBody(t, batchGET(key(4)), batchGET(key(3)))
+	media, body = batchBody(t, batchGET(alt("outside")), batchGET(composite("outside")+"/title/$value"), batchGET(composite("child")+"/title"))
 	bh, br = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": {media}})
 	results = readBatchResults(t, 200, bh, io.NopCloser(strings.NewReader(br)))
-	if len(results) != 2 || results[0].status != 200 || results[1].status != 404 {
+	if len(results) != 3 || results[0].status != 200 || results[1].status != 200 || results[1].body != "outside" || results[2].status != 404 {
 		t.Fatalf("batch share scope: %+v", results)
 	}
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, directRole, setName)
@@ -252,6 +328,9 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`UPDATE group_roles SET direct_basic=false WHERE role_id=$1 AND group_id=$2`, groupRole, testGroup)
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, groupRole, setName)
 	assertTitles("reader", "team")
+	_, _ = get(alt("team"), "reader", 200)
+	_, _ = get(alt("outside"), "reader", 404)
+	_, _ = get(composite("unrelated-team")+"/title", "reader", 404)
 	exec(`UPDATE group_roles SET direct_basic=true WHERE role_id=$1 AND group_id=$2`, groupRole, testGroup)
 	assertTitles("reader", "own", "team", "outside", "unrelated-team")
 	exec(`DELETE FROM custom_record_shares WHERE table_id=$1`, table)
@@ -260,12 +339,59 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	if !strings.Contains(raw, `EntitySet Name="owned_read_rows"`) || strings.Contains(raw, "_ldv_owner_id") {
 		t.Fatalf("owned route CSDL missing or leaked ownership")
 	}
-	_, _ = get(key(1)+"/title", "admin", 404)
-	_, _ = get(path+"(title='own')", "admin", 404)
+	_, _ = get(key(1)+"/title", "admin", 200)
+	_, _ = get(alt("own"), "admin", 200)
+	// The physical key must still be active. This does not disable valid GUID reads.
+	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT owned_title_key`)
+	_, _ = get(alt("own"), "admin", 500)
+	_, _ = get(key(1), "admin", 200)
+	exec(`ALTER TABLE record_data.owned_read_rows ADD CONSTRAINT owned_title_key UNIQUE(title)`)
+	// A real forward mapping from the owned source to an organization-owned
+	// target remains unavailable even for local admin, rather than becoming
+	// reachable through the structural member loader.
+	exec(`UPDATE catalog_record_routes SET allow_owned_read=false WHERE table_id=$1`, otherTable)
+	exec(`UPDATE catalog_tables SET ownership='OrganizationOwned' WHERE id=$1`, otherTable)
+	exec(`ALTER TABLE record_data.owned_read_rows ADD COLUMN parent_lookup uuid REFERENCES record_data.other_owned_read_rows(id)`)
+	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=$1 WHERE id=$2`, id(4), id(1))
+	const lookupID = "df27e30a-25f0-4cb9-b264-d38aad7e5223"
+	const relationshipID = "df27e30a-25f0-4cb9-b264-d38aad7e5224"
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type) VALUES($1,$2,'parent_lookup','ParentLookup','Lookup')`, lookupID, table)
+	exec(`INSERT INTO catalog_lookup_targets VALUES($1,'Lookup',$2)`, lookupID, otherTable)
+	exec(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reverse_navigation)
+		VALUES($1,'OwnedFixtureParent',$2,$3,'ownedChildren','parent',true,true)`, relationshipID, lookupID, otherTable)
+	defer func() {
+		exec(`DELETE FROM catalog_one_to_many_relationships WHERE id=$1`, relationshipID)
+		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id=$1`, lookupID)
+		exec(`ALTER TABLE record_data.owned_read_rows DROP COLUMN parent_lookup`)
+	}()
+	_, _ = get(base+"other_owned_read_rows("+id(4)+")", "admin", 200)
+	_, _ = get(key(1)+"/parent", "admin", 404)
+	_, _ = get(alt("own")+"/parent", "admin", 404)
+	_, _ = get(base+"other_owned_read_rows("+id(4)+")/ownedChildren", "admin", 404)
+	_, _ = get(key(1)+"/parent", "reader", 404)
+	_, _ = get(key(1)+"/parent/$value", "admin", 404)
+	_, raw = get(base+"$metadata", "admin", 200)
+	if strings.Contains(raw, `NavigationPropertyBinding Path="parent" Target="other_owned_read_rows"`) || strings.Contains(raw, `NavigationPropertyBinding Path="ownedChildren" Target="owned_read_rows"`) {
+		t.Fatal("owned navigation advertised")
+	}
 	_, _ = get(key(1)+"?$expand=parent", "admin", 404)
 	request("PATCH", key(1), "admin", `{"title":"no"}`, 404, nil)
 	request("POST", path, "admin", `{"title":"no"}`, 404, nil)
 	request("DELETE", key(1), "admin", "", 404, nil)
+	request("PATCH", alt("own"), "admin", `{"title":"no"}`, 404, http.Header{"If-Match": {"*"}})
+	request("DELETE", composite("own"), "admin", "", 404, nil)
+	request("PUT", alt("own")+"/title", "admin", `{"value":"no"}`, 404, http.Header{"If-Match": {"*"}})
+	request("DELETE", key(1)+"/title", "admin", "", 404, nil)
+	media, body = changesetBody(t, changeDelete(composite("own")))
+	bh, br = request("POST", base+"$batch", "admin", body, 200, http.Header{"Content-Type": {media}})
+	ok, changes := readChangesetResults(t, &http.Response{StatusCode: 200, Header: bh, Body: io.NopCloser(strings.NewReader(br))})
+	if ok || len(changes) != 1 || changes[0].status != 404 {
+		t.Fatalf("owned changeset mutation: %+v", changes)
+	}
+	_, raw = get(composite("own"), "admin", 200)
+	if decode(raw)["id"] != id(1) || decode(raw)["title"] != "own" {
+		t.Fatalf("owned mutation changed record: %s", raw)
+	}
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, groupRole, setName)
 	_, _ = get(path, "reader", 403)
 	// Malformed registered physical facts fail closed, including service model.

@@ -137,7 +137,7 @@ func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, ad
 		return out, err
 	}
 	defer tx.Rollback(ctx)
-	source, err := loadCustomRoute(ctx, tx, p, address.EntitySet, "read")
+	source, err := loadCustomRouteMode(ctx, tx, p, address.EntitySet, "read", true)
 	if err != nil {
 		return out, err
 	}
@@ -265,6 +265,12 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 // neither member of the response can come from a different record snapshot.
 func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, address records.RecordReference, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
 	var out records.RelatedRecord
+	// The member entry point also handles authorized structural reads on
+	// owned routes. Never let that widened loader authorize navigation:
+	// the relationship traversal still assumes organization-wide access.
+	if source.ownedRead {
+		return out, records.ErrNotFound
+	}
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
 		return out, err

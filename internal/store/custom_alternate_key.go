@@ -29,7 +29,7 @@ func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Princ
 		return records.Record{}, err
 	}
 	defer tx.Rollback(ctx)
-	route, err := loadCustomRoute(ctx, tx, p, entitySet, "read")
+	route, err := loadCustomRouteMode(ctx, tx, p, entitySet, "read", true)
 	if err != nil {
 		return records.Record{}, err
 	}
