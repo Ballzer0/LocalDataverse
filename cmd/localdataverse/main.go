@@ -39,8 +39,8 @@ func run() error {
 	if len(args) == 0 {
 		args = []string{"serve"}
 	}
-	if !((len(args) == 1 && (args[0] == "serve" || args[0] == "migrate")) || (len(args) == 2 && args[0] == "bootstrap-admin")) {
-		return errors.New("usage: localdataverse [serve | migrate | bootstrap-admin ENTRA_OBJECT_GUID]")
+	if !((len(args) == 1 && (args[0] == "serve" || args[0] == "migrate")) || (len(args) == 2 && (args[0] == "bootstrap-admin" || args[0] == "grant-runtime"))) {
+		return errors.New("usage: localdataverse [serve | migrate | bootstrap-admin ENTRA_OBJECT_GUID | grant-runtime POSTGRES_LOGIN]")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -57,6 +57,8 @@ func run() error {
 	switch args[0] {
 	case "bootstrap-admin":
 		return db.BootstrapAdmin(start, args[1])
+	case "grant-runtime":
+		return db.GrantRuntime(start, args[1])
 	}
 	auth, e := identity.NewEntra(start, os.Getenv("ENTRA_TENANT_ID"), os.Getenv("ENTRA_AUDIENCE"), os.Getenv("ENTRA_SCOPE"))
 	if e != nil {

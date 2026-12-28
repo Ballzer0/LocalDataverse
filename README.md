@@ -67,6 +67,19 @@ Requirements: Go 1.24.11 or later, PostgreSQL 17 (tested), and a single-tenant E
      'http://127.0.0.1:8080/api/data/v9.2/accounts?$select=name&$count=true'
    ```
 
+## Opt-in dedicated runtime database login (manual local setup)
+
+The default Compose stack still uses the migration-owner login for development. For a manually managed **dedicated local database**, after migrating and stopping the API, create a separate login as the database operator, for example in `psql`:
+
+```sql
+CREATE ROLE localdataverse_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+\password localdataverse_runtime
+REVOKE TEMPORARY ON DATABASE localdataverse FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+Use the actual dedicated database name and set a unique password interactively; do not commit it. Revoking PUBLIC privileges affects other users of that database, so do not run these statements in a shared database. As migration owner, run `localdataverse grant-runtime localdataverse_runtime` with the operator's `DATABASE_URL`. The command grants the required catalog/policy reads, account and registered record/bridge data operations and the two private locking functions. It refuses an elevated login or unexpected effective privileges without partially applying grants. It does not create logins, rotate passwords or change other users' permissions. Use the restricted login's URL for `serve` only; continue to use the operator URL for migrations and bootstrap. Re-run grant-runtime after reviewed schema migrations before restarting the API. Removed routes with stale grants require explicit operator review/revocation. Do not grant the login to people or applications other than this service. This is a local-development privilege reduction, not an alternative to API record authorization or production hardening.
+
 ## Opt-in reference writes
 
 Migration 17 adds `catalog_one_to_many_relationships.allow_reference_write` (false by default). A reviewed migration can enable it for an ordinary forward Lookup after enabling `allow_record_navigation`, the source route's `allow_update`, and creating the corresponding validated UUID foreign key. The source and target must be registered organization-owned custom routes. The relationship flag and the source Read, Write and Append, target Read and Append To, and secured lookup Read/Write grants are independent requirements.
@@ -96,7 +109,7 @@ See [migration readiness and conformance gates](COMPATIBILITY.md) for the path f
 
 | Area | Implemented | Not implemented |
 | --- | --- | --- |
-| Database privilege separation | Migration 45 introduces private, migration-owned choice and principal row-lock helpers with no default PUBLIC execution; restricted effective-role tests verify record mutations without catalog or policy UPDATE privileges. | Dedicated runtime login and Compose credential split, full database permission audit and live Compose verification. |
+| Database privilege separation | Migration 45 introduces private, migration-owned choice and principal row-lock helpers with no default PUBLIC execution; restricted effective-role tests verify record mutations without catalog or policy UPDATE privileges. Operator grant-runtime command provisions an existing dedicated login and audits effective table/column and DDL privileges; tested via a separate PostgreSQL login. | Automatic Compose credential split and startup enforcement, full database permission audit and live Compose verification. |
 | Identity | Single-tenant Entra v2 delegated bearer tokens; signed group IDs; provisioned active local users | App-only auth, Microsoft Graph group-overage resolution, multi-tenancy |
 | Roles | Cumulative direct and group assignments; 8 operation names; basic, BU, descendant-BU and organization privilege depths; team inheritance and record shares in policy | Full hierarchy, access-team, miscellaneous/privacy behavior, field sharing, and Dataverse administration APIs |
 | Record and field access | User-owned Accounts data, record-scope enforcement on CRUD, separate secured-column create/read/write grants, and local System Administrator bypass of those permissions | General custom-table metadata, team-owner creation over HTTP, assignment/sharing actions, relationship operations |
