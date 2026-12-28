@@ -1,9 +1,13 @@
 package store
 
 import (
+	"context"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -41,4 +45,44 @@ func multiSelectReadValue(array pgtype.Array[pgtype.Int4]) (records.Scalar, erro
 		return records.Scalar{}, fmt.Errorf("invalid stored multi-select values")
 	}
 	return value, nil
+}
+
+// parseMultiSelectWrite accepts the documented JSON string format, with
+// optional ASCII spaces around decimal tokens. Empty text is not a clear
+// operation: clients must use JSON null. Bound before splitting.
+func parseMultiSelectWrite(raw string) ([]int32, bool) {
+	if len(raw) == 0 || strings.Count(raw, ",") >= records.MaxMultiSelectValues {
+		return nil, false
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[int32]bool, len(parts))
+	values := make([]int32, 0, len(parts))
+	for _, part := range parts {
+		part = strings.Trim(part, " ")
+		n, err := strconv.ParseInt(part, 10, 32)
+		if err != nil || strconv.FormatInt(n, 10) != part || seen[int32(n)] {
+			return nil, false
+		}
+		seen[int32(n)] = true
+		values = append(values, int32(n))
+	}
+	return values, true
+}
+
+// Lock exactly the selected live options in deterministic numeric order.
+// No binding is emitted until every member belongs to the same definition.
+func requireMultiSelectOptions(ctx context.Context, tx pgx.Tx, choiceID string, values []int32) error {
+	rows, err := tx.Query(ctx, `SELECT value FROM catalog_choice_options
+ WHERE choice_id=$1::uuid AND value=ANY($2::integer[]) ORDER BY value FOR KEY SHARE`, choiceID, values)
+	if err != nil {
+		return err
+	}
+	matched, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+	if err != nil {
+		return err
+	}
+	if len(matched) != len(values) {
+		return records.ErrInvalidUpdate
+	}
+	return nil
 }

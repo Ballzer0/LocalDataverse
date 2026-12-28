@@ -550,7 +550,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 			validKey = false
 		}
 		if supportedCustomColumn(column) {
-			current.Properties = append(current.Properties, records.ReadProperty{Name: column.wireName(), Kind: column.kind, ReadOnly: !writable || column.kind == "LookupValue" || column.kind == "MultiSelect"})
+			current.Properties = append(current.Properties, records.ReadProperty{Name: column.wireName(), Kind: column.kind, ReadOnly: !writable || column.kind == "LookupValue"})
 		}
 		if column.name == key {
 			validKey = column.validPrimary()

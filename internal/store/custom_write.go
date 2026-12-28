@@ -219,9 +219,13 @@ func validateCustomPrimary(ctx context.Context, tx pgx.Tx, route customRoute) er
 type customWriteField struct {
 	column, cast string
 	value        records.Scalar
+	multiSelect  []int32 // validated native array; nil binds SQL NULL
 }
 
 func (f customWriteField) parameter() any {
+	if f.cast == "::integer[]" {
+		return f.multiSelect
+	}
 	if d, ok := f.value.Value().(decimal.Value); ok {
 		return d.String()
 	}
@@ -247,7 +251,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		choiceID                        *string
 	}
 	fields := slices.Sorted(maps.Keys(changes))
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,a.double_min_value,a.double_max_value,a.double_precision,
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.allow_multiselect_read THEN 'MultiSelect' WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,a.double_min_value,a.double_max_value,a.double_precision,
 		CASE WHEN a.attribute_type='Decimal' THEN (
 			SELECT c.numeric_scale FROM information_schema.columns c JOIN catalog_record_routes r ON r.table_id=a.table_id
 			WHERE c.table_schema='record_data' AND c.table_name=r.relation_name AND c.column_name=a.logical_name
@@ -256,7 +260,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
         CASE WHEN a.attribute_type='DateTime' AND a.datetime_behavior IN ('UserLocal','TimeZoneIndependent') THEN (
             SELECT c.datetime_precision FROM information_schema.columns c JOIN catalog_record_routes r ON r.table_id=a.table_id
             WHERE c.table_schema='record_data' AND c.table_name=r.relation_name AND c.column_name=a.logical_name
-        ) END,`+scalarPhysicalColumnSQL+`, `+choiceDefinitionSQL+`::text
+        ) END,CASE WHEN a.allow_multiselect_read THEN `+multiSelectReadValidSQL+` ELSE `+scalarPhysicalColumnSQL+` END, `+choiceDefinitionSQL+`::text
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
 	if err != nil {
@@ -284,8 +288,27 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		}
 		value := changes[field]
 		cast := "::text"
+		var multiSelect []int32
 		text, isText := value.Text()
 		switch c.kind {
+		case "MultiSelect":
+			if !c.physicalTypeMatches || c.choiceID == nil {
+				return nil, fmt.Errorf("invalid enabled multi-select record mapping")
+			}
+			if !value.IsNull() {
+				if !isText {
+					return nil, records.ErrInvalidUpdate
+				}
+				var valid bool
+				multiSelect, valid = parseMultiSelectWrite(text)
+				if !valid {
+					return nil, records.ErrInvalidUpdate
+				}
+				if err := requireMultiSelectOptions(ctx, tx, *c.choiceID, multiSelect); err != nil {
+					return nil, err
+				}
+			}
+			cast = "::integer[]"
 		case temporal.DateOnly, temporal.UserLocal, temporal.TimeZoneIndependent:
 			if !c.physicalTypeMatches || (c.kind != temporal.DateOnly && (c.temporalPrecision == nil || *c.temporalPrecision < 0 || *c.temporalPrecision > 6)) {
 				return nil, fmt.Errorf("custom DateTime attribute does not match its physical PostgreSQL type or precision")
@@ -409,7 +432,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		default:
 			return nil, records.ErrInvalidUpdate
 		}
-		out = append(out, customWriteField{pgx.Identifier{c.name}.Sanitize(), cast, value})
+		out = append(out, customWriteField{column: pgx.Identifier{c.name}.Sanitize(), cast: cast, value: value, multiSelect: multiSelect})
 	}
 	return out, nil
 }
