@@ -164,6 +164,101 @@ func testMultiSelectRecordReads(t *testing.T, ctx context.Context, db *pgxpool.P
 	_, _ = get(path(child)+"/secured_choices", "reader", 404, nil)
 	_, _ = get(path(child)+"?$select=id&$expand=secured_choices", "admin", 404, nil)
 	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='parentRecord' WHERE referencing_attribute_id=$1`, lookup)
+	// Formatted annotations resolve only authorized returned options, with
+	// independent local/global definitions and the caller's trusted language.
+	exact := `odata.include-annotations="` + formattedTerm + `"`
+	suffix := "@" + formattedTerm
+	selection := "?$select=choices,secured_choices"
+	exec(`UPDATE catalog_choice_options SET label=CASE value
+		WHEN 1 THEN '[{"Label":"One","LanguageCode":1033},{"Label":"En","LanguageCode":1044}]'::jsonb
+		WHEN 2 THEN '[{"Label":"Two","LanguageCode":1033}]'::jsonb
+		WHEN 7 THEN '[{"Label":"Global seven","LanguageCode":1033}]'::jsonb END WHERE choice_id=$1`, choice)
+	exec(`UPDATE catalog_choice_options SET label=CASE value
+		WHEN 7 THEN '[{"Label":"Local seven","LanguageCode":1033}]'::jsonb
+		WHEN 55 THEN '[{"Label":"Private","LanguageCode":1033},{"Label":"Privat","LanguageCode":1044}]'::jsonb END WHERE choice_id=$1`, local)
+	// First check omission when any historical value no longer has a label.
+	_, raw = get(path(parent)+selection, "reader", 200, nil, exact)
+	if row := decode(raw); row["choices"] != value || row["choices"+suffix] != nil || row["secured_choices"+suffix] != nil {
+		t.Fatalf("retired selection or denied annotation: %v", row)
+	}
+	exec(`UPDATE record_data.multiselect_reads SET choices=ARRAY[1,2,7] WHERE id=$1`, parent)
+	exec(`UPDATE principals SET ui_language_id=1044 WHERE id=$1`, readerID)
+	defer exec(`UPDATE principals SET ui_language_id=1033 WHERE id=$1`, readerID)
+	h, raw = get(path(parent)+selection, "reader", 200, nil, exact)
+	tag = h.Get("ETag")
+	if row := decode(raw); row["choices"] != "1,2,7" || row["choices"+suffix] != "En; Two; Global seven" || row["secured_choices"+suffix] != nil || h.Get("Preference-Applied") != exact {
+		t.Fatalf("localized selections in wire order: %v %v", h, row)
+	}
+	exec(`INSERT INTO role_field_grants VALUES($1,'multiselect_reads','secured_choices','read')`, role)
+	_, raw = get(path(parent)+selection, "reader", 200, nil, exact)
+	if row := decode(raw); row["secured_choices"+suffix] != "Local seven; Privat" || row["choices"+suffix] != "En; Two; Global seven" {
+		t.Fatalf("independent choice definitions: %v", row)
+	}
+	_, raw = get(path(parent)+selection, "admin", 200, http.Header{"Accept-Language": {"nb-NO"}}, exact)
+	if row := decode(raw); row["secured_choices"+suffix] != "Local seven; Private" || row["choices"+suffix] != "One; Two; Global seven" {
+		t.Fatalf("administrator language: %v", row)
+	}
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='multiselect_reads'`, role)
+	_, raw = get(path(parent)+selection, "reader", 200, http.Header{"If-None-Match": {tag}}, exact)
+	if row := decode(raw); row["choices"+suffix] != "En; Two; Global seven" || row["secured_choices"+suffix] != nil {
+		t.Fatalf("revoked annotated field: %v", row)
+	}
+	for _, id := range []string{child, empty} {
+		_, raw = get(path(id)+selection, "reader", 200, nil, exact)
+		if _, ok := decode(raw)["choices"+suffix]; ok {
+			t.Fatalf("invented empty/null annotation: %s", raw)
+		}
+	}
+	_, raw = get(path(parent)+selection, "reader", 200, nil, `odata.include-annotations="*,-`+formattedTerm+`"`)
+	if decode(raw)["choices"+suffix] != nil {
+		t.Fatalf("excluded annotation: %s", raw)
+	}
+	_, raw = get(path(child)+"?$select=id&$expand=parentRecord($select=choices)", "reader", 200, nil, exact)
+	if row := decode(raw)["parentRecord"].(map[string]any); row["choices"+suffix] != "En; Two; Global seven" {
+		t.Fatalf("expanded multi-select annotation: %v", row)
+	}
+	exec(`UPDATE catalog_choice_options SET label='[{"Label":"New","LanguageCode":1044}]' WHERE choice_id=$1 AND value=1`, choice)
+	h, raw = get(path(parent)+selection, "reader", 200, http.Header{"If-None-Match": {tag}}, exact)
+	if decode(raw)["choices"+suffix] != "New; Two; Global seven" || h.Get("ETag") != tag {
+		t.Fatalf("label change must not change record version: %v %s", h, raw)
+	}
+	formattedMedia, formattedBody := batchBody(t, "GET "+path(parent)+selection+" HTTP/1.1\r\nPrefer: "+exact+"\r\n\r\n", batchGET(path(parent)+selection))
+	h, raw = request("POST", base+"$batch", "reader", formattedBody, 200, http.Header{"Content-Type": {formattedMedia}})
+	formattedResults := readBatchResults(t, 200, h, io.NopCloser(strings.NewReader(raw)))
+	if len(formattedResults) != 2 || formattedResults[0].status != 200 || decode(formattedResults[0].body)["choices"+suffix] != "New; Two; Global seven" || formattedResults[1].status != 200 || decode(formattedResults[1].body)["choices"+suffix] != nil {
+		t.Fatalf("inner batch annotation preference: %+v", formattedResults)
+	}
+	// A malformed secured definition must not be inspected after revocation.
+	exec(`UPDATE catalog_choice_options SET label='[{"Label":"A","LanguageCode":1044},{"Label":"B","LanguageCode":1044}]' WHERE choice_id=$1 AND value=55`, local)
+	_, raw = get(path(parent)+selection, "reader", 200, nil, exact)
+	if row := decode(raw); row["choices"+suffix] != "New; Two; Global seven" {
+		t.Fatalf("denied malformed definition affected public labels: %v", row)
+	} else if _, present := row["secured_choices"+suffix]; present {
+		t.Fatalf("denied annotation present: %v", row)
+	}
+	exec(`INSERT INTO role_field_grants VALUES($1,'multiselect_reads','secured_choices','read')`, role)
+	_, _ = get(path(parent)+selection, "reader", 500, nil, exact)
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='multiselect_reads'`, role)
+	// Ambiguous labels fail only when their returned option is requested.
+	exec(`UPDATE catalog_choice_options SET label='[{"Label":"A","LanguageCode":1044},{"Label":"B","LanguageCode":1044}]' WHERE choice_id=$1 AND value=1`, choice)
+	_, _ = get(path(parent)+selection, "reader", 500, nil, exact)
+	_, _ = get(path(parent)+selection, "reader", 200, nil)
+	_, _ = get(path(parent)+"?$select=title", "reader", 200, nil, exact)
+	_, _ = get(path(empty)+selection, "reader", 200, nil, exact)
+	// A lookahead row on a later page must not cause an annotation failure
+	// in the current page, even though the raw projection decodes that row.
+	_, raw = get(set+"?$select=choices&$orderby=title", "reader", 200, nil, exact, "odata.maxpagesize=2")
+	firstPage := decode(raw)
+	if len(firstPage["value"].([]any)) != 2 || firstPage["@odata.nextLink"] == nil {
+		t.Fatalf("malformed label on lookahead page: %v", firstPage)
+	}
+	_, _ = get(firstPage["@odata.nextLink"].(string), "reader", 500, nil, exact)
+	exec(`UPDATE catalog_choice_options SET label='[]' WHERE choice_id=$1 AND value=1`, choice)
+	_, raw = get(path(parent)+selection, "reader", 200, nil, exact)
+	if row := decode(raw); row["choices"] != "1,2,7" || row["choices"+suffix] != nil {
+		t.Fatalf("missing translation must not produce partial annotation: %v", row)
+	}
+	exec(`UPDATE principals SET ui_language_id=1033 WHERE id=$1`, readerID)
 	// Corrupt operator-supplied values fail closed only for returned projected
 	// fields. A denied field never reaches the decoder.
 	for _, invalid := range []string{"ARRAY[1,1]", "ARRAY[NULL]::integer[]", "ARRAY[[1,2],[3,4]]", "'[0:1]={1,2}'::integer[]", "ARRAY(SELECT generate_series(1,151))"} {

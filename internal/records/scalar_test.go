@@ -2,6 +2,7 @@ package records
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -90,6 +91,19 @@ func TestMultiSelectScalarWireTag(t *testing.T) {
 	v, ok := MultiSelectValue([]int32{2, 1, -2147483648, 2147483647})
 	if !ok || v.IsNull() || v.Value() != "2,1,-2147483648,2147483647" {
 		t.Fatalf("multi-select wire value: %v", v.Value())
+	}
+	values, ok := v.MultiSelectOptions()
+	if !ok || !slices.Equal(values, []int32{2, 1, -2147483648, 2147483647}) {
+		t.Fatalf("typed selections: %v %t", values, ok)
+	}
+	values[0] = 9
+	if fresh, _ := v.MultiSelectOptions(); fresh[0] != 2 {
+		t.Fatal("selection changed after mutating returned slice")
+	}
+	for _, other := range []Scalar{TextValue("2,1"), {}, IntegerValue(2)} {
+		if _, ok := other.MultiSelectOptions(); ok {
+			t.Fatal("non-multiselect scalar coerced")
+		}
 	}
 	if _, text := v.Text(); text {
 		t.Fatal("multi-select value accepted as ordinary text")

@@ -55,6 +55,27 @@ func MultiSelectValue(values []int32) (Scalar, bool) {
 	return Scalar{kind: multiSelectLiteral, text: strings.Join(parts, ",")}, true
 }
 
+// MultiSelectOptions returns the validated selection in its wire order.
+// Ordinary string inputs never acquire this tag. Each call returns a fresh slice.
+func (v Scalar) MultiSelectOptions() ([]int32, bool) {
+	if v.kind != multiSelectLiteral {
+		return nil, false
+	}
+	if v.text == "" {
+		return []int32{}, true
+	}
+	parts := strings.Split(v.text, ",")
+	values := make([]int32, len(parts))
+	for i, part := range parts {
+		n, err := strconv.ParseInt(part, 10, 32)
+		if err != nil {
+			return nil, false
+		}
+		values[i] = int32(n)
+	}
+	return values, true
+}
+
 // WithStringIntegerEncoding records the negotiated input representation.
 // The catalog, not the parser, decides whether a string is text or Int64.
 // Int32 fields and strings retain their original type checks.

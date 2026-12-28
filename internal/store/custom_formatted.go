@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/catalog"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
@@ -14,22 +15,49 @@ type choiceLabelKey struct {
 	value int32
 }
 
-func formatChoiceKey(column customColumn, value records.Scalar) (choiceLabelKey, bool) {
-	key := choiceLabelKey{name: column.name}
+// choiceLabelKeys retains the order of a decoded multi-select value and
+// uses the column name to distinguish independent choice definitions.
+func choiceLabelKeys(column customColumn, value records.Scalar) []choiceLabelKey {
 	switch column.kind {
 	case "Picklist":
-		n, ok := value.Integer()
-		key.value = n
-		return key, ok
-	case "Boolean":
-		flag, ok := value.Boolean()
-		if flag {
-			key.value = 1
+		if n, ok := value.Integer(); ok {
+			return []choiceLabelKey{{name: column.name, value: n}}
 		}
-		return key, ok
-	default:
-		return key, false
+	case "Boolean":
+		if flag, ok := value.Boolean(); ok {
+			var n int32
+			if flag {
+				n = 1
+			}
+			return []choiceLabelKey{{name: column.name, value: n}}
+		}
+	case "MultiSelect":
+		if values, ok := value.MultiSelectOptions(); ok {
+			keys := make([]choiceLabelKey, len(values))
+			for i, n := range values {
+				keys[i] = choiceLabelKey{name: column.name, value: n}
+			}
+			return keys
+		}
 	}
+	return nil
+}
+
+// A retired option or missing translation has no reliable label. Do not
+// fabricate a partial list that could misrepresent the selected options.
+func formattedChoiceLabels(keys []choiceLabelKey, labels map[choiceLabelKey]string) (string, bool) {
+	if len(keys) == 0 {
+		return "", false
+	}
+	parts := make([]string, len(keys))
+	for i, key := range keys {
+		label, exists := labels[key]
+		if !exists {
+			return "", false
+		}
+		parts[i] = label
+	}
+	return strings.Join(parts, "; "), true
 }
 
 // Only already-authorized projected fields and actually returned row values
@@ -38,14 +66,14 @@ func formatChoiceKey(column customColumn, value records.Scalar) (choiceLabelKey,
 func addChoiceFormattedValues(ctx context.Context, tx pgx.Tx, tableID string, userLanguage int, projected []customColumn, rows []records.Record) error {
 	columns := make([]customColumn, 0)
 	for _, column := range projected {
-		if column.kind == "Picklist" || column.kind == "Boolean" {
+		if column.kind == "Picklist" || column.kind == "Boolean" || column.kind == "MultiSelect" {
 			columns = append(columns, column)
 		}
 	}
 	wanted := make(map[choiceLabelKey]bool)
 	for _, row := range rows {
 		for _, column := range columns {
-			if key, ok := formatChoiceKey(column, row.Values[column.wireName()]); ok {
+			for _, key := range choiceLabelKeys(column, row.Values[column.wireName()]) {
 				wanted[key] = true
 			}
 		}
@@ -63,7 +91,8 @@ func addChoiceFormattedValues(ctx context.Context, tx pgx.Tx, tableID string, us
 	SELECT a.logical_name, r.value, o.label
 	FROM requested r JOIN catalog_attributes a ON a.table_id=$1::uuid AND a.logical_name=r.name
 	JOIN catalog_choice_options o ON o.choice_id=`+choiceDefinitionSQL+` AND o.value=r.value
-	WHERE a.attribute_type='Picklist'
+	WHERE a.attribute_type='Picklist' OR (a.attribute_type='Virtual' AND a.allow_multiselect_read
+	  AND a.virtual_attribute_type_name='MultiSelectPicklistType')
 	UNION ALL
 	SELECT a.logical_name, r.value, CASE WHEN r.value=1 THEN b.true_label ELSE b.false_label END
 	FROM requested r JOIN catalog_attributes a ON a.table_id=$1::uuid AND a.logical_name=r.name
@@ -99,11 +128,8 @@ func addChoiceFormattedValues(ctx context.Context, tx pgx.Tx, tableID string, us
 	}
 	for i := range rows {
 		for _, column := range columns {
-			key, ok := formatChoiceKey(column, rows[i].Values[column.wireName()])
-			if !ok {
-				continue
-			}
-			if label, exists := labels[key]; exists {
+			keys := choiceLabelKeys(column, rows[i].Values[column.wireName()])
+			if label, exists := formattedChoiceLabels(keys, labels); exists {
 				if rows[i].Formatted == nil {
 					rows[i].Formatted = make(map[string]string)
 				}
