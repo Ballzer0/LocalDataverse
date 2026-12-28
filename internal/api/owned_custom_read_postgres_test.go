@@ -375,6 +375,128 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatal("owned navigation advertised")
 	}
 	_, _ = get(key(1)+"?$expand=parent", "admin", 404)
+	// Independent opt-in must not enable the reverse collection or any
+	// mutation. Require an actual native UUID FK and source/target grants.
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_read=true WHERE id=$1`, relationshipID)
+	if _, err := db.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_record_navigation=false WHERE id=$1`, relationshipID); err == nil {
+		t.Fatal("owned navigation without forward opt-in accepted")
+	}
+	targetPath := base + "other_owned_read_rows(" + id(4) + ")"
+	_, _ = get(key(1)+"/parent", "reader", 403) // a Basic grant on an organization-owned target is insufficient
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='other_owned_read_rows'`, directRole)
+	_, _ = get(key(1)+"/parent", "reader", 403)
+	_, _ = get(key(5)+"/parent", "reader", 403) // null still requires the target table privilege
+	exec(`INSERT INTO role_grants VALUES($1,'other_owned_read_rows','read','basic')`, directRole)
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity='other_owned_read_rows'`, directRole)
+	for _, address := range []string{key(1), alt("own"), composite("own")} {
+		_, raw = get(address+"/parent?$select=title,private_note", "reader", 200)
+		row := decode(raw)
+		if row["id"] != id(4) || row["title"] != "outside" {
+			t.Fatalf("wrong related row: %s", raw)
+		}
+		if _, present := row["private_note"]; present {
+			t.Fatal("related private field disclosed")
+		}
+		_, raw = get(address+"?$select=title&$expand=parent($select=title,private_note)", "reader", 200)
+		parent := decode(raw)["parent"].(map[string]any)
+		if parent["id"] != id(4) || parent["title"] != "outside" {
+			t.Fatalf("wrong expansion: %s", raw)
+		}
+		if _, present := parent["private_note"]; present {
+			t.Fatal("expanded private field disclosed")
+		}
+	}
+	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=$1 WHERE id=$2`, id(4), id(7))
+	_, _ = get(key(7)+"/parent", "admin", 404)  // invalid ownership cannot be bypassed by the administrator
+	_, _ = get(key(2)+"/parent", "reader", 404) // denied source with null lookup
+	_, _ = get(alt("local")+"?$expand=parent", "reader", 404)
+	_, _ = get(key(5)+"/parent", "reader", 204) // authorized null
+	_, raw = get(key(5)+"?$expand=parent", "reader", 200)
+	if value, present := decode(raw)["parent"]; !present || value != nil {
+		t.Fatalf("authorized null expansion: %s", raw)
+	}
+	_, _ = get(targetPath+"/ownedChildren", "admin", 404)
+	_, _ = get(targetPath+"?$expand=ownedChildren", "admin", 404)
+	_, _ = get(key(1)+"/parent?$top=1", "reader", 400)
+	_, _ = get(key(1)+"/parent/$value", "admin", 404)
+	// A secured lookup has an independent grant, even when both rows
+	// and their destination fields are readable.
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE id=$1`, lookupID)
+	_, _ = get(alt("own")+"/parent", "reader", 403)
+	_, _ = get(key(1)+"?$expand=parent", "reader", 403)
+	exec(`INSERT INTO role_field_grants VALUES($1,$2,'parent_lookup','read')`, directRole, setName)
+	_, _ = get(key(1)+"/parent", "reader", 200)
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity=$2 AND field='parent_lookup'`, directRole, setName)
+	_, _ = get(key(1)+"/parent", "reader", 403)
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE id=$1`, lookupID)
+	// Source share, including alternate-key source, is rechecked for
+	// navigation and expansion before reading the lookup GUID.
+	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=$1 WHERE id=$1`, id(4))
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'read')`, table, id(4), readerID)
+	_, _ = get(alt("outside")+"/parent", "reader", 200)
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1`, table)
+	_, _ = get(alt("outside")+"/parent", "reader", 404)
+	_, _ = get(key(4)+"/parent", "reader", 404)
+	// FK loss removes the CSDL binding and fails closed on execution.
+	_, raw = get(base+"$metadata", "admin", 200)
+	if !strings.Contains(raw, `NavigationPropertyBinding Path="parent" Target="other_owned_read_rows"`) || strings.Contains(raw, `NavigationPropertyBinding Path="ownedChildren" Target="owned_read_rows"`) {
+		t.Fatal("incorrect owned forward CSDL")
+	}
+	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT owned_read_rows_parent_lookup_fkey`)
+	_, _ = get(key(1)+"/parent", "admin", 500)
+	_, raw = get(base+"$metadata", "admin", 200)
+	if strings.Contains(raw, `NavigationPropertyBinding Path="parent" Target="other_owned_read_rows"`) {
+		t.Fatal("invalid FK advertised")
+	}
+	exec(`ALTER TABLE record_data.owned_read_rows ADD CONSTRAINT owned_read_rows_parent_lookup_fkey FOREIGN KEY(parent_lookup) REFERENCES record_data.other_owned_read_rows(id)`)
+	// Now make the destination user-owned too. Basic source access never
+	// lends the caller target visibility. A target share is separate.
+	exec(`UPDATE catalog_tables SET ownership='UserOwned' WHERE id=$1`, otherTable)
+	exec(`UPDATE catalog_record_routes SET allow_owned_read=true WHERE table_id=$1`, otherTable)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity='other_owned_read_rows'`, directRole)
+	_, _ = get(key(1)+"/parent", "reader", 404)
+	_, _ = get(alt("own")+"?$expand=parent", "reader", 404)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, directRole, setName)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation) VALUES($1,$2,$3,true,'read')`, otherTable, id(4), testGroup)
+	_, _ = get(key(1)+"/parent", "reader-no-groups", 404)
+	_, _ = get(key(1), "reader-no-groups", 200)
+	_, _ = get(alt("own")+"/parent", "reader", 200)
+	_, _ = get(composite("own")+"?$expand=parent", "reader", 200)
+	exec(`UPDATE record_data.other_owned_read_rows SET _ldv_owner_id=NULL WHERE id=$1`, id(4))
+	_, _ = get(key(1)+"/parent", "admin", 404)
+	_, _ = get(key(1)+"/parent", "reader", 404)
+	exec(`UPDATE record_data.other_owned_read_rows SET _ldv_owner_id=$1 WHERE id=$2`, adminID, id(4))
+	media, body = batchBody(t, batchGET(alt("own")+"/parent"), batchGET(key(1)+"?$expand=parent"), batchGET(key(2)+"/parent"))
+	bh, br = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": {media}})
+	results = readBatchResults(t, 200, bh, io.NopCloser(strings.NewReader(br)))
+	if len(results) != 3 || results[0].status != 200 || results[1].status != 200 || results[2].status != 404 {
+		t.Fatalf("owned navigation batch: %+v", results)
+	}
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1`, otherTable)
+	_, _ = get(alt("own")+"/parent", "reader", 404)
+	_, _ = get(key(1)+"?$expand=parent", "reader", 404)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, directRole, setName)
+	// Organization-owned sources also cannot bypass owned target scope.
+	exec(`UPDATE catalog_record_routes SET allow_owned_read=false,allow_update=true WHERE table_id=$1`, table)
+	exec(`UPDATE catalog_tables SET ownership='OrganizationOwned' WHERE id=$1`, table)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','global')`, directRole, setName)
+	_, _ = get(key(1)+"/parent", "reader", 404)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'read')`, otherTable, id(4), readerID)
+	_, _ = get(key(1)+"/parent", "reader", 200)
+	_, _ = get(alt("own")+"?$expand=parent", "reader", 200)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=$1`, relationshipID)
+	request("PATCH", key(1), "admin", fmt.Sprintf(`{"parent@odata.bind":%q}`, strings.TrimPrefix(targetPath, base)), 404, http.Header{"If-Match": {"*"}})
+	request("DELETE", key(1)+"/parent/$ref", "admin", "", 404, nil)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_write=false WHERE id=$1`, relationshipID)
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1`, otherTable)
+	_, _ = get(key(1)+"/parent", "reader", 404)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, directRole, setName)
+	exec(`UPDATE catalog_tables SET ownership='UserOwned' WHERE id=$1`, table)
+	exec(`UPDATE catalog_record_routes SET allow_update=false,allow_owned_read=true WHERE table_id=$1`, table)
+	// Return to the default-disabled mapping and check the original
+	// mutation gates, including the atomic changeset below.
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_read=false WHERE id=$1`, relationshipID)
+	_, _ = get(key(1)+"/parent", "admin", 404)
 	request("PATCH", key(1), "admin", `{"title":"no"}`, 404, nil)
 	request("POST", path, "admin", `{"title":"no"}`, 404, nil)
 	request("DELETE", key(1), "admin", "", 404, nil)

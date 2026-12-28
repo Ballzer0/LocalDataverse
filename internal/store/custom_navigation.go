@@ -18,7 +18,7 @@ type lookupRoute struct {
 	column, targetSet, forwardNavigation                   string
 	bridge, bridgeSource, bridgeTarget                     string
 	secured, reverse, writable, creatable, reverseWritable bool
-	many                                                   bool
+	many, ownedForward                                     bool
 }
 
 // The route and its CSDL declaration share these eligibility rules. The
@@ -26,25 +26,25 @@ type lookupRoute struct {
 // neither may claim the ambiguous path.
 const lookupMappings = `WITH ordinary AS (
 	SELECT a.table_id,a.logical_name,a.is_secured,r.referenced_table_id,
-		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write,r.allow_reference_create,r.allow_reverse_reference_write
+		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write,r.allow_reference_create,r.allow_reverse_reference_write,r.allow_owned_forward_read
 	FROM catalog_one_to_many_relationships r JOIN catalog_attributes a ON a.id=r.referencing_attribute_id
 	WHERE (r.allow_record_navigation OR r.allow_reverse_navigation) AND a.attribute_type='Lookup' AND NOT a.is_primary_id
 	  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
 ), directions AS (
 	SELECT table_id AS source_id,referenced_table_id AS target_id,logical_name,is_secured,
 		referencing_navigation AS navigation,false AS reverse,allow_reference_write AS writable,allow_reference_create AS creatable,false AS reverse_writable,referencing_navigation AS forward_navigation,
-		false AS many,'' AS bridge,'' AS bridge_source,'' AS bridge_target FROM ordinary WHERE allow_record_navigation
+		false AS many,'' AS bridge,'' AS bridge_source,'' AS bridge_target,allow_owned_forward_read AS owned_forward FROM ordinary WHERE allow_record_navigation
 	UNION ALL
-	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation,false,'','',''
+	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation,false,'','','',false
 		FROM ordinary WHERE allow_reverse_navigation
 	UNION ALL
 	SELECT entity1_table_id,entity2_table_id,'',false,entity1_navigation,true,false,false,allow_reference_write,'',true,
-		intersect_entity_name,entity1_intersect_attribute,entity2_intersect_attribute
+		intersect_entity_name,entity1_intersect_attribute,entity2_intersect_attribute,false
 		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
 		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
 	UNION ALL
 	SELECT entity2_table_id,entity1_table_id,'',false,entity2_navigation,true,false,false,allow_reference_write,'',true,
-		intersect_entity_name,entity2_intersect_attribute,entity1_intersect_attribute
+		intersect_entity_name,entity2_intersect_attribute,entity1_intersect_attribute,false
 		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
 		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
 ), candidates AS (
@@ -56,13 +56,13 @@ const lookupMappings = `WITH ordinary AS (
 `
 
 func loadLookupRoute(ctx context.Context, tx pgx.Tx, tableID, navigation string) (lookupRoute, error) {
-	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse,writable,creatable,reverse_writable,forward_navigation,many,bridge,bridge_source,bridge_target
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse,writable,creatable,reverse_writable,forward_navigation,many,bridge,bridge_source,bridge_target,owned_forward
 		FROM candidates WHERE source_id=$1::uuid AND navigation=$2 AND matches=1`, tableID, navigation)
 	if err != nil {
 		return lookupRoute{}, err
 	}
 	result, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (l lookupRoute, e error) {
-		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse, &l.writable, &l.creatable, &l.reverseWritable, &l.forwardNavigation, &l.many, &l.bridge, &l.bridgeSource, &l.bridgeTarget)
+		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse, &l.writable, &l.creatable, &l.reverseWritable, &l.forwardNavigation, &l.many, &l.bridge, &l.bridgeSource, &l.bridgeTarget, &l.ownedForward)
 		return
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -85,7 +85,12 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 	}
 	rows, err := tx.Query(ctx, lookupMappings+`SELECT s.entity_set_name,c.navigation,c.target_set,c.logical_name,c.reverse,c.many,c.bridge,c.bridge_source,c.bridge_target
 		FROM candidates c JOIN catalog_tables s ON s.id=c.source_id JOIN catalog_tables t ON t.id=c.target_id
-		WHERE c.matches=1 AND s.ownership='OrganizationOwned' AND t.ownership='OrganizationOwned' ORDER BY c.navigation COLLATE "C"`)
+		JOIN catalog_record_routes sr ON sr.table_id=s.id
+		JOIN catalog_record_routes tr ON tr.table_id=t.id
+		WHERE c.matches=1 AND (
+			(s.ownership='OrganizationOwned' AND t.ownership='OrganizationOwned') OR
+			(c.owned_forward AND NOT c.reverse AND NOT c.many AND `+referenceForeignKeySQL("sr.relation_name", "c.logical_name", "tr.relation_name", "t.primary_id")+`)
+		) ORDER BY c.navigation COLLATE "C"`)
 	if err != nil {
 		return err
 	}
@@ -218,7 +223,7 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 		return out, err
 	}
 	defer tx.Rollback(ctx)
-	source, err := loadCustomRoute(ctx, tx, p, address.EntitySet, "read")
+	source, err := loadCustomRouteMode(ctx, tx, p, address.EntitySet, "read", true)
 	if err != nil {
 		return out, err
 	}
@@ -265,15 +270,16 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 // neither member of the response can come from a different record snapshot.
 func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, address records.RecordReference, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
 	var out records.RelatedRecord
-	// The member entry point also handles authorized structural reads on
-	// owned routes. Never let that widened loader authorize navigation:
-	// the relationship traversal still assumes organization-wide access.
-	if source.ownedRead {
-		return out, records.ErrNotFound
-	}
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
 		return out, err
+	}
+	// Only explicitly opted-in ordinary forward relationships may
+	// cross an owned route. Collection traversals still assume both
+	// endpoints are organization-owned.
+	allowOwnedForward := lookup.ownedForward && !lookup.reverse && !lookup.many
+	if source.ownedRead && !allowOwnedForward {
+		return out, records.ErrNotFound
 	}
 	lookupSet := address.EntitySet
 	if !lookup.reverse && collectionOnly {
@@ -285,7 +291,7 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 	if !lookup.many && !security.CanField(p, lookupSet, lookup.column, "read", lookup.secured) {
 		return out, records.ErrForbidden
 	}
-	target, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "read")
+	target, err := loadCustomRouteMode(ctx, tx, p, lookup.targetSet, "read", allowOwnedForward)
 	if err != nil {
 		return out, err
 	}
@@ -301,6 +307,14 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 	}
 	if !lookup.many && lookup.column == lookupOwner.primary {
 		return out, fmt.Errorf("invalid record navigation lookup key")
+	}
+	if source.ownedRead || target.ownedRead {
+		if !allowOwnedForward {
+			return out, records.ErrNotFound
+		}
+		if err := validateReferenceForeignKey(ctx, tx, source, lookup, target); err != nil {
+			return out, err
+		}
 	}
 	if lookup.many {
 		if err := validateManyToManyBridge(ctx, tx, lookup, source, target); err != nil {
@@ -351,7 +365,16 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 	}
 	column := pgx.Identifier{lookup.column}.Sanitize()
 	key := pgx.Identifier{source.primary}.Sanitize()
-	rows, err := tx.Query(ctx, "SELECT "+column+"::uuid::text FROM "+rel+" WHERE "+key+"=$1::uuid LIMIT 2", id)
+	// Scope the source lookup itself, even after a keyed expansion or
+	// alternate-key resolution. A denied source with a null lookup is
+	// not the same as an authorized null. Scope the target separately
+	// through the normal row projection in this same snapshot.
+	args := []any{id}
+	where := key + "=$1::uuid"
+	if source.ownedRead {
+		where += " AND " + ownedReadPredicate(p, address.EntitySet, source, &args)
+	}
+	rows, err := tx.Query(ctx, "SELECT "+column+"::uuid::text FROM "+rel+" AS "+customRecordSource+" WHERE "+where+" LIMIT 2", args...)
 	if err != nil {
 		return out, err
 	}

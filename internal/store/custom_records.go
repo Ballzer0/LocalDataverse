@@ -338,9 +338,9 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 	return loadCustomRouteMode(ctx, tx, p, entitySet, op, false)
 }
 
-// Only audited direct record and structural property reads may opt into
-// owned scopes. Navigation, expansion and mutation paths retain the
-// OrganizationOwned-only loader until individually audited.
+// Only audited direct record, structural property and forward navigation
+// reads may opt into owned scopes. Collection traversal checks its
+// relationship gate separately; mutation paths use the organization-owned loader.
 func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string, allowOwnedDirect bool) (customRoute, error) {
 	var route customRoute
 	var ownership string

@@ -197,21 +197,27 @@ func lockCustomRecordKey(ctx context.Context, tx pgx.Tx, route customRoute, id s
 // Relationship metadata alone cannot authorize a write to arbitrary storage.
 // Require the catalog column to be a physical UUID foreign key to this exact
 // target primary column. Only reviewed migrations can establish this mapping.
-func validateReferenceForeignKey(ctx context.Context, tx pgx.Tx, source customRoute, lookup lookupRoute, target customRoute) error {
-	var valid bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (
+// The arguments are trusted SQL expressions (bound parameters or catalog
+// aliases), never names or values supplied by an HTTP client.
+func referenceForeignKeySQL(sourceRelation, column, targetRelation, targetPrimary string) string {
+	return `EXISTS (
 		SELECT 1 FROM pg_catalog.pg_constraint fk
 		JOIN pg_catalog.pg_class src ON src.oid=fk.conrelid
 		JOIN pg_catalog.pg_namespace sn ON sn.oid=src.relnamespace
 		JOIN pg_catalog.pg_class dst ON dst.oid=fk.confrelid
 		JOIN pg_catalog.pg_namespace dn ON dn.oid=dst.relnamespace
-		JOIN pg_catalog.pg_attribute sa ON sa.attrelid=src.oid AND sa.attname=$2
-		JOIN pg_catalog.pg_attribute da ON da.attrelid=dst.oid AND da.attname=$4
-		WHERE sn.nspname='record_data' AND dn.nspname='record_data' AND src.relname=$1 AND dst.relname=$3
+		JOIN pg_catalog.pg_attribute sa ON sa.attrelid=src.oid AND sa.attname=` + column + `
+		JOIN pg_catalog.pg_attribute da ON da.attrelid=dst.oid AND da.attname=` + targetPrimary + `
+		WHERE sn.nspname='record_data' AND dn.nspname='record_data' AND src.relname=` + sourceRelation + ` AND dst.relname=` + targetRelation + `
 		AND fk.contype='f' AND fk.convalidated AND fk.conkey=ARRAY[sa.attnum] AND fk.confkey=ARRAY[da.attnum]
 		AND NOT sa.attisdropped AND NOT da.attisdropped AND sa.attgenerated=''
 		AND sa.atttypid='pg_catalog.uuid'::regtype AND da.atttypid='pg_catalog.uuid'::regtype
-	)`, source.relation, lookup.column, target.relation, target.primary).Scan(&valid)
+	)`
+}
+
+func validateReferenceForeignKey(ctx context.Context, tx pgx.Tx, source customRoute, lookup lookupRoute, target customRoute) error {
+	var valid bool
+	err := tx.QueryRow(ctx, "SELECT "+referenceForeignKeySQL("$1", "$2", "$3", "$4"), source.relation, lookup.column, target.relation, target.primary).Scan(&valid)
 	if err != nil {
 		return err
 	}
