@@ -44,18 +44,24 @@ func (s *Store) GrantRuntime(ctx context.Context, role string) error {
 	if _, err = tx.Exec(ctx, `SET LOCAL search_path=pg_catalog,public,pg_temp`); err != nil {
 		return err
 	}
-	var oid uint32
+	if err = grantRuntimeInTx(ctx, tx, role); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func runtimeIdentity(ctx context.Context, tx pgx.Tx, role string, self bool) (oid uint32, err error) {
 	var safe bool
 	err = tx.QueryRow(ctx, `SELECT r.oid, r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
-		AND r.rolname<>current_user::text AND r.rolname<>session_user::text
+		AND ($2::boolean OR (r.rolname<>current_user::text AND r.rolname<>session_user::text))
 		AND NOT EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid OR m.roleid=r.oid)
 		AND NOT EXISTS(SELECT 1 FROM pg_shdepend d WHERE d.refclassid='pg_authid'::regclass AND d.refobjid=r.oid AND d.deptype='o')
-		FROM pg_roles r WHERE r.rolname=$1`, role).Scan(&oid, &safe)
+		FROM pg_roles r WHERE r.rolname=$1`, role, self).Scan(&oid, &safe)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !safe {
-		return errors.New("runtime login must exist, own no objects, have no role memberships or elevated attributes, and differ from the operator")
+		return 0, errors.New("runtime login must exist, own no objects, have no role memberships or elevated attributes, and differ from the operator")
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// PUBLIC has TEMP by default. Do not silently change other identities'
 	// privileges; the database owner must explicitly revoke it on this
@@ -64,11 +70,16 @@ func (s *Store) GrantRuntime(ctx context.Context, role string) error {
 		AND NOT has_database_privilege($1::oid,current_database(),'CONNECT WITH GRANT OPTION')
 		AND NOT EXISTS(SELECT 1 FROM pg_namespace WHERE has_schema_privilege($1::oid,oid,'CREATE,USAGE WITH GRANT OPTION'))`, oid).Scan(&safe)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !safe {
-		return errors.New("runtime login has database CREATE/TEMPORARY or schema CREATE rights; revoke them before provisioning")
+		return 0, errors.New("runtime login has database CREATE/TEMPORARY or schema CREATE rights; revoke them before provisioning")
 	}
+
+	return oid, nil
+}
+
+func runtimeRelations(ctx context.Context, tx pgx.Tx) ([]runtimeRelation, map[uint32]runtimeRelation, error) {
 
 	relations := make([]runtimeRelation, 0, len(runtimeReadTables)+1)
 	for _, table := range runtimeReadTables {
@@ -82,15 +93,15 @@ func (s *Store) GrantRuntime(ctx context.Context, role string) error {
 		UNION SELECT intersect_entity_name FROM public.catalog_many_to_many_relationships WHERE allow_record_navigation
 		ORDER BY 1`)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	for _, name := range names {
 		if !recordIdentifier.MatchString(name) {
-			return errors.New("invalid registered runtime relation")
+			return nil, nil, errors.New("invalid registered runtime relation")
 		}
 		relations = append(relations, runtimeRelation{"record_data", name, true})
 	}
@@ -102,9 +113,22 @@ func (s *Store) GrantRuntime(ctx context.Context, role string) error {
 		err = tx.QueryRow(ctx, `SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 			WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'`, r.schema, r.name).Scan(&relOID)
 		if err != nil {
-			return fmt.Errorf("invalid physical runtime relation: %w", err)
+			return nil, nil, fmt.Errorf("invalid physical runtime relation: %w", err)
 		}
 		allowed[relOID] = r
+	}
+
+	return relations, allowed, nil
+}
+
+func grantRuntimeInTx(ctx context.Context, tx pgx.Tx, role string) error {
+	oid, err := runtimeIdentity(ctx, tx, role, false)
+	if err != nil {
+		return err
+	}
+	relations, allowed, err := runtimeRelations(ctx, tx)
+	if err != nil {
+		return err
 	}
 
 	ident := pgx.Identifier{role}.Sanitize()
@@ -131,9 +155,14 @@ func (s *Store) GrantRuntime(ctx context.Context, role string) error {
 		}
 	}
 
+	return auditRuntimeACL(ctx, tx, oid, allowed)
+}
+
+func auditRuntimeACL(ctx context.Context, tx pgx.Tx, oid uint32, allowed map[uint32]runtimeRelation) error {
+
 	// Audit effective privileges, including inherited PUBLIC and column ACLs.
 	// Don't revoke potentially unrelated grants from an existing identity.
-	rows, err = tx.Query(ctx, `WITH user_tables AS MATERIALIZED (
+	rows, err := tx.Query(ctx, `WITH user_tables AS MATERIALIZED (
 		SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 		WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema')
 		AND n.nspname !~ '^pg_(toast|temp)(_|$)'
@@ -149,6 +178,7 @@ func (s *Store) GrantRuntime(ctx context.Context, role string) error {
 		return err
 	}
 	defer rows.Close()
+	var safe bool
 	for rows.Next() {
 		var relOID uint32
 		var read, allRead, allWrite, write, excess bool
@@ -177,6 +207,15 @@ func (s *Store) GrantRuntime(ctx context.Context, role string) error {
 	if !safe {
 		return errors.New("runtime login has unexpected sequence or server configuration privileges")
 	}
+	err = tx.QueryRow(ctx, `SELECT has_schema_privilege($1::oid,'public','USAGE')
+		AND has_schema_privilege($1::oid,'record_data','USAGE') AND has_schema_privilege($1::oid,'ldv_internal','USAGE')
+		AND has_database_privilege($1::oid,current_database(),'CONNECT')`, oid).Scan(&safe)
+	if err != nil {
+		return err
+	}
+	if !safe {
+		return errors.New("runtime login lacks schema usage or connect grants")
+	}
 	// Reject preexisting definer calls beyond the two explicitly audited
 	// helpers. They could otherwise bypass the table-level ACL checks.
 	err = tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
@@ -189,7 +228,47 @@ func (s *Store) GrantRuntime(ctx context.Context, role string) error {
 		return err
 	}
 	if !safe {
-		return errors.New("runtime login can execute an unexpected security-definer function")
+		return errors.New("runtime login has missing or unexpected security-definer function privileges")
+	}
+	return nil
+}
+
+// ValidateRuntime refuses privileged or improperly provisioned credentials.
+// It performs no grants or other writes. Serving must use a separate login.
+func (s *Store) ValidateRuntime(ctx context.Context) error {
+	return validateRuntimeSession(ctx, s.pool)
+}
+
+type runtimeSession interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}
+
+func validateRuntimeSession(ctx context.Context, sessionDB runtimeSession) error {
+	tx, err := sessionDB.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SET LOCAL search_path=pg_catalog,public,pg_temp`); err != nil {
+		return err
+	}
+	var role, session string
+	if err = tx.QueryRow(ctx, `SELECT current_user,session_user`).Scan(&role, &session); err != nil {
+		return err
+	}
+	if role != session {
+		return errors.New("runtime must connect directly as the dedicated login")
+	}
+	oid, err := runtimeIdentity(ctx, tx, role, true)
+	if err != nil {
+		return err
+	}
+	_, allowed, err := runtimeRelations(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err = auditRuntimeACL(ctx, tx, oid, allowed); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

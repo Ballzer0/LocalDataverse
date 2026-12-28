@@ -31,10 +31,22 @@ services:
       db:
         condition: service_healthy
 
+  provision-runtime:
+    <<: *app
+    command: ["setup-local-runtime"]
+    environment:
+      DATABASE_URL: postgres://localdataverse:localdev-only@db:5432/localdataverse?sslmode=disable
+      LOCALDATAVERSE_RUNTIME_PASSWORD: "${LOCALDATAVERSE_RUNTIME_PASSWORD:-localruntime-only}"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
   api:
     <<: *app
     environment:
-      DATABASE_URL: postgres://localdataverse:localdev-only@db:5432/localdataverse?sslmode=disable
+      DATABASE_URL: "postgres://localdataverse_runtime:${LOCALDATAVERSE_RUNTIME_PASSWORD:-localruntime-only}@db:5432/localdataverse?sslmode=disable"
       HTTP_ADDR: "0.0.0.0:8080"
       LOCALDATAVERSE_CONTAINER_BIND: "1"
       ENTRA_TENANT_ID: "${ENTRA_TENANT_ID:-}"
@@ -45,7 +57,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      migrate:
+      provision-runtime:
         condition: service_completed_successfully
 
   test-db:
@@ -55,6 +67,7 @@ services:
       POSTGRES_USER: localtest
       POSTGRES_PASSWORD: localtest-only
       POSTGRES_DB: localtest
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
     tmpfs:
       - /var/lib/postgresql/data
 
@@ -65,6 +78,7 @@ services:
       target: test
     environment:
       LOCALDATAVERSE_STORE_TEST_DSN: postgres://localtest:localtest-only@test-db:5432/localtest?sslmode=disable
+      LOCALDATAVERSE_TEST_SCRAM: "1"
     depends_on:
       test-db:
         condition: service_healthy

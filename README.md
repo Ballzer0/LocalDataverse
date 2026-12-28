@@ -37,13 +37,13 @@ The test container runs `go vet` and the full race-enabled Go suite, including P
 
    ```sh
    docker compose up --build -d
-   docker compose logs api migrate
-   docker compose run --rm api bootstrap-admin YOUR_ENTRA_USER_OBJECT_GUID
+   docker compose logs api migrate provision-runtime
+   docker compose run --rm migrate bootstrap-admin YOUR_ENTRA_USER_OBJECT_GUID
    ```
 
-Compose waits for PostgreSQL and applies migrations before starting the API. The API is published on `127.0.0.1:8080` by default; PostgreSQL isn't published to the host. Use a delegated access token for requests. The built-in database password is for local development only. Do not deploy this Compose configuration as a public or production service.
+Compose waits for PostgreSQL, applies migrations, then runs the one-shot operator provisioning service before starting the API. Provisioning creates the dedicated localdataverse_runtime login if missing, removes PUBLIC database CREATE/TEMPORARY and public-schema CREATE rights in this dedicated development database, and grants and verifies the restricted login. It also runs against existing volumes; no initializer-only script or volume reset is needed. The API receives only the separate runtime database URL and rejects an operator or incorrectly provisioned login before authentication/server startup. The API is published on `127.0.0.1:8080` by default; PostgreSQL isn't published to the host. Use a delegated access token for requests. The built-in database passwords are for isolated local development only. Set a unique LOCALDATAVERSE_RUNTIME_PASSWORD (16–128 URL-safe letters, digits, underscores or hyphens) before initial setup. Existing runtime passwords are not silently rotated; if changed, provisioning fails until the operator explicitly updates the login password. Do not deploy this Compose configuration as a public or production service.
 
-Check `docker compose logs migrate` for the connection and inspection phases, current and target migration versions, elapsed time, and the final `complete` or `no-change` status. Failed migration runs exit nonzero, so Compose will not start a new API container through that failed dependency. The logs omit connection strings and raw SQL/driver errors. If a database is dirty, stop and inspect a backup and the failed migration before deciding how to recover; the command does not force a version, undo changes, or restart the migration automatically.
+Check `docker compose logs migrate` for the connection and inspection phases, current and target migration versions, elapsed time, and the final `complete` or `no-change` status. Failed migration or runtime provisioning runs exit nonzero, so Compose will not start a new API container through that failed dependency. Stop the API before migrations or credential changes; a failed dependency does not stop an already-running old container. The logs omit connection strings and raw SQL/driver errors. If a database is dirty, stop and inspect a backup and the failed migration before deciding how to recover; the command does not force a version, undo changes, or restart the migration automatically.
 
 Run `docker compose down` to stop the stack and keep your data. After pulling an update, stop the API with `docker compose stop api`, then run `docker compose up --build -d` to rebuild, migrate and start it. Do not change physical column types while the API is serving requests; PostgreSQL prepared statements can retain the previous result type. To discard your local database, use `docker compose down -v` (this deletes the data).
 
@@ -60,7 +60,7 @@ Requirements: Go 1.24.11 or later, PostgreSQL 17 (tested), and a single-tenant E
    go run ./cmd/localdataverse bootstrap-admin YOUR_ENTRA_USER_OBJECT_GUID
    ```
 
-3. Set `ENTRA_TENANT_ID` to your tenant GUID, `ENTRA_AUDIENCE` to the API app's client GUID (the v2 access-token audience), and `ENTRA_SCOPE` to the bare scope name. Start with `go run ./cmd/localdataverse serve`. The server binds to loopback on port 8080 by default. It does not enable anonymous access or include an insecure development token. If you need remote access, put an appropriately configured HTTPS reverse proxy in front; don't make PostgreSQL accessible to API callers.
+3. Set up the separate runtime login as described below and change DATABASE_URL to its restricted credential. Set `ENTRA_TENANT_ID` to your tenant GUID, `ENTRA_AUDIENCE` to the API app's client GUID (the v2 access-token audience), and `ENTRA_SCOPE` to the bare scope name. Start with `go run ./cmd/localdataverse serve`. The server binds to loopback on port 8080 by default. It does not enable anonymous access or include an insecure development token. If you need remote access, put an appropriately configured HTTPS reverse proxy in front; don't make PostgreSQL accessible to API callers.
 
    ```sh
    curl -H "Authorization: Bearer $ACCESS_TOKEN" \
@@ -69,7 +69,7 @@ Requirements: Go 1.24.11 or later, PostgreSQL 17 (tested), and a single-tenant E
 
 ## Opt-in dedicated runtime database login (manual local setup)
 
-The default Compose stack still uses the migration-owner login for development. For a manually managed **dedicated local database**, after migrating and stopping the API, create a separate login as the database operator, for example in `psql`:
+For a manually managed **dedicated local database** outside the automatic Compose provisioning workflow, after migrating and stopping the API, create a separate login as the database operator, for example in `psql`:
 
 ```sql
 CREATE ROLE localdataverse_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
@@ -109,7 +109,7 @@ See [migration readiness and conformance gates](COMPATIBILITY.md) for the path f
 
 | Area | Implemented | Not implemented |
 | --- | --- | --- |
-| Database privilege separation | Migration 45 introduces private, migration-owned choice and principal row-lock helpers with no default PUBLIC execution; restricted effective-role tests verify record mutations without catalog or policy UPDATE privileges. Operator grant-runtime command provisions an existing dedicated login and audits effective table/column and DDL privileges; tested via a separate PostgreSQL login. | Automatic Compose credential split and startup enforcement, full database permission audit and live Compose verification. |
+| Database privilege separation | Migration 45 introduces private, migration-owned choice and principal row-lock helpers with no default PUBLIC execution; restricted effective-role tests verify record mutations without catalog or policy UPDATE privileges. Operator grant-runtime command provisions an existing dedicated login and audits effective table/column and DDL privileges; tested via a separate PostgreSQL login. Compose separates migration/provisioning and API credentials; setup is repeatable against existing volumes and serve validates the restricted session before starting. | Full database permission audit and live Compose verification. |
 | Identity | Single-tenant Entra v2 delegated bearer tokens; signed group IDs; provisioned active local users | App-only auth, Microsoft Graph group-overage resolution, multi-tenancy |
 | Roles | Cumulative direct and group assignments; 8 operation names; basic, BU, descendant-BU and organization privilege depths; team inheritance and record shares in policy | Full hierarchy, access-team, miscellaneous/privacy behavior, field sharing, and Dataverse administration APIs |
 | Record and field access | User-owned Accounts data, record-scope enforcement on CRUD, separate secured-column create/read/write grants, and local System Administrator bypass of those permissions | General custom-table metadata, team-owner creation over HTTP, assignment/sharing actions, relationship operations |

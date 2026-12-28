@@ -39,8 +39,8 @@ func run() error {
 	if len(args) == 0 {
 		args = []string{"serve"}
 	}
-	if !((len(args) == 1 && (args[0] == "serve" || args[0] == "migrate")) || (len(args) == 2 && (args[0] == "bootstrap-admin" || args[0] == "grant-runtime"))) {
-		return errors.New("usage: localdataverse [serve | migrate | bootstrap-admin ENTRA_OBJECT_GUID | grant-runtime POSTGRES_LOGIN]")
+	if !((len(args) == 1 && (args[0] == "serve" || args[0] == "migrate" || args[0] == "setup-local-runtime")) || (len(args) == 2 && (args[0] == "bootstrap-admin" || args[0] == "grant-runtime"))) {
+		return errors.New("usage: localdataverse [serve | migrate | bootstrap-admin ENTRA_OBJECT_GUID | grant-runtime POSTGRES_LOGIN | setup-local-runtime]")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -49,9 +49,18 @@ func run() error {
 	if args[0] == "migrate" {
 		return runMigration(start, os.Getenv("DATABASE_URL"))
 	}
-	db, e := store.Open(start, os.Getenv("DATABASE_URL"))
-	if e != nil {
-		return errors.New("cannot open PostgreSQL; verify DATABASE_URL and connectivity")
+	var db *store.Store
+	var e error
+	if args[0] == "serve" {
+		db, e = store.OpenRuntime(start, os.Getenv("DATABASE_URL"))
+		if e != nil {
+			return e
+		}
+	} else {
+		db, e = store.Open(start, os.Getenv("DATABASE_URL"))
+		if e != nil {
+			return errors.New("cannot open PostgreSQL; verify DATABASE_URL and connectivity")
+		}
 	}
 	defer db.Close()
 	switch args[0] {
@@ -59,6 +68,12 @@ func run() error {
 		return db.BootstrapAdmin(start, args[1])
 	case "grant-runtime":
 		return db.GrantRuntime(start, args[1])
+	case "setup-local-runtime":
+		if e = db.SetupLocalRuntime(start, os.Getenv("LOCALDATAVERSE_RUNTIME_PASSWORD")); e != nil {
+			return e
+		}
+		log.Print("local runtime provisioning complete")
+		return nil
 	}
 	auth, e := identity.NewEntra(start, os.Getenv("ENTRA_TENANT_ID"), os.Getenv("ENTRA_AUDIENCE"), os.Getenv("ENTRA_SCOPE"))
 	if e != nil {
