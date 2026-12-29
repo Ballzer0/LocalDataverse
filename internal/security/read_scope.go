@@ -1,31 +1,41 @@
 package security
 
-// ReadScope is the union of independent, applicable Read grants. SQL callers
+// RowScope is the union of independent, applicable operation grants. SQL callers
 // can use it to restrict rows before counts, ordering and pagination. An
 // owner-team-only grant must never lend its scope to another team or record
 // owned by the caller. Shared permits matching operation-specific sharing
 // facts, but never by itself supplies a table privilege.
-type ReadScope struct {
+type RowScope struct {
 	Granted, Global, Own, Shared      bool
 	LocalUnits, DeepUnits, OwnerTeams []string
 }
 
-func ScopeForRead(p Principal, entity string) ReadScope {
-	var s ReadScope
+func ScopeForRead(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "read")
+}
+
+// Delete has no share facts yet. A read share must never become a delete
+// grant, even when the caller separately holds table-level Delete.
+func ScopeForDelete(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "delete")
+}
+
+func scopeForOperation(p Principal, entity, operation string) RowScope {
+	var s RowScope
 	if p.ID == "" || entity == "" {
 		return s
 	}
 	if p.Admin {
-		return ReadScope{Granted: true, Global: true}
+		return RowScope{Granted: true, Global: true}
 	}
 	local, deep, teams := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, g := range p.Grants {
-		if !applies(p, g, entity, "read") {
+		if !applies(p, g, entity, operation) {
 			continue
 		}
 		s.Granted = true
 		if g.Depth == "global" {
-			return ReadScope{Granted: true, Global: true}
+			return RowScope{Granted: true, Global: true}
 		}
 		if g.Depth == "local" && !local[g.BusinessUnit] {
 			s.LocalUnits = append(s.LocalUnits, g.BusinessUnit)
@@ -37,7 +47,7 @@ func ScopeForRead(p Principal, entity string) ReadScope {
 		}
 		if g.Team == "" || g.DirectBasic {
 			s.Own = true
-			s.Shared = true
+			s.Shared = operation == "read"
 		}
 		for _, team := range p.Teams {
 			if team != "" && (g.Team == "" || g.Team == team) && !teams[team] {

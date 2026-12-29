@@ -323,6 +323,61 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 	exec(`DELETE FROM record_data.runtime_lifecycle_parent WHERE id=$1`, lifecycleRowID)
 	assertCount(0, 0)
 	assertReadable(false, "")
+	// An opted-in API deletion works under the dedicated runtime login;
+	// the trigger removes its share/registry with no direct catalog DML.
+	if _, err = runtime.pool.Exec(ctx, `INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) VALUES($1,'api-delete',$2,$3)`, lifecycleRowID, owner, bu); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, lifecycleRowID, lifecycleReaderID, generation())
+	exec(`UPDATE catalog_record_routes SET allow_owned_delete=true WHERE table_id=$1`, lifecycleTableID)
+	if err := runtime.DeleteCustomRecord(ctx, p, lifecycleSet, lifecycleRowID, nil); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("read share authorized delete %v", err)
+	}
+	if err := runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 0)
+	assertReadable(false, "")
+	// Ownership changes contend with the scoped DELETE statement. An
+	// old snapshot must not delete the row after reassignment commits.
+	exec(`INSERT INTO role_grants VALUES($1,$2,'delete','basic')`, lifecycleRole, lifecycleSet)
+	defer exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='delete'`, lifecycleRole, lifecycleSet)
+	p, err = runtime.Principal(ctx, lifecycleReaderID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtime.pool.Exec(ctx, `INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) VALUES($1,'reassigned',$2,$3)`, lifecycleRowID, lifecycleReaderID, bu); err != nil {
+		t.Fatal(err)
+	}
+	ownerTx, err := operator.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ownerTx.Rollback(ctx)
+	if _, err = ownerTx.Exec(ctx, `UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1 WHERE id=$2`, owner, lifecycleRowID); err != nil {
+		t.Fatal(err)
+	}
+	raceCtx, cancelRace := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRace()
+	mutationDone := make(chan error, 1)
+	go func() { mutationDone <- runtime.DeleteCustomRecord(raceCtx, p, lifecycleSet, lifecycleRowID, nil) }()
+	waitLock(t, raceCtx, operator, mutationDone)
+	if err = ownerTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-mutationDone; err == nil {
+		t.Fatal("stale ownership allowed deletion")
+	}
+	assertCount(0, 1)
+	assertReadable(false, "")
+	if err = runtime.DeleteCustomRecord(ctx, p, lifecycleSet, lifecycleRowID, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("reassigned delete %v", err)
+	}
+	if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 0)
+	exec(`UPDATE catalog_record_routes SET allow_owned_delete=false WHERE table_id=$1`, lifecycleTableID)
 }
 
 // Await a real PostgreSQL lock rather than timing a sleep as proof of

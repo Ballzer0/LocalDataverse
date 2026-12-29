@@ -129,4 +129,5 @@ func testOwnedLifecycleReads(t *testing.T, ctx context.Context, db *pgxpool.Pool
 		t.Fatal("stale-generation share inserted")
 	}
 	get(row, "reader", 404)
+	testOwnedDelete(t, ctx, db, request, base, f)
 }

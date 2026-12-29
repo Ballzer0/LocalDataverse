@@ -340,16 +340,16 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 	return loadCustomRouteMode(ctx, tx, p, entitySet, op, false)
 }
 
-// Only audited record, structural property and explicitly opted-in navigation reads
-// may opt into owned scopes. Each relationship direction checks its own
-// explicit gate; mutation paths use the organization-owned loader.
+// Only audited reads and the explicitly opted-in GUID delete path may
+// request owned scope. Other mutation paths use the organization-owned
+// loader and cannot inherit the new delete opt-in.
 func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string, allowOwnedDirect bool) (customRoute, error) {
 	var route customRoute
 	var ownership string
-	var allowDelete, allowUpdate, allowCreate bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle
+	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete bool
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle)
+		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -358,7 +358,8 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	}
 	enabled := op == "read" || (op == "delete" && allowDelete) || (op == "write" && allowUpdate) || (op == "create" && allowCreate)
 	if route.ownedRead {
-		if ownership != "UserOwned" || !allowOwnedDirect || op != "read" || allowDelete || allowUpdate || allowCreate || route.versioned {
+		ownedEnabled := op == "read" || (op == "delete" && allowOwnedDelete && route.ownedLifecycle)
+		if ownership != "UserOwned" || !allowOwnedDirect || !ownedEnabled || allowDelete || allowUpdate || allowCreate || route.versioned {
 			return customRoute{}, records.ErrNotFound
 		}
 		if !security.HasPrivilege(p, entitySet, op) {
@@ -382,6 +383,14 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 		}
 		if !valid {
 			return customRoute{}, fmt.Errorf("user-owned custom route lacks valid private ownership or lifecycle configuration")
+		}
+		if op == "delete" {
+			if err = tx.QueryRow(ctx, "SELECT "+ownedDeleteConfigurationSQL("$1"), route.relation).Scan(&valid); err != nil {
+				return customRoute{}, err
+			}
+			if !valid {
+				return customRoute{}, fmt.Errorf("owned delete configuration could affect records outside the authorized row")
+			}
 		}
 	}
 	if route.versioned {
@@ -461,11 +470,23 @@ func deleteCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	if id == "" && alternate == nil {
 		return records.ErrNotFound
 	}
-	route, err := loadCustomRoute(ctx, tx, p, entitySet, "delete")
+	route, err := loadCustomRouteMode(ctx, tx, p, entitySet, "delete", true)
 	if err != nil {
 		return err
 	}
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
+		return err
+	}
+	if route.ownedRead {
+		if alternate != nil {
+			return records.ErrInvalidAlternateKey
+		}
+		if version != nil {
+			return records.ErrVersionUnsupported
+		}
+		return deleteOwnedRecord(ctx, tx, p, route, entitySet, id)
+	}
+	if err := validateDeleteEffectsOnOwnedRoutes(ctx, tx, "record_data", route.relation); err != nil {
 		return err
 	}
 	if alternate != nil {
@@ -582,13 +603,18 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `SELECT t.entity_set_name,t.logical_name,t.primary_id,r.allow_delete,r.allow_update,r.allow_create,
-		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
-        COALESCE((r.allow_create AND a.allow_custom_create) OR (r.allow_update AND a.allow_custom_update),false)
+	rows, err := tx.Query(ctx, deleteEffectCTEs+`, read_routes AS MATERIALIZED (
+		SELECT r.*,(r.allow_delete AND `+safeDeleteRootSQL("'record_data'", "r.relation_name")+`) OR
+		(r.allow_owned_delete AND `+ownedDeleteConfigurationSQL("r.relation_name")+`) AS readable_delete
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		LEFT JOIN catalog_attributes a ON a.table_id=t.id
 		WHERE (t.ownership='OrganizationOwned' AND NOT r.allow_owned_read)
 			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`)
+	)
+	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.allow_update,r.allow_create,
+		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
+        COALESCE((r.allow_create AND a.allow_custom_create) OR (r.allow_update AND a.allow_custom_update),false)
+		FROM read_routes r JOIN catalog_tables t ON t.id=r.table_id
+		LEFT JOIN catalog_attributes a ON a.table_id=t.id
 		ORDER BY t.entity_set_name COLLATE "C",a.logical_name COLLATE "C"`)
 	if err != nil {
 		return nil, err

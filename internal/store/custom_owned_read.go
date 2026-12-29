@@ -48,11 +48,18 @@ func ownedLifecycleTriggersSQL(relationOID string) string {
 // administrator. The signed group ID supplies team membership; the explicit
 // stored owning BU can differ from the owner's home unit.
 func ownedReadPredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
+	return ownedRowPredicate(p, route, security.ScopeForRead(p, entity), args)
+}
+
+func ownedDeletePredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
+	return ownedRowPredicate(p, route, security.ScopeForDelete(p, entity), args)
+}
+
+func ownedRowPredicate(p security.Principal, route customRoute, scope security.RowScope, args *[]any) string {
 	const owner = customRecordSource + `._ldv_owner_id`
 	const team = customRecordSource + `._ldv_owner_team`
 	const bu = customRecordSource + `._ldv_business_unit`
 	valid := "((" + owner + " IS NULL) <> (" + team + " IS NULL)) AND EXISTS(SELECT 1 FROM public.business_units b WHERE b.id=" + bu + ") AND (" + owner + " IS NULL OR EXISTS(SELECT 1 FROM public.principals u WHERE u.id=" + owner + "))"
-	scope := security.ScopeForRead(p, entity)
 	if !scope.Granted {
 		return "FALSE"
 	}

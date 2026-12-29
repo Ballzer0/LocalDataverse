@@ -254,6 +254,9 @@ func (s *Store) DeleteAccount(ctx context.Context, p security.Principal, id stri
 	if _, e = fetch(ctx, tx, p, id, "delete", true); e != nil {
 		return e
 	}
+	if e = validateDeleteEffectsOnOwnedRoutes(ctx, tx, "public", "accounts"); e != nil {
+		return e
+	}
 	if _, e = tx.Exec(ctx, `DELETE FROM accounts WHERE id=$1::uuid`, id); e != nil {
 		return e
 	}

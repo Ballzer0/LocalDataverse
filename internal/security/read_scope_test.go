@@ -7,7 +7,7 @@ import (
 
 // Can is the existing per-record policy oracle; the new set-oriented scope
 // must agree on every record before compiling it to SQL.
-func TestReadScopeMatchesPerRecordPolicy(t *testing.T) {
+func TestRowScopesMatchPerRecordPolicy(t *testing.T) {
 	var grants []Grant
 	for _, depth := range []string{"basic", "local", "deep", "global", "invalid"} {
 		for _, team := range []string{"", "a", "b", "nonmember"} {
@@ -32,7 +32,7 @@ func TestReadScopeMatchesPerRecordPolicy(t *testing.T) {
 			}
 		}
 	}
-	allowed := func(p Principal, s ReadScope, r Record) bool {
+	allowed := func(p Principal, s RowScope, r Record) bool {
 		if !s.Granted {
 			return false
 		}
@@ -54,19 +54,30 @@ func TestReadScopeMatchesPerRecordPolicy(t *testing.T) {
 	}
 	matrix := func(p Principal) {
 		t.Helper()
-		s := ScopeForRead(p, "rows")
-		if s.Granted != HasPrivilege(p, "rows", "read") {
-			t.Fatalf("grant mismatch: %+v", p)
-		}
-		for _, r := range records {
-			if allowed(p, s, r) != Can(p, "rows", "read", r) {
-				t.Fatalf("scope mismatch p=%+v r=%+v scope=%+v", p, r, s)
+		for _, operation := range []string{"read", "delete"} {
+			s := ScopeForRead(p, "rows")
+			if operation == "delete" {
+				s = ScopeForDelete(p, "rows")
+			}
+			if s.Granted != HasPrivilege(p, "rows", operation) {
+				t.Fatalf("grant mismatch: %+v", p)
+			}
+			for _, r := range records {
+				if operation == "delete" {
+					r.Shared = false
+				}
+				if allowed(p, s, r) != Can(p, "rows", operation, r) {
+					t.Fatalf("scope mismatch p=%+v r=%+v scope=%+v", p, r, s)
+				}
 			}
 		}
 	}
 	for i, g := range grants {
 		matrix(Principal{ID: "u", Teams: []string{"a", "b"}, Grants: []Grant{g, {Entity: "other", Operation: "read", Depth: "global"}, {Entity: "rows", Operation: "write", Depth: "global"}}})
 		matrix(Principal{ID: "u", Teams: []string{"a"}, Grants: []Grant{g, grants[(i+17)%len(grants)]}})
+		d := g
+		d.Operation = "delete"
+		matrix(Principal{ID: "u", Teams: []string{"a", "b"}, Grants: []Grant{g, d, {Entity: "rows", Operation: "read", Depth: "global"}}})
 	}
 	matrix(Principal{ID: "u", Admin: true})
 	matrix(Principal{Admin: true})
