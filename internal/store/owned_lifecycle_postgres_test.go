@@ -421,7 +421,59 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 		t.Fatal(err)
 	}
 	assertCount(0, 0)
-	exec(`UPDATE catalog_record_routes SET allow_owned_delete=false WHERE table_id=$1`, lifecycleTableID)
+	// A scoped scalar write uses the real restricted service login and
+	// must recompute Write scope on a serialization retry, not trust
+	// ownership from an earlier snapshot.
+	exec(`UPDATE catalog_record_routes SET allow_owned_update=true WHERE table_id=$1`, lifecycleTableID)
+	exec(`UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='title'`, lifecycleTableID)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'write','basic')`, lifecycleRole, lifecycleSet)
+	defer exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='write'`, lifecycleRole, lifecycleSet)
+	p, err = runtime.Principal(ctx, lifecycleReaderID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) VALUES($1,'write-race',$2,$3)`, lifecycleRowID, lifecycleReaderID, bu)
+	writeGeneration := generation()
+	change := records.RecordUpdate{Fields: map[string]records.Scalar{"title": records.TextValue("write-ok")}}
+	if err = runtime.UpdateCustomRecord(ctx, p, lifecycleSet, lifecycleRowID, change, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertReadable(true, "write-ok")
+	updateOwner, err := operator.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updateOwner.Rollback(ctx)
+	if _, err = updateOwner.Exec(ctx, `UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1 WHERE id=$2`, owner, lifecycleRowID); err != nil {
+		t.Fatal(err)
+	}
+	updateCtx, cancelUpdate := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelUpdate()
+	updateDone := make(chan error, 1)
+	change = records.RecordUpdate{Fields: map[string]records.Scalar{"title": records.TextValue("must-not-change")}}
+	go func() {
+		updateDone <- runtime.UpdateCustomRecord(updateCtx, p, lifecycleSet, lifecycleRowID, change, nil)
+	}()
+	waitLock(t, updateCtx, operator, updateDone)
+	if err = updateOwner.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-updateDone; !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("owned write after reassignment: %v", err)
+	}
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, lifecycleRowID, lifecycleReaderID, generation())
+	assertReadable(true, "write-ok")
+	if err = runtime.UpdateCustomRecord(ctx, p, lifecycleSet, lifecycleRowID, change, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("read share authorized write: %v", err)
+	}
+	if generation() != writeGeneration {
+		t.Fatal("write changed incarnation")
+	}
+	if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 0)
+	exec(`UPDATE catalog_record_routes SET allow_owned_update=false,allow_owned_delete=false WHERE table_id=$1`, lifecycleTableID)
 }
 
 // Await a real PostgreSQL lock rather than timing a sleep as proof of

@@ -20,6 +20,11 @@ func ScopeForDelete(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "delete")
 }
 
+// Write shares are not modeled yet. Read shares cannot authorize changes.
+func ScopeForWrite(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "write")
+}
+
 func scopeForOperation(p Principal, entity, operation string) RowScope {
 	var s RowScope
 	if p.ID == "" || entity == "" {

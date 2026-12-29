@@ -67,12 +67,15 @@ func updateCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	if (alternate == nil && !validCustomGUID(id)) || len(changes.References) > records.MaxReferenceChanges || len(changes.Fields)+len(changes.References) == 0 {
 		return "", records.ErrInvalidUpdate
 	}
-	route, err := loadCustomRoute(ctx, tx, p, entitySet, "write")
+	route, err := loadCustomRouteMode(ctx, tx, p, entitySet, "write", true)
 	if err != nil {
 		return "", err
 	}
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
+	}
+	if route.ownedRead {
+		return updateOwnedScalarRecord(ctx, tx, p, route, entitySet, id, alternate, changes, version)
 	}
 	if changes.StructuralOnly {
 		if len(changes.Fields) != 1 || len(changes.References) != 0 {
@@ -175,17 +178,21 @@ func lockReferenceFields(ctx context.Context, tx pgx.Tx, references []preparedRe
 	return fields, nil
 }
 
-func updateCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, id string, fields []customWriteField) error {
-	args := []any{id}
+func customFieldAssignments(args *[]any, fields []customWriteField) string {
 	assignments := make([]string, 0, len(fields))
 	for _, f := range fields {
-		args = append(args, f.parameter())
-		assignments = append(assignments, f.column+fmt.Sprintf("=$%d", len(args))+f.cast)
+		*args = append(*args, f.parameter())
+		assignments = append(assignments, f.column+fmt.Sprintf("=$%d", len(*args))+f.cast)
 	}
+	return strings.Join(assignments, ",")
+}
 
+func updateCustomFields(ctx context.Context, tx pgx.Tx, route customRoute, id string, fields []customWriteField) error {
+	args := []any{id}
+	assignments := customFieldAssignments(&args, fields)
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	column := pgx.Identifier{route.primary}.Sanitize()
-	tag, err := tx.Exec(ctx, "UPDATE "+relation+" SET "+strings.Join(assignments, ",")+" WHERE "+column+"=$1::uuid", args...)
+	tag, err := tx.Exec(ctx, "UPDATE "+relation+" SET "+assignments+" WHERE "+column+"=$1::uuid", args...)
 	if err != nil {
 		return customCreateError(err)
 	}
@@ -262,7 +269,8 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
             WHERE c.table_schema='record_data' AND c.table_name=r.relation_name AND c.column_name=a.logical_name
         ) END,CASE WHEN a.allow_multiselect_read THEN `+multiSelectReadValidSQL+` ELSE `+scalarPhysicalColumnSQL+` END, `+choiceDefinitionSQL+`::text
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
- AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))`, route.tableID, fields, op)
+ AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))
+ AND (NOT $4::boolean OR `+ownedScalarWriteValidSQL("$5")+`)`, route.tableID, fields, op, route.ownedRead, route.relation)
 	if err != nil {
 		return nil, err
 	}

@@ -52,6 +52,10 @@ func ownedDeletePredicate(p security.Principal, entity string, route customRoute
 	return ownedRowPredicate(p, route, security.ScopeForDelete(p, entity), args)
 }
 
+func ownedWritePredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
+	return ownedRowPredicate(p, route, security.ScopeForWrite(p, entity), args)
+}
+
 func ownedRowPredicate(p security.Principal, route customRoute, scope security.RowScope, args *[]any) string {
 	const owner = customRecordSource + `._ldv_owner_id`
 	const team = customRecordSource + `._ldv_owner_team`
