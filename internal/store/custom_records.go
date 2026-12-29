@@ -57,7 +57,7 @@ func validCustomPage(request records.PageRequest) bool {
 type relatedConstraint struct {
 	column, parentID                   string
 	bridge, bridgeSource, bridgeTarget string
-	ownedScope                         bool // only an explicitly authorized scoped ordinary collection
+	ownedScope                         bool // only an explicitly authorized scoped collection
 }
 
 func (c relatedConstraint) predicate(primary string, param int) string {
@@ -143,7 +143,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	if id != "" && alternate != nil {
 		return records.RecordPage{}, records.ErrInvalidAlternateKey
 	}
-	if related != nil && (id != "" || alternate != nil || (route.ownedRead && !related.ownedScope) || (related.ownedScope && related.bridge != "")) {
+	if related != nil && (id != "" || alternate != nil || (route.ownedRead && !related.ownedScope)) {
 		return records.RecordPage{}, records.ErrNotFound
 	}
 	relation, primary := route.relation, route.primary
@@ -339,7 +339,7 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 	return loadCustomRouteMode(ctx, tx, p, entitySet, op, false)
 }
 
-// Only audited record, structural property and ordinary navigation reads
+// Only audited record, structural property and explicitly opted-in navigation reads
 // may opt into owned scopes. Each relationship direction checks its own
 // explicit gate; mutation paths use the organization-owned loader.
 func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string, allowOwnedDirect bool) (customRoute, error) {

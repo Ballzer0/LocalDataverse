@@ -39,12 +39,12 @@ const lookupMappings = `WITH ordinary AS (
 		FROM ordinary WHERE allow_reverse_navigation
 	UNION ALL
 	SELECT entity1_table_id,entity2_table_id,'',false,entity1_navigation,true,false,false,allow_reference_write,'',true,
-		intersect_entity_name,entity1_intersect_attribute,entity2_intersect_attribute,false
+		intersect_entity_name,entity1_intersect_attribute,entity2_intersect_attribute,allow_owned_read
 		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
 		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
 	UNION ALL
 	SELECT entity2_table_id,entity1_table_id,'',false,entity2_navigation,true,false,false,allow_reference_write,'',true,
-		intersect_entity_name,entity2_intersect_attribute,entity1_intersect_attribute,false
+		intersect_entity_name,entity2_intersect_attribute,entity1_intersect_attribute,allow_owned_read
 		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
 		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
 ), candidates AS (
@@ -89,9 +89,14 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 		JOIN catalog_record_routes tr ON tr.table_id=t.id
 		WHERE c.matches=1 AND (
 			(s.ownership='OrganizationOwned' AND t.ownership='OrganizationOwned') OR
-			(c.owned_navigation AND NOT c.many AND (
-				(NOT c.reverse AND `+referenceForeignKeySQL("sr.relation_name", "c.logical_name", "tr.relation_name", "t.primary_id")+`) OR
-				(c.reverse AND `+referenceForeignKeySQL("tr.relation_name", "c.logical_name", "sr.relation_name", "s.primary_id")+`)
+			(c.owned_navigation AND (
+				(c.many AND c.bridge<>sr.relation_name AND c.bridge<>tr.relation_name AND
+					`+referenceForeignKeySQL("c.bridge", "c.bridge_source", "sr.relation_name", "s.primary_id")+` AND
+					`+referenceForeignKeySQL("c.bridge", "c.bridge_target", "tr.relation_name", "t.primary_id")+`) OR
+				(NOT c.many AND (
+					(NOT c.reverse AND `+referenceForeignKeySQL("sr.relation_name", "c.logical_name", "tr.relation_name", "t.primary_id")+`) OR
+					(c.reverse AND `+referenceForeignKeySQL("tr.relation_name", "c.logical_name", "sr.relation_name", "s.primary_id")+`)
+				))
 			))
 		) ORDER BY c.navigation COLLATE "C"`)
 	if err != nil {
@@ -277,9 +282,9 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 	if err != nil {
 		return out, err
 	}
-	// Each ordinary direction is independently opted in. Many-to-many
-	// traversal still requires both endpoints to be organization-owned.
-	allowOwnedNavigation := lookup.ownedNavigation && !lookup.many
+	// Ordinary directions have independent opt-ins; a private N:N
+	// bridge has one opt-in for its two collection directions.
+	allowOwnedNavigation := lookup.ownedNavigation
 	if source.ownedRead && !allowOwnedNavigation {
 		return out, records.ErrNotFound
 	}
@@ -314,14 +319,16 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 		if !allowOwnedNavigation {
 			return out, records.ErrNotFound
 		}
-		// In reverse navigation the FK belongs to the collection's
-		// child table, not the parent used to address the collection.
-		fkTarget := target
-		if lookup.reverse {
-			fkTarget = source
-		}
-		if err := validateReferenceForeignKey(ctx, tx, lookupOwner, lookup, fkTarget); err != nil {
-			return out, err
+		if !lookup.many {
+			// In reverse navigation the FK belongs to the collection's
+			// child table, not the parent used to address the collection.
+			fkTarget := target
+			if lookup.reverse {
+				fkTarget = source
+			}
+			if err := validateReferenceForeignKey(ctx, tx, lookupOwner, lookup, fkTarget); err != nil {
+				return out, err
+			}
 		}
 	}
 	if lookup.many {
