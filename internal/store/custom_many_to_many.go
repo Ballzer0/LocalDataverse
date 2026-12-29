@@ -104,6 +104,11 @@ func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Princi
 	relation := pgx.Identifier{"record_data", lookup.bridge}.Sanitize()
 	left, right := pgx.Identifier{lookup.bridgeSource}.Sanitize(), pgx.Identifier{lookup.bridgeTarget}.Sanitize()
 	if remove {
+		// The bridge already forbids incoming foreign keys. The shared
+		// guard additionally rejects inheritance paths to protected rows.
+		if err := validateRecordEffectsOnOwnedRoutes(ctx, tx, "record_data", lookup.bridge, true); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, "DELETE FROM "+relation+" WHERE "+left+"=$1::uuid AND "+right+"=$2::uuid", sourceID, targetID)
 		if err != nil {
 			return err

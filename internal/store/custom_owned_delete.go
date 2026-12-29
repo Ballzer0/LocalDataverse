@@ -25,53 +25,6 @@ func ownedDeleteConfigurationSQL(relation string) string {
 			AND (tg.tgtype & 8)<>0 AND tg.tgname<>'ldv_owned_identity_row'))`
 }
 
-// Do not let a deletion of another record bypass owned row authorization
-// through native FK actions, even through unregistered intermediates.
-// Follow delete and update effects conservatively: SET NULL/DEFAULT may
-// itself alter another referencing row through an ON UPDATE action.
-// Arbitrary migration-owned business triggers remain a trust boundary.
-// Work backwards from protected relations. Materialize the resulting
-// unsafe delete roots once in CSDL, rather than recursing per attribute.
-const deleteEffectCTEs = `WITH RECURSIVE effects(parent,child,on_delete,deletes_child) AS (
-		SELECT confrelid,conrelid,true,confdeltype='c' FROM pg_catalog.pg_constraint
-			WHERE contype='f' AND confdeltype IN ('c','n','d')
-		UNION SELECT confrelid,conrelid,false,false FROM pg_catalog.pg_constraint
-			WHERE contype='f' AND confupdtype IN ('c','n','d')
-		UNION SELECT inhparent,inhrelid,true,true FROM pg_catalog.pg_inherits
-		UNION SELECT inhparent,inhrelid,false,false FROM pg_catalog.pg_inherits
-	), protected(id,deletes) AS (
-		SELECT c.oid,v.deletes FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-		LEFT JOIN public.catalog_record_routes r ON n.nspname='record_data' AND r.relation_name=c.relname
-		LEFT JOIN public.catalog_tables t ON t.id=r.table_id
-		CROSS JOIN (VALUES(true),(false)) v(deletes)
-		WHERE (n.nspname='record_data' AND t.ownership='UserOwned')
-			OR (n.nspname='public' AND c.relname='accounts')
-		UNION SELECT e.parent,e.on_delete FROM effects e JOIN protected p
-			ON p.id=e.child AND p.deletes=e.deletes_child
-	), unsafe_delete_roots AS MATERIALIZED (
-		SELECT DISTINCT e.parent AS id FROM effects e JOIN protected p ON p.id=e.child
-		AND p.deletes=e.deletes_child WHERE e.on_delete
-	)`
-
-func safeDeleteRootSQL(schema, relation string) string {
-	return `NOT EXISTS(SELECT 1 FROM unsafe_delete_roots u
-		JOIN pg_catalog.pg_class c ON c.oid=u.id
-		JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-		WHERE n.nspname=` + schema + ` AND c.relname=` + relation + `)`
-}
-
-func validateDeleteEffectsOnOwnedRoutes(ctx context.Context, tx pgx.Tx, schema, relation string) error {
-	var safe bool
-	err := tx.QueryRow(ctx, deleteEffectCTEs+" SELECT "+safeDeleteRootSQL("$1", "$2"), schema, relation).Scan(&safe)
-	if err != nil {
-		return err
-	}
-	if !safe {
-		return fmt.Errorf("delete could mutate a user-owned record through a foreign key or inheritance")
-	}
-	return nil
-}
-
 // Exactly one native GUID or validated scalar alternate key and a Delete
 // row scope participate in one statement. Alternate addresses additionally
 // require independent key-field and row Read scope; a read share can only

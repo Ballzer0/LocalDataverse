@@ -393,6 +393,11 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 			}
 		}
 	}
+	if op == "write" {
+		if err := validateRecordEffectsOnOwnedRoutes(ctx, tx, "record_data", route.relation, false); err != nil {
+			return customRoute{}, err
+		}
+	}
 	if route.versioned {
 		if err := validateVersionedRoute(ctx, tx, route); err != nil {
 			return customRoute{}, err
@@ -483,7 +488,7 @@ func deleteCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		}
 		return deleteOwnedRecord(ctx, tx, p, route, entitySet, id, alternate)
 	}
-	if err := validateDeleteEffectsOnOwnedRoutes(ctx, tx, "record_data", route.relation); err != nil {
+	if err := validateRecordEffectsOnOwnedRoutes(ctx, tx, "record_data", route.relation, true); err != nil {
 		return err
 	}
 	if alternate != nil {
@@ -600,16 +605,17 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, deleteEffectCTEs+`, read_routes AS MATERIALIZED (
-		SELECT r.*,(r.allow_delete AND `+safeDeleteRootSQL("'record_data'", "r.relation_name")+`) OR
-		(r.allow_owned_delete AND `+ownedDeleteConfigurationSQL("r.relation_name")+`) AS readable_delete
+	rows, err := tx.Query(ctx, recordEffectCTEs+`, read_routes AS MATERIALIZED (
+		SELECT r.*,(r.allow_delete AND `+safeRecordEffectRootSQL("'record_data'", "r.relation_name", true)+`) OR
+		(r.allow_owned_delete AND `+ownedDeleteConfigurationSQL("r.relation_name")+`) AS readable_delete,
+		(r.allow_update AND `+safeRecordEffectRootSQL("'record_data'", "r.relation_name", false)+`) AS readable_update
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		WHERE (t.ownership='OrganizationOwned' AND NOT r.allow_owned_read)
 			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`)
 	)
-	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.allow_update,r.allow_create,
+	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.allow_create,
 		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
-        COALESCE((r.allow_create AND a.allow_custom_create) OR (r.allow_update AND a.allow_custom_update),false)
+        COALESCE((r.allow_create AND a.allow_custom_create) OR (r.readable_update AND a.allow_custom_update),false)
 		FROM read_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
 		ORDER BY t.entity_set_name COLLATE "C",a.logical_name COLLATE "C"`)

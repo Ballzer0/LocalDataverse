@@ -235,6 +235,9 @@ func (s *Store) PatchAccount(ctx context.Context, p security.Principal, id strin
 	if _, e = fetch(ctx, tx, p, id, "write", true); e != nil {
 		return e
 	}
+	if e = validateRecordEffectsOnOwnedRoutes(ctx, tx, "public", "accounts", false); e != nil {
+		return e
+	}
 	var nv *string
 	if secret != nil {
 		nv = *secret
@@ -254,7 +257,7 @@ func (s *Store) DeleteAccount(ctx context.Context, p security.Principal, id stri
 	if _, e = fetch(ctx, tx, p, id, "delete", true); e != nil {
 		return e
 	}
-	if e = validateDeleteEffectsOnOwnedRoutes(ctx, tx, "public", "accounts"); e != nil {
+	if e = validateRecordEffectsOnOwnedRoutes(ctx, tx, "public", "accounts", true); e != nil {
 		return e
 	}
 	if _, e = tx.Exec(ctx, `DELETE FROM accounts WHERE id=$1::uuid`, id); e != nil {
