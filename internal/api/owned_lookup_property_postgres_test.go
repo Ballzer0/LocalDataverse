@@ -132,7 +132,33 @@ func testOwnedLookupProperties(t *testing.T, ctx context.Context, db *pgxpool.Po
 	assertLookup(row, "reader", f.id(4), "", prefs) // source GUID, not target row
 	get(row+"/parent", "reader", 404)
 	get(missing+"/"+lookup, "reader", 404)
-	get(lookupAddress, "admin", 400)
+	assertLookup(lookupAddress, "reader", f.id(4), "", prefs)
+	get(lookupAddress+"/parent", "reader", 404)
+	get(lookupAddress+"?$expand=parent", "reader", 404)
+	if v := get(lookupAddress+"/"+lookup+"/$value", "reader", 200); v != f.id(4) {
+		t.Fatalf("lookup key raw %s", v)
+	}
+	if v := decode(get(source+"(title='own',"+lookup+"="+strings.ToUpper(f.id(4))+")?$select=title", "reader", 200)); v["id"] != f.id(1) || v["title"] != "own" {
+		t.Fatalf("reordered lookup key %v", v)
+	}
+	hiddenAddress := source + "(" + lookup + "=" + f.id(4) + ",title='local')"
+	get(hiddenAddress, "reader", 404)
+	get(hiddenAddress+"/title/$value", "reader", 404)
+	get(hiddenAddress+"?$expand=parent", "reader", 404)
+	get(source+"("+lookup+"="+f.id(4)+",title='missing')", "reader", 404)
+	get(source+"("+lookup+"='"+f.id(4)+"',title='own')", "admin", 400)
+	get(source+"(parent_lookup="+f.id(4)+",title='own')", "admin", 400)
+	get(source+"("+lookup+"="+f.id(4)+")", "admin", 400)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'read')`, f.childTable, f.id(2), readerID)
+	if v := decode(get(hiddenAddress+"?$select=title,private_note", "reader", 200)); v["id"] != f.id(2) || v["title"] != "local" || v["private_note"] != nil {
+		t.Fatalf("shared lookup address %v", v)
+	}
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, f.childTable, f.id(2))
+	get(hiddenAddress, "reader", 404)
+	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT owned_lookup_title_key`)
+	get(lookupAddress, "admin", 500)
+	exec(`ALTER TABLE record_data.owned_read_rows ADD CONSTRAINT owned_lookup_title_key UNIQUE(parent_lookup,title)`)
+	get(lookupAddress, "reader", 200)
 	assertLookup(second, "reader", f.id(5), "other-parent", prefs)
 	assertLookup(row, "admin", f.id(4), "outside", prefs)
 	h, raw := request("GET", row+"/"+lookup, "reader", "", 200, nil)
@@ -151,14 +177,34 @@ func testOwnedLookupProperties(t *testing.T, ctx context.Context, db *pgxpool.Po
 		t.Fatalf("secured lookup leaked: %s", raw)
 	}
 	get(row+"/"+lookup, "reader", 404)
+	get(lookupAddress, "reader", 403)
 	get(source+"/$count?$filter="+url.QueryEscape(lookup+" eq "+f.id(4)), "reader", 403)
 	exec(`INSERT INTO role_field_grants VALUES($1,$2,'parent_lookup','read')`, f.directRole, f.childSet)
+	get(lookupAddress, "reader", 400) // secured alternate-key members remain unsupported even with field Read
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE id=$1`, f.lookup)
 	assertLookup(row, "reader", f.id(4), "", prefs)
 	// A target share alone does not confer target table or field Read.
 	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'read')`, f.parentTable, f.id(4), readerID)
 	assertLookup(row, "reader", f.id(4), "outside", prefs)
+	assertLookup(lookupAddress, "reader", f.id(4), "outside", prefs)
+	if v := decode(get(lookupAddress+"?$select=title&$expand=parent($select=title)", "reader", 200)); v["id"] != f.id(1) || v["parent"].(map[string]any)["title"] != "outside" {
+		t.Fatalf("lookup-key expansion %v", v)
+	}
+	get(lookupAddress+"/parent?$select=title", "reader", 200)
+	// An independently readable target cannot authorize an inaccessible
+	// alternate-addressed source, even in the direct navigation path.
+	get(hiddenAddress+"/parent", "reader", 404)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'read')`, f.childTable, f.id(2), readerID)
+	get(hiddenAddress+"/parent", "reader", 200)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, f.groupRole, f.childSet)
+	get(hiddenAddress+"/parent", "reader", 403)
+	get(lookupAddress, "reader", 403)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, f.groupRole, f.childSet)
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, f.childTable, f.id(2))
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, f.directRole, parentSet)
 	assertLookup(row, "reader", f.id(4), "", prefs)
+	assertLookup(lookupAddress, "reader", f.id(4), "", prefs)
+	get(lookupAddress+"/parent", "reader", 403)
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, f.directRole, parentSet)
 	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='title'`, f.parentTable)
 	assertLookup(row, "reader", f.id(4), "", prefs)
@@ -187,16 +233,17 @@ func testOwnedLookupProperties(t *testing.T, ctx context.Context, db *pgxpool.Po
 			t.Fatalf("denied label leaked: %s", raw)
 		}
 	}
-	media, body := batchBody(t, "GET "+row+query+" HTTP/1.1\r\nPrefer: "+prefs+"\r\n\r\n", batchGET(row+"/"+lookup+"/$value"))
+	media, body := batchBody(t, "GET "+lookupAddress+query+" HTTP/1.1\r\nPrefer: "+prefs+"\r\n\r\n", batchGET(lookupAddress+"/"+lookup+"/$value"), batchGET(hiddenAddress))
 	bh, br := request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": {media}})
 	results := readBatchResults(t, 200, bh, io.NopCloser(strings.NewReader(br)))
-	if len(results) != 2 || results[0].status != 200 || decode(results[0].body)[lookup] != f.id(4) || decode(results[0].body)[nameTerm] != "outside" || results[1].status != 200 || results[1].body != f.id(4) {
+	if len(results) != 3 || results[2].status != 404 || results[0].status != 200 || decode(results[0].body)[lookup] != f.id(4) || decode(results[0].body)[nameTerm] != "outside" || results[1].status != 200 || results[1].body != f.id(4) {
 		t.Fatalf("lookup batch %+v", results)
 	}
 	// Malformed target ownership removes only the label, even for admin.
 	exec(`UPDATE record_data.other_owned_read_rows SET _ldv_owner_id=NULL WHERE id=$1`, f.id(4))
 	assertLookup(row, "admin", f.id(4), "", prefs)
 	get(parent, "admin", 404)
+	assertLookup(lookupAddress, "admin", f.id(4), "", prefs)
 	exec(`UPDATE record_data.other_owned_read_rows SET _ldv_owner_id=$1 WHERE id=$2`, adminID, f.id(4))
 	// Null and source-denied rows remain distinct.
 	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=NULL WHERE id=$1`, f.id(1))
@@ -209,33 +256,115 @@ func testOwnedLookupProperties(t *testing.T, ctx context.Context, db *pgxpool.Po
 	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=$1 WHERE id=$2`, f.id(4), f.id(1))
 	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT owned_read_rows_parent_lookup_fkey`)
 	get(row+"/"+lookup, "admin", 500)
+	get(lookupAddress, "admin", 500)
 	assertCSDL(false)
 	exec(`ALTER TABLE record_data.owned_read_rows ADD CONSTRAINT owned_read_rows_parent_lookup_fkey FOREIGN KEY(parent_lookup) REFERENCES record_data.other_owned_read_rows(id)`)
 	// Both mixed ownership orientations. The source grant is independent
-	// of target access and the alternate-key/mutation gates stay closed.
+	// of target access and mutation gates stay closed.
 	exec(`DELETE FROM custom_record_shares WHERE table_id=$1`, f.parentTable)
 	exec(`UPDATE catalog_record_routes SET allow_owned_read=false WHERE table_id=$1`, f.parentTable)
 	get(row+"/"+lookup, "admin", 500)
 	assertCSDL(false)
 	exec(`UPDATE catalog_tables SET ownership='OrganizationOwned' WHERE id=$1`, f.parentTable)
-	assertLookup(row, "reader", f.id(4), "", prefs)
+	assertLookup(lookupAddress, "reader", f.id(4), "", prefs)
 	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2`, f.directRole, parentSet)
 	assertLookup(row, "reader", f.id(4), "outside", prefs)
 	exec(`UPDATE catalog_tables SET ownership='UserOwned' WHERE id=$1`, f.parentTable)
 	exec(`UPDATE catalog_record_routes SET allow_owned_read=true WHERE table_id=$1`, f.parentTable)
 	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2`, f.directRole, parentSet)
-	exec(`UPDATE catalog_record_routes SET allow_owned_read=false,allow_update=true WHERE table_id=$1`, f.childTable)
+	exec(`UPDATE catalog_record_routes SET allow_owned_read=false,allow_update=true,allow_create=true,allow_delete=true WHERE table_id=$1`, f.childTable)
+	exec(`UPDATE catalog_attributes SET allow_custom_create=true,allow_custom_update=true WHERE table_id=$1 AND logical_name='rank_code'`, f.childTable)
 	exec(`UPDATE catalog_tables SET ownership='OrganizationOwned' WHERE id=$1`, f.childTable)
 	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2`, f.directRole, f.childSet)
 	assertLookup(row, "reader", f.id(4), "", prefs)
 	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'read')`, f.parentTable, f.id(4), readerID)
 	assertLookup(row, "reader", f.id(4), "outside", prefs)
-	get(lookupAddress, "admin", 400)
-	request("PATCH", lookupAddress, "admin", `{"title":"changed"}`, 400, http.Header{"If-Match": {"*"}})
+	assertLookup(lookupAddress, "admin", f.id(4), "outside", prefs)
+	// Positive control: a real writable scalar and enabled mutation routes,
+	// rather than a test that can pass because of an unrelated write gate.
+	request("PATCH", row, "admin", `{"rank_code":8}`, 204, http.Header{"If-Match": {"*"}})
+	denyKeyMutation := func(method, path, body string, headers http.Header) {
+		t.Helper()
+		_, raw := request(method, path, "admin", body, 400, headers)
+		if !strings.Contains(raw, "Invalid or unsupported alternate key.") {
+			t.Fatalf("unexpected key-mutation denial %s", raw)
+		}
+	}
+	denyKeyMutation("PATCH", lookupAddress, `{"rank_code":9}`, http.Header{"If-Match": {"*"}})
+	denyKeyMutation("PATCH", lookupAddress, `{"rank_code":9}`, nil)
+	denyKeyMutation("PATCH", source+"("+lookup+"="+f.id(5)+",title='new')", `{"rank_code":9}`, http.Header{"If-None-Match": {"*"}})
+	denyKeyMutation("DELETE", lookupAddress, "", nil)
+	denyKeyMutation("PUT", lookupAddress+"/rank_code", `{"value":9}`, nil)
+	if n := decode(get(lookupAddress+"?$select=rank_code", "admin", 200))["rank_code"]; n != float64(8) {
+		t.Fatalf("denied mutation changed rank: %v", n)
+	}
+	media, body = changesetBody(t, "PATCH "+row+" HTTP/1.1\r\nIf-Match: *\r\nContent-Type: application/json\r\n\r\n"+`{"rank_code":10}`, changeDelete(lookupAddress))
+	bh, br = request("POST", base+"$batch", "admin", body, 200, http.Header{"Content-Type": {media}})
+	ok, changes := readChangesetResults(t, &http.Response{StatusCode: 200, Header: bh, Body: io.NopCloser(strings.NewReader(br))})
+	if ok || len(changes) != 1 || changes[0].status != 400 || !strings.Contains(changes[0].body, "Invalid or unsupported alternate key.") {
+		t.Fatalf("owned key mutation changeset %+v", changes)
+	}
+	if n := decode(get(lookupAddress+"?$select=rank_code", "admin", 200))["rank_code"]; n != float64(8) {
+		t.Fatalf("failed changeset changed rank: %v", n)
+	}
+	request("PATCH", row, "admin", `{"rank_code":7}`, 204, http.Header{"If-Match": {"*"}})
+	exec(`UPDATE catalog_attributes SET allow_custom_create=false,allow_custom_update=false WHERE table_id=$1 AND logical_name='rank_code'`, f.childTable)
 	request("PUT", row+"/"+lookup, "admin", `{"value":null}`, 400, nil)
 	exec(`UPDATE catalog_one_to_many_relationships SET allow_reference_write=true WHERE id=$1`, f.relationship)
 	request("PATCH", row, "admin", `{"parent@odata.bind":"other_owned_read_rows(`+f.id(5)+`)"}`, 404, http.Header{"If-Match": {"*"}})
 	assertLookup(row, "reader", f.id(4), "outside", prefs)
 	exec(`UPDATE catalog_tables SET ownership='UserOwned' WHERE id=$1`, f.childTable)
-	exec(`UPDATE catalog_record_routes SET allow_owned_read=true,allow_update=false WHERE table_id=$1`, f.childTable)
+	exec(`UPDATE catalog_record_routes SET allow_owned_read=true,allow_update=false,allow_create=false,allow_delete=false WHERE table_id=$1`, f.childTable)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2`, f.directRole, f.childSet)
+	// A genuine single-member lookup key with native uniqueness is also
+	// supported; preserve the other fixture edges after the test.
+	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=NULL WHERE id NOT IN ($1,$2)`, f.id(1), f.id(5))
+	exec(`ALTER TABLE record_data.owned_read_rows ADD CONSTRAINT owned_single_lookup_key UNIQUE(parent_lookup)`)
+	const singleID = "df27e30a-25f0-4cb9-b264-d38aad7e5228"
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'owned_single_lookup','OwnedSingleLookup',4)`, singleID, f.childTable)
+	exec(`INSERT INTO catalog_entity_key_attributes(key_id,table_id,attribute_id,position) VALUES($1,$2,$3,1)`, singleID, f.childTable, f.lookup)
+	defer func() {
+		exec(`DELETE FROM catalog_entity_keys WHERE id=$1`, singleID)
+		exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT IF EXISTS owned_single_lookup_key`)
+	}()
+	single := source + "(" + lookup + "=" + f.id(4) + ")"
+	assertLookup(single, "reader", f.id(4), "outside", prefs)
+	// A read-only lookup key can address a different collection relation.
+	// Its next link must be canonical and cannot change source when the
+	// lookup key is later renamed, nor survive a loss of source access.
+	const bridgeMetadata = "df27e30a-25f0-4cb9-b264-d38aad7e5229"
+	exec(`CREATE TABLE record_data.owned_key_bridge(source_id uuid REFERENCES record_data.owned_read_rows(id),target_id uuid REFERENCES record_data.other_owned_read_rows(id),PRIMARY KEY(source_id,target_id))`)
+	exec(`INSERT INTO record_data.owned_key_bridge VALUES($1,$2),($1,$3)`, f.id(1), f.id(4), f.id(5))
+	exec(`INSERT INTO catalog_many_to_many_relationships(id,schema_name,entity1_table_id,entity2_table_id,entity1_intersect_attribute,entity2_intersect_attribute,entity1_navigation,entity2_navigation,intersect_entity_name,allow_record_navigation,allow_owned_read)
+		VALUES($1,'OwnedKeyBridge',$2,$3,'source_id','target_id','keyParents','keyChildren','owned_key_bridge',true,true)`, bridgeMetadata, f.childTable, f.parentTable)
+	defer func() {
+		exec(`DELETE FROM catalog_many_to_many_relationships WHERE id=$1`, bridgeMetadata)
+		exec(`DROP TABLE record_data.owned_key_bridge`)
+	}()
+	page := decode(get(single+"/keyParents?$select=title&$orderby=title", "reader", 200, "odata.maxpagesize=1"))
+	next := page["@odata.nextLink"].(string)
+	if page["value"].([]any)[0].(map[string]any)["title"] != "other-parent" || !strings.HasPrefix(next, row+"/keyParents?") {
+		t.Fatalf("lookup-key related page %v", page)
+	}
+	expansion := decode(get(single+"?$expand="+url.QueryEscape("keyParents($select=title;$orderby=title)"), "reader", 200, "odata.maxpagesize=1"))
+	if expansion["keyParents@odata.nextLink"] != next {
+		t.Fatalf("lookup-key expanded link %v", expansion)
+	}
+	// Remove the key value from the addressed row. The old key no
+	// longer resolves; the continuation still refers to the same GUID.
+	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=NULL WHERE id=$1`, f.id(1))
+	get(single, "reader", 404)
+	if values := decode(get(next, "reader", 200))["value"].([]any); len(values) != 1 || values[0].(map[string]any)["title"] != "outside" {
+		t.Fatalf("canonical continuation %v", values)
+	}
+	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=$1 WHERE id=$2`, f.id(4), f.id(1))
+	exec(`UPDATE record_data.owned_read_rows SET _ldv_owner_id=$1 WHERE id=$2`, adminID, f.id(1))
+	get(single, "reader", 404)
+	get(single+"/"+lookup, "reader", 404)
+	get(next, "reader", 404)
+	exec(`UPDATE record_data.owned_read_rows SET _ldv_owner_id=$1 WHERE id=$2`, readerID, f.id(1))
+	get(single, "reader", 200)
+	exec(`DELETE FROM catalog_entity_keys WHERE id=$1`, singleID)
+	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT owned_single_lookup_key`)
+	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=$1 WHERE id IN ($2,$1,$3,$4,$5)`, f.id(4), f.id(2), f.id(6), f.id(7), f.id(8))
 }

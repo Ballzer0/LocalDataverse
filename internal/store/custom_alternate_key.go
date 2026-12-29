@@ -33,7 +33,7 @@ func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Princ
 	if err != nil {
 		return records.Record{}, err
 	}
-	alternate, err := resolveAlternateKey(ctx, tx, p, route, entitySet, key)
+	alternate, err := resolveAlternateReadKey(ctx, tx, p, route, entitySet, key)
 	if err != nil {
 		return records.Record{}, err
 	}
@@ -48,17 +48,31 @@ func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Princ
 }
 
 type resolvedAlternateKey struct {
-	predicate     string
-	args          []any
-	columns       []string
-	values        records.AlternateKey
-	temporalKinds map[string]string
+	predicate      string
+	args           []any
+	columns        []string
+	values         records.AlternateKey
+	temporalKinds  map[string]string
+	readOnlyLookup bool // owned lookup aliases may address reads, never mutations
 }
 
-// Resolve readable key identities, including ordinary lookup GUIDs. A
-// creating branch must also materialize lookup values through authorized
-// relationship bindings rather than use them as scalar field assignments.
+// Read endpoints may use the migration-51 owned lookup property opt-in.
+// Every caller uses a read-only transaction and applies the source row's
+// authorization in the same SELECT as the resolved address predicate.
+func resolveAlternateReadKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
+	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, true)
+}
+
+// Mutation sources and targets retain the existing organization-owned
+// lookup address contract. This deliberately remains the default resolver
+// for every mutation, including create-only and unconditional upserts.
 func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
+	return resolveAlternateKeyMode(ctx, tx, p, route, entitySet, key, false)
+}
+
+// Resolve exact metadata membership, typed physical uniqueness and field
+// Read permission without fetching any record or resolving a target GUID.
+func resolveAlternateKeyMode(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey, allowOwnedLookup bool) (resolvedAlternateKey, error) {
 	var out resolvedAlternateKey
 	if len(key) == 0 || len(key) > records.MaxAlternateKeyFields {
 		return out, records.ErrInvalidAlternateKey
@@ -96,10 +110,11 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 		out.values[name] = value
 		switch c.kind {
 		case "LookupValue":
-			// Keep new owned aliases out of all alternate-key paths,
-			// including mutation sources on organization-owned tables.
 			if c.ownedLookup {
-				return out, records.ErrInvalidAlternateKey
+				if !allowOwnedLookup {
+					return out, records.ErrInvalidAlternateKey
+				}
+				out.readOnlyLookup = true
 			}
 			id, valid := value.GUID()
 			if !valid || !validCustomGUID(id) {
@@ -260,6 +275,9 @@ func lockResolvedAlternateRecordShared(ctx context.Context, tx pgx.Tx, route cus
 }
 
 func lockResolvedAlternateRecordMode(ctx context.Context, tx pgx.Tx, route customRoute, resolved resolvedAlternateKey, shared bool) (string, error) {
+	if resolved.readOnlyLookup {
+		return "", records.ErrInvalidAlternateKey
+	}
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	primary := pgx.Identifier{route.primary}.Sanitize()
 	lock := " FOR UPDATE"
@@ -338,6 +356,9 @@ func alternateCreateValues(values map[string]records.Scalar, resolved resolvedAl
 // Exact metadata and a single eligible navigation select the relationship;
 // neither a guessed name nor an explicit duplicate body binding is accepted.
 func alternateCreateInputs(ctx context.Context, tx pgx.Tx, route customRoute, changes records.RecordUpdate, resolved resolvedAlternateKey) (records.RecordUpdate, error) {
+	if resolved.readOnlyLookup {
+		return records.RecordUpdate{}, records.ErrInvalidAlternateKey
+	}
 	scalarKey := resolved
 	scalarKey.values = maps.Clone(resolved.values)
 	out := changes

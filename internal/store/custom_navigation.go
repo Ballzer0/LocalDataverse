@@ -192,7 +192,7 @@ func readStructuralProperty(ctx context.Context, tx pgx.Tx, p security.Principal
 	var out records.StructuralProperty
 	var alternate *resolvedAlternateKey
 	if address.Alternate != nil {
-		resolved, err := resolveAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
+		resolved, err := resolveAlternateReadKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
 		if err != nil {
 			return out, err
 		}
@@ -237,7 +237,7 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 	}
 	var alternate *resolvedAlternateKey
 	if address.Alternate != nil {
-		resolved, err := resolveAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
+		resolved, err := resolveAlternateReadKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
 		if err != nil {
 			return out, err
 		}
@@ -340,7 +340,7 @@ func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 	if address.Alternate != nil {
 		// The source and related record are read from one repeatable-read
 		// snapshot, after both table grants and lookup access are checked.
-		alternate, err := resolveAlternateKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
+		alternate, err := resolveAlternateReadKey(ctx, tx, p, source, address.EntitySet, address.Alternate)
 		if err != nil {
 			return out, err
 		}

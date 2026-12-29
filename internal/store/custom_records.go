@@ -26,7 +26,7 @@ var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 type customColumn struct {
 	name, kind       string
 	secured, primary bool
-	ownedLookup      bool // separately opted-in lookup alias, not an alternate key
+	ownedLookup      bool // separate owned lookup opt-in, read-only key addressing
 }
 
 func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (records.Record, error) {
