@@ -72,18 +72,47 @@ func validateDeleteEffectsOnOwnedRoutes(ctx context.Context, tx pgx.Tx, schema, 
 	return nil
 }
 
-// Exactly one native GUID and a Delete-specific row scope participate in
-// one PostgreSQL statement. No preliminary unscoped identity resolution,
-// row value projection or read share can affect this mutation. The row
-// trigger cleans the tracked generation and share facts in the same tx.
-func deleteOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string) error {
-	if !route.ownedRead || !route.ownedLifecycle || !validCustomGUID(id) {
+// Exactly one native GUID or validated scalar alternate key and a Delete
+// row scope participate in one statement. Alternate addresses additionally
+// require independent key-field and row Read scope; a read share can only
+// satisfy the latter, never Delete. No unscoped identity probe occurs.
+// The row trigger cleans the tracked generation and shares in the same tx.
+func deleteOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey) error {
+	if !route.ownedRead || !route.ownedLifecycle {
 		return records.ErrInvalidUpdate
 	}
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
-	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
-	args := []any{id}
-	where := key + "=$1::uuid AND " + ownedDeletePredicate(p, entitySet, route, &args)
+	var args []any
+	var where string
+	if alternate == nil {
+		if !validCustomGUID(id) {
+			return records.ErrInvalidUpdate
+		}
+		key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
+		args = []any{id}
+		where = key + "=$1::uuid"
+	} else {
+		if id != "" {
+			return records.ErrInvalidAlternateKey
+		}
+		if !security.HasPrivilege(p, entitySet, "read") {
+			return records.ErrForbidden
+		}
+		resolved, err := resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
+		if err != nil {
+			return err
+		}
+		// This first alternate DELETE contract is scalar-only, even if a
+		// future metadata configuration admits an ordinary lookup alias.
+		for _, value := range resolved.values {
+			if _, lookup := value.GUID(); lookup {
+				return records.ErrInvalidAlternateKey
+			}
+		}
+		args = resolved.args
+		where = "(" + resolved.predicate + ") AND " + ownedReadPredicate(p, entitySet, route, &args)
+	}
+	where += " AND " + ownedDeletePredicate(p, entitySet, route, &args)
 	tag, err := tx.Exec(ctx, "DELETE FROM ONLY "+relation+" AS "+customRecordSource+" WHERE "+where, args...)
 	if err != nil {
 		return err

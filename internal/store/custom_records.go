@@ -478,13 +478,10 @@ func deleteCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		return err
 	}
 	if route.ownedRead {
-		if alternate != nil {
-			return records.ErrInvalidAlternateKey
-		}
 		if version != nil {
 			return records.ErrVersionUnsupported
 		}
-		return deleteOwnedRecord(ctx, tx, p, route, entitySet, id)
+		return deleteOwnedRecord(ctx, tx, p, route, entitySet, id, alternate)
 	}
 	if err := validateDeleteEffectsOnOwnedRoutes(ctx, tx, "record_data", route.relation); err != nil {
 		return err

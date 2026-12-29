@@ -29,6 +29,9 @@ func testOwnedDelete(t *testing.T, ctx context.Context, db *pgxpool.Pool, reques
 		return raw
 	}
 	del := func(n int, who string, status int) { t.Helper(); request("DELETE", key(n), who, "", status, nil) }
+	alt := func(title string) string { return path + "(title='" + title + "')" }
+	composite := func(title string) string { return path + "(rank_code=7,title='" + title + "')" }
+	delAlt := func(address, who string, status int) { t.Helper(); request("DELETE", address, who, "", status, nil) }
 	capability := func(set string, want bool) {
 		t.Helper()
 		var doc struct {
@@ -69,7 +72,10 @@ func testOwnedDelete(t *testing.T, ctx context.Context, db *pgxpool.Pool, reques
 	exec(`UPDATE catalog_record_routes SET allow_owned_delete=true WHERE table_id=$1`, f.childTable)
 	capability(f.childSet, true)
 	del(21, "reader", 403)
-	request("DELETE", path+"(title='delete-own')", "admin", "", 400, nil)
+	delAlt(alt("delete-own"), "reader", 403)
+	delAlt(alt("not-present"), "admin", 404)
+	delAlt(path+"(rank_code=7)", "admin", 400)
+	request("DELETE", alt("delete-own"), "admin", "", 501, http.Header{"If-Match": {`W/"stale"`}})
 	request("DELETE", key(21), "admin", "", 501, http.Header{"If-Match": {`W/"stale"`}})
 	get(key(21), "admin", 200)
 	// Read shares cannot contribute to Delete scope.
@@ -78,13 +84,26 @@ func testOwnedDelete(t *testing.T, ctx context.Context, db *pgxpool.Pool, reques
 	exec(`INSERT INTO role_grants VALUES($1,$2,'delete','basic')`, f.directRole, f.childSet)
 	get(key(24), "reader", 200)
 	del(24, "reader", 404)
+	delAlt(alt("delete-outside"), "reader", 404)
+	delAlt(composite("delete-local"), "reader", 404)
+	delAlt(alt("delete-own-missing"), "reader", 404)
+	// Denied key fields cannot be used as an existence oracle; even an
+	// administrator may not address a secured alternate key.
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='title'`, f.childTable)
+	delAlt(alt("delete-own"), "reader", 403)
+	delAlt(alt("delete-own"), "admin", 400)
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='title'`, f.childTable)
+	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT owned_title_key`)
+	delAlt(alt("delete-own"), "admin", 500)
+	get(key(21), "admin", 200)
+	exec(`ALTER TABLE record_data.owned_read_rows ADD CONSTRAINT owned_title_key UNIQUE(title)`)
 	del(22, "reader", 404)
 	del(23, "reader", 404)
 	// An atomic group must roll back both the physical deletion and
 	// share-registry cascade if any later row is outside Delete scope.
 	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation)
 		SELECT table_id,record_id,$3,'read',true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, f.childTable, f.id(21), adminID)
-	media, body := changesetBody(t, changeDelete(key(21)), changeDelete(key(24)))
+	media, body := changesetBody(t, changeDelete(composite("delete-own")), changeDelete(alt("delete-outside")))
 	h, raw := request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": {media}})
 	ok, results := readChangesetResults(t, &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(raw))})
 	if ok || len(results) != 1 || results[0].status != 404 {
@@ -100,9 +119,9 @@ func testOwnedDelete(t *testing.T, ctx context.Context, db *pgxpool.Pool, reques
 	}
 	get(key(21), "reader", 200)
 	assertFacts(21, 1)
-	del(21, "reader", 204)
+	delAlt(composite("delete-own"), "reader", 204)
 	assertFacts(21, 0)
-	del(21, "reader", 404)
+	delAlt(alt("delete-own"), "reader", 404)
 	get(key(21), "admin", 404)
 	// Owner-team grants without direct basic inheritance cannot delete an
 	// individually owned row or another team's row.
@@ -117,14 +136,27 @@ func testOwnedDelete(t *testing.T, ctx context.Context, db *pgxpool.Pool, reques
 	del(31, "reader", 204)
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='delete'`, f.groupRole, f.childSet)
 	exec(`INSERT INTO role_grants VALUES($1,$2,'delete','local')`, f.directRole, f.childSet)
-	del(22, "reader", 204)
+	// Local Delete can reach this row, but alternate addressing cannot
+	// until an independent local Read grant is present.
+	delAlt(composite("delete-local"), "reader", 404)
+	get(key(22), "admin", 200)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','local')`, f.directRole, f.childSet)
+	delAlt(composite("delete-local"), "reader", 204)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, f.directRole, f.childSet)
 	del(23, "reader", 404)
 	del(24, "reader", 404)
 	exec(`UPDATE role_grants SET depth='deep' WHERE role_id=$1 AND entity=$2 AND operation='delete'`, f.directRole, f.childSet)
 	del(23, "reader", 204)
 	del(24, "reader", 404)
 	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='delete'`, f.directRole, f.childSet)
-	del(24, "reader", 204)
+	// Global Delete is insufficient without row Read for alternate
+	// addressing. Revoking and restoring the share affects Read only.
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, f.childTable, f.id(24))
+	delAlt(alt("delete-outside"), "reader", 404)
+	get(key(24), "admin", 200)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation)
+		SELECT table_id,record_id,$3,'read',true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, f.childTable, f.id(24), readerID)
+	delAlt(alt("delete-outside"), "reader", 204)
 	assertFacts(24, 0)
 	del(26, "reader", 204)
 	for _, n := range []int{27, 28, 29, 30} {
@@ -134,8 +166,25 @@ func testOwnedDelete(t *testing.T, ctx context.Context, db *pgxpool.Pool, reques
 	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='delete'`, f.directRole, f.childSet)
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, f.groupRole, f.childSet)
 	get(key(32), "reader", 403)
+	delAlt(alt("delete-extra-"+f.id(32)), "reader", 403)
 	del(32, "reader", 204)
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, f.groupRole, f.childSet)
+	// A real owned lookup alternate key remains read-only even for admin.
+	const lookupKey = "df27e30a-25f0-4cb9-b264-d38aad7e5251"
+	exec(`ALTER TABLE record_data.owned_read_rows ADD CONSTRAINT owned_delete_lookup_key UNIQUE(parent_lookup,title)`)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'owned_delete_lookup','OwnedDeleteLookup',3)`, lookupKey, f.childTable)
+	exec(`INSERT INTO catalog_entity_key_attributes(key_id,table_id,attribute_id,position) SELECT $1,$2,id,CASE WHEN logical_name='parent_lookup' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id=$2 AND logical_name IN ('parent_lookup','title')`, lookupKey, f.childTable)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_read=true WHERE id=$1`, f.relationship)
+	exec(`UPDATE catalog_attributes SET allow_lookup_property_read=true,allow_owned_lookup_property_read=true WHERE id=$1`, f.lookup)
+	exec(`UPDATE record_data.owned_read_rows SET parent_lookup=$1 WHERE id=$2`, f.id(4), f.id(33))
+	lookupAddress := path + "(_parent_lookup_value=" + f.id(4) + ",title='delete-extra-" + f.id(33) + "')"
+	get(lookupAddress, "admin", 200)
+	delAlt(lookupAddress, "admin", 400)
+	get(key(33), "admin", 200)
+	exec(`UPDATE catalog_attributes SET allow_owned_lookup_property_read=false,allow_lookup_property_read=false WHERE id=$1`, f.lookup)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_read=false WHERE id=$1`, f.relationship)
+	exec(`DELETE FROM catalog_entity_keys WHERE id=$1`, lookupKey)
+	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT owned_delete_lookup_key`)
 	// Physical cascading effects and unrelated DELETE triggers are not
 	// part of the first owned-delete contract, even for admin.
 	exec(`CREATE TABLE record_data.owned_delete_child(id uuid PRIMARY KEY,parent_id uuid REFERENCES record_data.owned_read_rows(id) ON DELETE CASCADE)`)
@@ -211,7 +260,7 @@ func testOwnedDelete(t *testing.T, ctx context.Context, db *pgxpool.Pool, reques
 	// commit together. Remaining malformed records stay untouched.
 	exec(`INSERT INTO record_data.owned_read_rows(id,title,private_note,_ldv_owner_id,_ldv_owner_team,_ldv_business_unit,rank_code)
 		SELECT $1,'delete-final',private_note,_ldv_owner_id,_ldv_owner_team,_ldv_business_unit,rank_code FROM record_data.owned_read_rows WHERE id=$2`, f.id(34), f.id(1))
-	media, body = changesetBody(t, changeDelete(key(33)), changeDelete(key(34)))
+	media, body = changesetBody(t, changeDelete(key(33)), changeDelete(alt("delete-final")))
 	h, raw = request("POST", base+"$batch", "admin", body, 200, http.Header{"Content-Type": {media}})
 	ok, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(raw))})
 	if !ok || len(results) != 2 || results[0].status != 204 || results[1].status != 204 {
