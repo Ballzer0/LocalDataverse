@@ -22,7 +22,24 @@ func ownedReadConfigurationSQL(relation, primary string) string {
 		AND (SELECT count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid
 		AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' AND a.atttypid='pg_catalog.uuid'::regtype
 		AND ((a.attname='_ldv_business_unit' AND a.attnotnull) OR
-		(a.attname IN ('_ldv_owner_id','_ldv_owner_team') AND NOT a.attnotnull)))=3)`
+		(a.attname IN ('_ldv_owner_id','_ldv_owner_team') AND NOT a.attnotnull)))=3
+		AND (NOT EXISTS(SELECT 1 FROM public.catalog_record_routes r
+		    WHERE r.relation_name=c.relname AND r.allow_owned_lifecycle)
+		    OR ` + ownedLifecycleTriggersSQL("c.oid") + `))`
+}
+
+// Require the exact always-enabled, unconditional row and truncate triggers.
+// A disabled, column-specific, filtered or replaced trigger cannot support
+// a tracked route. The catalog checks are shared by CSDL and execution.
+func ownedLifecycleTriggersSQL(relationOID string) string {
+	return `(SELECT count(*)=2 FROM pg_catalog.pg_trigger tg
+	    WHERE tg.tgrelid=` + relationOID + `
+	    AND tg.tgfoid='ldv_internal.track_owned_identity()'::regprocedure
+	    AND NOT tg.tgisinternal AND tg.tgenabled='A' AND tg.tgnargs=0
+	    AND tg.tgattr=''::int2vector AND tg.tgqual IS NULL
+	    AND tg.tgoldtable IS NULL AND tg.tgnewtable IS NULL
+	    AND ((tg.tgname='ldv_owned_identity_row' AND tg.tgtype=29)
+	      OR (tg.tgname='ldv_owned_identity_truncate' AND tg.tgtype=34)))`
 }
 
 // ownedReadPredicate uses the same local policy grant applicability as Can.
@@ -34,10 +51,15 @@ func ownedReadPredicate(p security.Principal, entity string, route customRoute, 
 	const owner = customRecordSource + `._ldv_owner_id`
 	const team = customRecordSource + `._ldv_owner_team`
 	const bu = customRecordSource + `._ldv_business_unit`
-	const valid = "((" + owner + " IS NULL) <> (" + team + " IS NULL)) AND EXISTS(SELECT 1 FROM public.business_units b WHERE b.id=" + bu + ") AND (" + owner + " IS NULL OR EXISTS(SELECT 1 FROM public.principals u WHERE u.id=" + owner + "))"
+	valid := "((" + owner + " IS NULL) <> (" + team + " IS NULL)) AND EXISTS(SELECT 1 FROM public.business_units b WHERE b.id=" + bu + ") AND (" + owner + " IS NULL OR EXISTS(SELECT 1 FROM public.principals u WHERE u.id=" + owner + "))"
 	scope := security.ScopeForRead(p, entity)
 	if !scope.Granted {
 		return "FALSE"
+	}
+	if route.ownedLifecycle {
+		*args = append(*args, route.tableID)
+		key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
+		valid += fmt.Sprintf(" AND EXISTS(SELECT 1 FROM ldv_internal.custom_record_identities ri WHERE ri.table_id=$%d::uuid AND ri.record_id=%s)", len(*args), key)
 	}
 	if scope.Global {
 		return "(" + valid + ")"
@@ -67,7 +89,7 @@ func ownedReadPredicate(p security.Principal, entity string, route customRoute, 
 		classes = append(classes, "EXISTS(SELECT 1 FROM public.custom_record_shares sh WHERE sh.table_id="+bind(route.tableID)+"::uuid AND sh.record_id="+key+" AND sh.operation='read' AND ("+grantee+"))")
 	}
 	if len(classes) == 0 {
-		return "FALSE"
+		return "(" + valid + " AND FALSE)"
 	}
 	return "(" + valid + " AND (" + strings.Join(classes, " OR ") + "))"
 }

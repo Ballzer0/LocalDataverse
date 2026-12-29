@@ -567,7 +567,7 @@ Tests compare the scope plan to the existing per-record policy over combinations
 
 Direct/basic inheritance permits user or signed-team share membership under the same existing per-record policy. A team-only privilege does not confer arbitrary shared-row access; a separate applicable direct-basic or direct assignment may supply it. A share never substitutes for a valid Read grant or field-level privilege. Table and record identity, grantee type and operation must match; even shared records require valid private ownership facts. The same correlated bound predicate restricts keyed GET, collection reads, filters, counts, and both continuation paths. Revocation is checked again in each subsequent request snapshot.
 
-The registered route FK protects catalog identity, but a generic share has no physical FK to dynamically registered row tables. Until ownership mutation and lifecycle management are implemented, only operator/migration-managed shares on read-only user-owned tables are supported. Operators must delete the shares in the same transaction before deleting or reusing a record UUID or retiring/replacing its route; do not enable user-owned delete/create without an enforced share lifecycle. Group identities are still signed group IDs rather than fully modeled Dataverse teams. The migration starts empty and refuses downgrade with populated shares. No cascading, inherited, organization-wide or live differential sharing parity is claimed.
+For legacy routes, the registered route FK protects catalog identity but generic shares have no physical FK to dynamically registered row tables. Migration 52 provides an optional enforced lifecycle described below. Legacy operators must delete shares in the same transaction before deleting/reusing a UUID or retiring/replacing a route. Do not enable user-owned delete/create without an enforced lifecycle. HTTP share mutations remain unsupported. Group identities are still signed group IDs rather than fully modeled Dataverse teams. The migration starts empty and refuses downgrade with populated shares. No cascading, inherited, organization-wide or live differential sharing parity is claimed.
 
 
 ## Owned custom direct alternate-key and structural property reads
@@ -620,3 +620,44 @@ PostgreSQL tests exercise both-owned and mixed ownership, source projection/fiel
 [Microsoft's alternate-key documentation](https://learn.microsoft.com/en-us/power-apps/developer/data-platform/use-alternate-key-reference-record) describes lookup property GUID members in URI key predicates. With the migration-51 owned lookup property opt-in, exact migration-defined single and composite keys containing these ordinary lookup aliases now support direct record GET, JSON/raw structural reads, direct navigation, keyed expansion and independent batch reads. Source key-member field Read, unsecured members, valid lookup metadata and native column types, exact defined membership and active validated physical uniqueness are required. Source row authorization and the key predicate run in the same read-only transaction and SELECT. A denied source matches no authorized row; independently readable target data cannot authorize the source. The GUID member is a source property, so access to that target row is not required to address the source; actual navigation and display names still require independent target authorization.
 
 The read-only resolver is a distinct entry point. All mutation sources and targets retain the existing organization-owned lookup-key resolver; the read-only resolved identity is additionally rejected by mutation row locks and create-input materialization. Read address expansion and collection continuations resolve to the canonical source GUID, never a mutable lookup key; loss of source access or an anchor invalidates paging as before. Tests cover native single/composite keys, reversed member order, invalid members/literals, missing/inactive keys, field/table/row denials, share and scope revocation, independently denied targets, projections and annotated batch reads, and canonical related paging across a changed key. With a genuinely writable organization-owned source and owned lookup target, PATCH/update, create-only and unconditional upserts, DELETE and structural mutations by these keys remain denied; a later failing key mutation rolls back an earlier authorized changeset write. No new schema migration or write enablement. Full live equivalence is unverified.
+
+
+### Enforced owned record share lifecycle (migration 52)
+
+The original migration-47 share facts are preserved unchanged on upgrade. A separately opted-in owned route can now use a private `ldv_internal.custom_record_identities` registry. It binds each native primary GUID to its registered table, relation and primary column and a newly generated UUID incarnation. Route and primary-key mapping changes are constrained while identities exist. A tracked share must carry the registry incarnation, not only the record GUID; a native composite FK to that incarnation cascades on deletion and serializes concurrent grants with deletion. A new incarnation of a reused GUID does not inherit old shares, including delayed share inserts racing a delete/recreate transaction. The runtime can read but cannot write the registry or share catalog directly.
+
+The migration-owned SECURITY DEFINER trigger function uses a fixed trusted search path and reads only the native identity field; execution is revoked from PUBLIC and the runtime login. A physical INSERT creates an incarnation; DELETE (including FK cascade) removes it and its share facts; UPDATE refuses changes to the primary identity and missing tracked identities. A separate trigger refuses TRUNCATE, including cascading truncate. These triggers must be always enabled, unconditional and installed on the actual registered table. Route validation shared by reads and CSDL rejects absent/disabled/mismatched triggers. The row predicate also requires a matching identity even for admin. A trusted migration must not disable tracking, alter the definer function or manually reuse generation values. Ordinary HTTP create, update, delete, assignment and sharing remain disabled for these owned routes.
+
+#### Reviewed per-table migration template
+
+For an existing owned read route with physical table `record_data.example_rows`, native primary column `id` and catalog table UUID `11111111-1111-4111-8111-111111111111`, substitute the actual migration-defined identifiers and UUID. Run while the API is stopped. Bind the existing records and shares, not a newly guessed schema. A stale legacy share with no physical record prevents commit; investigate/remove it explicitly before retrying. The route, registry and share changes are in one transaction.
+
+```sql
+BEGIN;
+LOCK TABLE record_data.example_rows IN ACCESS EXCLUSIVE MODE;
+SET CONSTRAINTS owned_share_lifecycle_route DEFERRED;
+UPDATE public.catalog_record_routes SET allow_owned_lifecycle=true
+WHERE table_id='11111111-1111-4111-8111-111111111111' AND allow_owned_read;
+INSERT INTO ldv_internal.custom_record_identities(table_id,record_id,relation_name,primary_id)
+SELECT '11111111-1111-4111-8111-111111111111',id,'example_rows','id'
+FROM record_data.example_rows;
+UPDATE public.custom_record_shares sh
+SET lifecycle=true,lifecycle_generation=ri.generation_id
+FROM ldv_internal.custom_record_identities ri
+WHERE ri.table_id=sh.table_id AND ri.record_id=sh.record_id
+  AND sh.table_id='11111111-1111-4111-8111-111111111111';
+CREATE TRIGGER ldv_owned_identity_row
+AFTER INSERT OR UPDATE OR DELETE ON record_data.example_rows
+FOR EACH ROW EXECUTE FUNCTION ldv_internal.track_owned_identity();
+CREATE TRIGGER ldv_owned_identity_truncate
+BEFORE TRUNCATE ON record_data.example_rows
+FOR EACH STATEMENT EXECUTE FUNCTION ldv_internal.track_owned_identity();
+ALTER TABLE record_data.example_rows ENABLE ALWAYS TRIGGER ldv_owned_identity_row;
+ALTER TABLE record_data.example_rows ENABLE ALWAYS TRIGGER ldv_owned_identity_truncate;
+SET CONSTRAINTS owned_share_lifecycle_route IMMEDIATE;
+COMMIT;
+```
+
+For subsequent operator-managed shares, capture the actual authorized record incarnation and insert that exact `lifecycle_generation` with `lifecycle=true`. Do not retry a stale-generation failure by silently looking up the replacement incarnation. A future HTTP sharing action must resolve authorization and incarnation in its own transaction. Do not retire, physically rename or rebind tracked tables with live registry identities. The foreign keys prevent catalog rebindings while identities exist; an out-of-band physical rename also invalidates the route. Delete records with the tracking triggers active and retire the empty registration in a reviewed migration. Re-run the dedicated runtime grant provisioning after this schema migration so the runtime can SELECT the new private registry. The standard Compose provisioning service does this on startup. Migration 52 refuses downgrade while any tracked route, registry, tracked share or installed lifecycle trigger remains.
+
+PostgreSQL tests verify legacy data preservation, rejection and rollback of stale-share opt-in, independent source authorization and paging, exact restricted-login ACLs, invalid trigger gating, untracked identity exclusion, native FK failures, immutable primary identities, rollback of deletion and shares, concurrent grant/delete in both orders, GUID reuse with old-incarnation rejection, cascading deletes and truncate denial. No HTTP write, cascade policy emulation or live Dataverse sharing parity is claimed.

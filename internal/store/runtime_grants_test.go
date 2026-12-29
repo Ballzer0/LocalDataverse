@@ -104,6 +104,8 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 		exec(`DELETE FROM catalog_tables WHERE id=$1`, table)
 		exec(`DROP TABLE record_data.runtime_grants_rows,record_data.runtime_grants_private`)
 	}()
+	cleanupLifecycle := setupOwnedLifecycleFixture(t, ctx, s, principal, unit)
+	defer cleanupLifecycle()
 	// Preexisting column-level grants and unrelated data grants must fail,
 	// and even the ordinary service grants must roll back.
 	exec("GRANT UPDATE(active) ON public.principals TO " + ident)
@@ -211,6 +213,7 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 			t.Fatalf("runtime statement not denied: %s: %v", q, err)
 		}
 	}
+	testOwnedLifecycleRuntime(t, ctx, s, restricted, principal, unit)
 	if err = restricted.BootstrapAdmin(ctx, principal); err == nil || strings.Contains(err.Error(), password) {
 		t.Fatal("runtime operator bootstrap accepted or leaked password")
 	}

@@ -85,7 +85,7 @@ func runtimeRelations(ctx context.Context, tx pgx.Tx) ([]runtimeRelation, map[ui
 	for _, table := range runtimeReadTables {
 		relations = append(relations, runtimeRelation{"public", table, false})
 	}
-	relations = append(relations, runtimeRelation{"public", "accounts", true})
+	relations = append(relations, runtimeRelation{"public", "accounts", true}, runtimeRelation{"ldv_internal", "custom_record_identities", false})
 	// Registration and bridge opt-in are migration-controlled. This is a
 	// service capability, not an end-user grant. Go still authorizes each
 	// operation, including denials on routes whose write opt-ins are off.

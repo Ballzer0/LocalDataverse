@@ -1,0 +1,351 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+const lifecycleTableID = "7a0a4321-cb72-42c8-9c03-dbafa4123010"
+const lifecycleRowID = "7a0a4321-cb72-42c8-9c03-dbafa4123011"
+const lifecycleReaderID = "7a0a4321-cb72-42c8-9c03-dbafa4123012"
+const lifecycleRole = "lifecycle-fixture-reader"
+const lifecycleSet = "runtime_lifecycle_rows"
+
+// Seed a legacy table/share then opt in with the same locked, versioned
+// migration sequence documented for operators. No DDL is issued by Store
+// serving methods, and only the migration owner installs triggers.
+func setupOwnedLifecycleFixture(t *testing.T, ctx context.Context, s *Store, owner, bu string) func() {
+	t.Helper()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO principals(id,business_unit) VALUES($1,$2)`, lifecycleReaderID, bu)
+	exec(`INSERT INTO roles(id) VALUES($1)`, lifecycleRole)
+	exec(`INSERT INTO principal_roles VALUES($1,$2)`, lifecycleReaderID, lifecycleRole)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, lifecycleRole, lifecycleSet)
+	exec(`CREATE TABLE record_data.runtime_lifecycle_rows(id uuid PRIMARY KEY,title text,_ldv_owner_id uuid,_ldv_owner_team uuid,_ldv_business_unit uuid NOT NULL)`)
+	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
+		VALUES($1,'runtime_lifecycle_row','RuntimeLifecycleRow',$2,'id','title','UserOwned',$2)`, lifecycleTableID, lifecycleSet)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id) VALUES
+		(gen_random_uuid(),$1,'id','Id','Uniqueidentifier',true),
+		(gen_random_uuid(),$1,'title','Title','String',false)`, lifecycleTableID)
+	exec(`INSERT INTO catalog_record_routes(table_id,relation_name,allow_owned_read) VALUES($1,$2,true)`, lifecycleTableID, lifecycleSet)
+	exec(`INSERT INTO record_data.runtime_lifecycle_rows VALUES($1,'legacy',$2,NULL,$3)`, lifecycleRowID, owner, bu)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'read')`, lifecycleTableID, lifecycleRowID, lifecycleReaderID)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	for _, q := range []string{
+		`LOCK TABLE record_data.runtime_lifecycle_rows IN ACCESS EXCLUSIVE MODE`,
+		`SET CONSTRAINTS owned_share_lifecycle_route DEFERRED`,
+		`UPDATE catalog_record_routes SET allow_owned_lifecycle=true WHERE table_id='` + lifecycleTableID + `'`,
+		`INSERT INTO ldv_internal.custom_record_identities(table_id,record_id,relation_name,primary_id)
+			SELECT '` + lifecycleTableID + `',id,'runtime_lifecycle_rows','id' FROM record_data.runtime_lifecycle_rows`,
+		`UPDATE custom_record_shares sh SET lifecycle=true,lifecycle_generation=ri.generation_id FROM ldv_internal.custom_record_identities ri WHERE ri.table_id=sh.table_id AND ri.record_id=sh.record_id AND sh.table_id='` + lifecycleTableID + `'`,
+		`CREATE TRIGGER ldv_owned_identity_row AFTER INSERT OR UPDATE OR DELETE ON record_data.runtime_lifecycle_rows FOR EACH ROW EXECUTE FUNCTION ldv_internal.track_owned_identity()`,
+		`CREATE TRIGGER ldv_owned_identity_truncate BEFORE TRUNCATE ON record_data.runtime_lifecycle_rows FOR EACH STATEMENT EXECUTE FUNCTION ldv_internal.track_owned_identity()`,
+		`ALTER TABLE record_data.runtime_lifecycle_rows ENABLE ALWAYS TRIGGER ldv_owned_identity_row`,
+		`ALTER TABLE record_data.runtime_lifecycle_rows ENABLE ALWAYS TRIGGER ldv_owned_identity_truncate`,
+	} {
+		if _, err = tx.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1`, lifecycleTableID)
+		exec(`DELETE FROM ldv_internal.custom_record_identities WHERE table_id=$1`, lifecycleTableID)
+		exec(`DROP TABLE record_data.runtime_lifecycle_rows`)
+		exec(`DELETE FROM catalog_record_routes WHERE table_id=$1`, lifecycleTableID)
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1`, lifecycleTableID)
+		exec(`DELETE FROM catalog_tables WHERE id=$1`, lifecycleTableID)
+		exec(`DELETE FROM role_grants WHERE role_id=$1`, lifecycleRole)
+		exec(`DELETE FROM principal_roles WHERE principal_id=$1`, lifecycleReaderID)
+		exec(`DELETE FROM roles WHERE id=$1`, lifecycleRole)
+		exec(`DELETE FROM principals WHERE id=$1`, lifecycleReaderID)
+	}
+}
+
+func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, owner, bu string) {
+	t.Helper()
+	p, err := runtime.Principal(ctx, lifecycleReaderID, nil)
+	if err != nil || p.Admin {
+		t.Fatalf("reader principal %v", err)
+	}
+	admin, err := runtime.Principal(ctx, owner, nil)
+	if err != nil || !admin.Admin {
+		t.Fatalf("admin principal %v", err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := operator.pool.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	generation := func() string {
+		t.Helper()
+		var value string
+		if err := operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, lifecycleRowID).Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	assertReadable := func(want bool, title string) {
+		t.Helper()
+		row, err := runtime.CustomRecord(ctx, p, lifecycleSet, lifecycleRowID, nil)
+		if want {
+			if err != nil || row.Values["title"].Value() != title {
+				t.Fatalf("tracked shared record %+v %v", row, err)
+			}
+		} else if !errors.Is(err, records.ErrNotFound) {
+			t.Fatalf("stale share allowed: %+v %v", row, err)
+		}
+	}
+	assertCount := func(shares, identities int) {
+		t.Helper()
+		var s, i int
+		err := operator.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM custom_record_shares WHERE table_id=$1),(SELECT count(*) FROM ldv_internal.custom_record_identities WHERE table_id=$1)`, lifecycleTableID).Scan(&s, &i)
+		if err != nil || s != shares || i != identities {
+			t.Fatalf("share/identity count: %d %d %v want %d %d", s, i, err, shares, identities)
+		}
+	}
+	assertAdvertised := func(want bool) {
+		t.Helper()
+		sets, err := runtime.CustomReadSets(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, set := range sets {
+			if set.EntitySet == lifecycleSet {
+				found = true
+			}
+		}
+		if found != want {
+			t.Fatalf("tracked route advertised=%v want=%v", found, want)
+		}
+	}
+	assertReadable(true, "legacy")
+	assertCount(1, 1)
+	assertAdvertised(true)
+	// The application remains read-only, even for local administrators.
+	if err := runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("owned mutation unexpectedly enabled: %v", err)
+	}
+	// No untracked/unknown identity or route rebinding can admit stale shares.
+	currentGeneration := generation()
+	for _, tc := range []struct {
+		q    string
+		args []any
+		code string
+	}{
+		{`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'read')`, []any{lifecycleTableID, lifecycleRowID, owner}, "23503"},
+		{`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle) VALUES($1,$2,$3,'read',true)`, []any{lifecycleTableID, lifecycleRowID, owner}, "23514"},
+		{`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, []any{lifecycleTableID, "7a0a4321-cb72-42c8-9c03-dbafa4123999", owner, currentGeneration}, "23503"},
+		{`UPDATE catalog_record_routes SET allow_owned_lifecycle=false WHERE table_id=$1`, []any{lifecycleTableID}, "23503"},
+		{`UPDATE catalog_record_routes SET relation_name='some_other_relation' WHERE table_id=$1`, []any{lifecycleTableID}, "23503"},
+		{`UPDATE catalog_tables SET primary_id='other_id' WHERE id=$1`, []any{lifecycleTableID}, "23503"},
+	} {
+		_, err := operator.pool.Exec(ctx, tc.q, tc.args...)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != tc.code {
+			t.Fatalf("lifecycle constraint not enforced: %s: %v", tc.q, err)
+		}
+	}
+	for _, q := range []string{
+		"INSERT INTO ldv_internal.custom_record_identities(table_id,record_id,relation_name,primary_id) VALUES(gen_random_uuid(),gen_random_uuid(),'runtime_lifecycle_rows','id')",
+		"UPDATE ldv_internal.custom_record_identities SET record_id=gen_random_uuid()",
+		"DELETE FROM ldv_internal.custom_record_identities",
+		"SELECT ldv_internal.track_owned_identity()",
+		"ALTER TABLE record_data.runtime_lifecycle_rows DISABLE TRIGGER ldv_owned_identity_row",
+		"TRUNCATE record_data.runtime_lifecycle_rows",
+	} {
+		_, err := runtime.pool.Exec(ctx, q)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("runtime lifecycle privilege not denied: %s: %v", q, err)
+		}
+	}
+	// An operator must not truncate a tracked table either.
+	if _, err := operator.pool.Exec(ctx, `TRUNCATE record_data.runtime_lifecycle_rows`); err == nil {
+		t.Fatal("tracked TRUNCATE allowed")
+	}
+	if _, err := runtime.pool.Exec(ctx, `UPDATE record_data.runtime_lifecycle_rows SET id=gen_random_uuid() WHERE id=$1`, lifecycleRowID); err == nil {
+		t.Fatal("primary identity mutation allowed")
+	}
+	assertReadable(true, "legacy")
+	// If physical trigger configuration becomes invalid, read routes
+	// and metadata fail closed, even for a local administrator.
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows DISABLE TRIGGER ldv_owned_identity_row`)
+	if _, err := runtime.CustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); err == nil {
+		t.Fatal("missing lifecycle gate accepted")
+	}
+	assertAdvertised(false)
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ENABLE ALWAYS TRIGGER ldv_owned_identity_row`)
+	assertAdvertised(true)
+	// A missing registry identity excludes the row even for admins.
+	exec(`DELETE FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, lifecycleRowID)
+	if _, err := runtime.CustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("untracked record visible: %v", err)
+	}
+	if _, err := runtime.pool.Exec(ctx, `UPDATE record_data.runtime_lifecycle_rows SET title='bad' WHERE id=$1`, lifecycleRowID); err == nil {
+		t.Fatal("update without identity accepted")
+	}
+	exec(`INSERT INTO ldv_internal.custom_record_identities(table_id,record_id,relation_name,primary_id) VALUES($1,$2,$3,'id')`, lifecycleTableID, lifecycleRowID, lifecycleSet)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, lifecycleRowID, lifecycleReaderID, generation())
+	// Both a physical delete and its cascaded share removal roll back.
+	tx, err := runtime.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM record_data.runtime_lifecycle_rows WHERE id=$1`, lifecycleRowID); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	var n int
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1`, lifecycleTableID).Scan(&n); err != nil || n != 0 {
+		tx.Rollback(ctx)
+		t.Fatalf("transactional cascade %d %v", n, err)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(1, 1)
+	assertReadable(true, "legacy")
+	// Concurrent share insertion holds an actual FK key-share lock.
+	// A deletion must wait and cascade even the just-committed fact.
+	currentGeneration = generation()
+	shareTx, err := operator.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shareTx.Rollback(ctx)
+	if _, err = shareTx.Exec(ctx, `INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, lifecycleRowID, owner, currentGeneration); err != nil {
+		t.Fatal(err)
+	}
+	deleteDone := make(chan error, 1)
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	go func() {
+		_, err := runtime.pool.Exec(deadline, `DELETE FROM record_data.runtime_lifecycle_rows WHERE id=$1`, lifecycleRowID)
+		deleteDone <- err
+	}()
+	waitLock(t, deadline, operator, deleteDone)
+	if err = shareTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-deleteDone; err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 0)
+	// Reuse the identical GUID: a new registry identity never resurrects
+	// the old share, but ordinary authorized owner/admin reads still work.
+	if _, err = runtime.pool.Exec(ctx, `INSERT INTO record_data.runtime_lifecycle_rows VALUES($1,'new',$2,NULL,$3)`, lifecycleRowID, owner, bu); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 1)
+	assertReadable(false, "")
+	newGeneration := generation()
+	if newGeneration == currentGeneration {
+		t.Fatal("reused GUID kept its old generation")
+	}
+	if _, err := operator.pool.Exec(ctx, `INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, lifecycleRowID, lifecycleReaderID, currentGeneration); err == nil {
+		t.Fatal("stale-generation share accepted")
+	} else {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+			t.Fatalf("unexpected stale generation rejection %v", err)
+		}
+	}
+	assertReadable(false, "")
+	if row, err := runtime.CustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); err != nil || row.Values["title"].Value() != "new" {
+		t.Fatalf("recreated identity %+v %v", row, err)
+	}
+	// A delayed share must fail even if deletion and GUID reuse
+	// commit in the same transaction.
+	delTx, err := runtime.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer delTx.Rollback(ctx)
+	if _, err = delTx.Exec(ctx, `DELETE FROM record_data.runtime_lifecycle_rows WHERE id=$1`, lifecycleRowID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = delTx.Exec(ctx, `INSERT INTO record_data.runtime_lifecycle_rows VALUES($1,'newer',$2,NULL,$3)`, lifecycleRowID, owner, bu); err != nil {
+		t.Fatal(err)
+	}
+	shareDone := make(chan error, 1)
+	go func() {
+		_, err := operator.pool.Exec(deadline, `INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, lifecycleRowID, lifecycleReaderID, newGeneration)
+		shareDone <- err
+	}()
+	waitLock(t, deadline, operator, shareDone)
+	if err = delTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var pgErr *pgconn.PgError
+	if err = <-shareDone; !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		t.Fatalf("share of deleted identity: %v", err)
+	}
+	assertCount(0, 1)
+	assertReadable(false, "")
+	if generation() == newGeneration {
+		t.Fatal("same-transaction reuse kept generation")
+	}
+	// A physical cascading delete must execute the same lifecycle
+	// trigger; no special API delete path is needed to clean its shares.
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, lifecycleRowID, lifecycleReaderID, generation())
+	assertReadable(true, "newer")
+	exec(`CREATE TABLE record_data.runtime_lifecycle_parent(id uuid PRIMARY KEY)`)
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ADD COLUMN cascade_parent uuid REFERENCES record_data.runtime_lifecycle_parent(id) ON DELETE CASCADE`)
+	defer func() {
+		exec(`ALTER TABLE record_data.runtime_lifecycle_rows DROP COLUMN cascade_parent`)
+		exec(`DROP TABLE record_data.runtime_lifecycle_parent`)
+	}()
+	exec(`INSERT INTO record_data.runtime_lifecycle_parent VALUES($1)`, lifecycleRowID)
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET cascade_parent=$1 WHERE id=$1`, lifecycleRowID)
+	if _, err := operator.pool.Exec(ctx, `TRUNCATE record_data.runtime_lifecycle_parent CASCADE`); err == nil {
+		t.Fatal("cascaded truncate bypassed lifecycle")
+	}
+	assertCount(1, 1)
+	exec(`DELETE FROM record_data.runtime_lifecycle_parent WHERE id=$1`, lifecycleRowID)
+	assertCount(0, 0)
+	assertReadable(false, "")
+}
+
+// Await a real PostgreSQL lock rather than timing a sleep as proof of
+// concurrency. These tests run serially against a disposable database.
+func waitLock(t *testing.T, ctx context.Context, operator *Store, done <-chan error) {
+	t.Helper()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("expected FK lock, operation finished: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for FK lock")
+		default:
+		}
+		var blocked bool
+		err := operator.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'
+			AND (query LIKE '%runtime_lifecycle_rows%' OR query LIKE '%custom_record_shares%'))`).Scan(&blocked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

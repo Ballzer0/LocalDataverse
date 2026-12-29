@@ -333,7 +333,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 type customRoute struct {
 	tableID, relation, primary string
 	versioned                  bool
-	ownedRead                  bool
+	ownedRead, ownedLifecycle  bool
 }
 
 func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string) (customRoute, error) {
@@ -347,9 +347,9 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	var route customRoute
 	var ownership string
 	var allowDelete, allowUpdate, allowCreate bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead)
+		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -381,7 +381,7 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 			return customRoute{}, err
 		}
 		if !valid {
-			return customRoute{}, fmt.Errorf("user-owned custom route lacks valid private ownership columns")
+			return customRoute{}, fmt.Errorf("user-owned custom route lacks valid private ownership or lifecycle configuration")
 		}
 	}
 	if route.versioned {
