@@ -270,7 +270,7 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
         ) END,CASE WHEN a.allow_multiselect_read THEN `+multiSelectReadValidSQL+` ELSE `+scalarPhysicalColumnSQL+` END, `+choiceDefinitionSQL+`::text
         FROM catalog_attributes a WHERE a.table_id=$1::uuid AND a.logical_name=ANY($2::text[])
  AND (($3='write' AND allow_custom_update) OR ($3='create' AND allow_custom_create))
- AND (NOT $4::boolean OR `+ownedScalarWriteValidSQL("$5")+`)`, route.tableID, fields, op, route.ownedRead, route.relation)
+ AND (NOT $4::boolean OR `+ownedScalarInputValidSQL("$5")+`)`, route.tableID, fields, op, route.ownedRead, route.relation)
 	if err != nil {
 		return nil, err
 	}
@@ -715,7 +715,7 @@ func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		return "", records.ErrInvalidUpdate
 	}
 	values := changes.Fields
-	route, err := loadCustomRoute(ctx, tx, p, entitySet, "create")
+	route, err := loadCustomRouteMode(ctx, tx, p, entitySet, "create", true)
 	if err != nil {
 		return "", err
 	}
@@ -733,6 +733,9 @@ func insertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		suppliedID = &id
 		values = maps.Clone(values)
 		delete(values, route.primary)
+	}
+	if route.ownedRead {
+		return insertOwnedScalarRecord(ctx, tx, p, route, entitySet, suppliedID, urlKey, alternate, values, changes.References)
 	}
 	var conflictColumns []string
 	var resolved resolvedAlternateKey

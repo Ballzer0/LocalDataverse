@@ -473,7 +473,58 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 		t.Fatal(err)
 	}
 	assertCount(0, 0)
-	exec(`UPDATE catalog_record_routes SET allow_owned_update=false,allow_owned_delete=false WHERE table_id=$1`, lifecycleTableID)
+	// Create uses the same narrow active-principal lock under the real
+	// service login, and derives the native owner/BU from trusted facts.
+	exec(`UPDATE catalog_record_routes SET allow_owned_create=true WHERE table_id=$1`, lifecycleTableID)
+	exec(`UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=$1 AND logical_name='title'`, lifecycleTableID)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'create','basic')`, lifecycleRole, lifecycleSet)
+	defer exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='create'`, lifecycleRole, lifecycleSet)
+	p, err = runtime.Principal(ctx, lifecycleReaderID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := records.RecordUpdate{Fields: map[string]records.Scalar{"id": records.TextValue(lifecycleRowID), "title": records.TextValue("created-owned")}}
+	created, err := runtime.CreateCustomRecord(ctx, p, lifecycleSet, create)
+	if err != nil || created != lifecycleRowID {
+		t.Fatalf("restricted owned create %s %v", created, err)
+	}
+	var actualOwner, actualBU string
+	if err = operator.pool.QueryRow(ctx, `SELECT _ldv_owner_id::text,_ldv_business_unit::text FROM record_data.runtime_lifecycle_rows WHERE id=$1`, created).Scan(&actualOwner, &actualBU); err != nil || actualOwner != lifecycleReaderID || actualBU != bu {
+		t.Fatalf("owned creation facts %s %s %v", actualOwner, actualBU, err)
+	}
+	assertCount(0, 1)
+	assertReadable(true, "created-owned")
+	if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 0)
+	// A principal deactivated while creation is waiting on its lock
+	// must not be able to create using the earlier authenticated snapshot.
+	deactivate, err := operator.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deactivate.Rollback(ctx)
+	if _, err = deactivate.Exec(ctx, `UPDATE principals SET active=false WHERE id=$1`, lifecycleReaderID); err != nil {
+		t.Fatal(err)
+	}
+	createCtx, cancelCreate := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelCreate()
+	createDone := make(chan error, 1)
+	go func() { _, err := runtime.CreateCustomRecord(createCtx, p, lifecycleSet, create); createDone <- err }()
+	waitLock(t, createCtx, operator, createDone)
+	if err = deactivate.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer exec(`UPDATE principals SET active=true WHERE id=$1`, lifecycleReaderID)
+	if err = <-createDone; !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("deactivated caller create %v", err)
+	}
+	assertCount(0, 0)
+	if _, err = runtime.CreateCustomRecord(ctx, p, lifecycleSet, create); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("stale inactive create %v", err)
+	}
+	exec(`UPDATE catalog_record_routes SET allow_owned_create=false,allow_owned_update=false,allow_owned_delete=false WHERE table_id=$1`, lifecycleTableID)
 }
 
 // Await a real PostgreSQL lock rather than timing a sleep as proof of
@@ -490,7 +541,7 @@ func waitLock(t *testing.T, ctx context.Context, operator *Store, done <-chan er
 		}
 		var blocked bool
 		err := operator.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'
-			AND (query LIKE '%runtime_lifecycle_rows%' OR query LIKE '%custom_record_shares%'))`).Scan(&blocked)
+			AND (query LIKE '%runtime_lifecycle_rows%' OR query LIKE '%custom_record_shares%' OR query LIKE '%lock_active_principal%'))`).Scan(&blocked)
 		if err != nil {
 			t.Fatal(err)
 		}

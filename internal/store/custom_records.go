@@ -346,10 +346,10 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string, allowOwnedDirect bool) (customRoute, error) {
 	var route customRoute
 	var ownership string
-	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update
+	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate, allowOwnedCreate bool
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate)
+		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -358,7 +358,7 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	}
 	enabled := op == "read" || (op == "delete" && allowDelete) || (op == "write" && allowUpdate) || (op == "create" && allowCreate)
 	if route.ownedRead {
-		ownedEnabled := op == "read" || (op == "delete" && allowOwnedDelete && route.ownedLifecycle) || (op == "write" && allowOwnedUpdate && route.ownedLifecycle)
+		ownedEnabled := op == "read" || (op == "delete" && allowOwnedDelete && route.ownedLifecycle) || (op == "write" && allowOwnedUpdate && route.ownedLifecycle) || (op == "create" && allowOwnedCreate && route.ownedLifecycle)
 		if ownership != "UserOwned" || !allowOwnedDirect || !ownedEnabled || allowDelete || allowUpdate || allowCreate || route.versioned {
 			return customRoute{}, records.ErrNotFound
 		}
@@ -392,6 +392,14 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 		}
 		if !valid {
 			return customRoute{}, fmt.Errorf("user-owned custom route lacks valid private ownership or lifecycle configuration")
+		}
+		if op == "create" {
+			if err = tx.QueryRow(ctx, "SELECT "+ownedCreateConfigurationSQL("$1"), route.relation).Scan(&valid); err != nil {
+				return customRoute{}, err
+			}
+			if !valid {
+				return customRoute{}, fmt.Errorf("owned create configuration could assign unauthorized relationship data")
+			}
 		}
 		if op == "write" {
 			if err = tx.QueryRow(ctx, "SELECT "+ownedUpdateConfigurationSQL("$1"), route.relation).Scan(&valid); err != nil {
@@ -626,14 +634,16 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		SELECT r.*,(r.allow_delete AND `+safeRecordEffectRootSQL("'record_data'", "r.relation_name", true)+`) OR
 		(r.allow_owned_delete AND `+ownedDeleteConfigurationSQL("r.relation_name")+`) AS readable_delete,
 		((r.allow_update AND `+safeRecordEffectRootSQL("'record_data'", "r.relation_name", false)+`) OR
-		(r.allow_owned_update AND `+ownedUpdateConfigurationSQL("r.relation_name")+`)) AS readable_update
+		(r.allow_owned_update AND `+ownedUpdateConfigurationSQL("r.relation_name")+`)) AS readable_update,
+		(r.allow_create OR (r.allow_owned_create AND `+ownedCreateConfigurationSQL("r.relation_name")+`)) AS readable_create
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		WHERE (t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
 			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`)
 	)
-	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.allow_create,
+	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.readable_create,
 		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
-        COALESCE((r.allow_create AND a.allow_custom_create) OR (r.readable_update AND a.allow_custom_update AND (NOT r.allow_owned_read OR `+ownedScalarWriteValidSQL("r.relation_name")+`)),false)
+        COALESCE(((r.readable_create AND a.allow_custom_create) OR (r.readable_update AND a.allow_custom_update))
+			AND (NOT r.allow_owned_read OR `+ownedScalarInputValidSQL("r.relation_name")+`),false)
 		FROM read_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
 		ORDER BY t.entity_set_name COLLATE "C",a.logical_name COLLATE "C"`)

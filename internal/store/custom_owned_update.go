@@ -25,7 +25,7 @@ func ownedUpdateConfigurationSQL(relation string) string {
 // Require an ordinary writable native field, not a physical FK member
 // disguised as scalar metadata. Others use the existing typed validation.
 // The caller supplies a trusted relation expression and catalog alias a.
-func ownedScalarWriteValidSQL(relation string) string {
+func ownedScalarInputValidSQL(relation string) string {
 	return `EXISTS(SELECT 1 FROM pg_catalog.pg_class physical JOIN pg_catalog.pg_namespace ns ON ns.oid=physical.relnamespace
 		JOIN pg_catalog.pg_attribute pa ON pa.attrelid=physical.oid AND pa.attname=a.logical_name
 		WHERE ns.nspname='record_data' AND physical.relname=` + relation + `

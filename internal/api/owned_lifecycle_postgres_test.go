@@ -132,4 +132,5 @@ func testOwnedLifecycleReads(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	testOwnedDelete(t, ctx, db, request, base, f)
 	testOwnedUpdateEffects(t, ctx, db, request, base, f)
 	testOwnedScalarUpdate(t, ctx, db, request, base, f)
+	testOwnedScalarCreate(t, ctx, db, request, base, f)
 }
