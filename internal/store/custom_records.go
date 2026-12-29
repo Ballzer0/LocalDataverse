@@ -57,6 +57,7 @@ func validCustomPage(request records.PageRequest) bool {
 type relatedConstraint struct {
 	column, parentID                   string
 	bridge, bridgeSource, bridgeTarget string
+	ownedScope                         bool // only an explicitly authorized scoped ordinary collection
 }
 
 func (c relatedConstraint) predicate(primary string, param int) string {
@@ -142,7 +143,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	if id != "" && alternate != nil {
 		return records.RecordPage{}, records.ErrInvalidAlternateKey
 	}
-	if route.ownedRead && related != nil {
+	if related != nil && (id != "" || alternate != nil || (route.ownedRead && !related.ownedScope) || (related.ownedScope && related.bridge != "")) {
 		return records.RecordPage{}, records.ErrNotFound
 	}
 	relation, primary := route.relation, route.primary
@@ -238,10 +239,10 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 			return records.RecordPage{Rows: []records.Record{}, Count: count}, nil
 		}
 		if request.After != "" {
-			if route.ownedRead && order.terms[0].column == order.key {
+			if (route.ownedRead || (related != nil && related.ownedScope)) && order.terms[0].column == order.key {
 				// Key-only order normally needs no sort-field anchor. Owned
 				// scopes also require the anchor to remain visible after
-				// changes to ownership, business unit or role grants.
+				// authorization or relationship membership changes.
 				var exists bool
 				anchorArgs := append(append([]any(nil), args...), request.After)
 				if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+from+where+" AND "+keyColumn+fmt.Sprintf("=$%d::uuid)", len(anchorArgs)), anchorArgs...).Scan(&exists); err != nil {
@@ -338,9 +339,9 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 	return loadCustomRouteMode(ctx, tx, p, entitySet, op, false)
 }
 
-// Only audited direct record, structural property and forward navigation
-// reads may opt into owned scopes. Collection traversal checks its
-// relationship gate separately; mutation paths use the organization-owned loader.
+// Only audited record, structural property and ordinary navigation reads
+// may opt into owned scopes. Each relationship direction checks its own
+// explicit gate; mutation paths use the organization-owned loader.
 func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string, allowOwnedDirect bool) (customRoute, error) {
 	var route customRoute
 	var ownership string

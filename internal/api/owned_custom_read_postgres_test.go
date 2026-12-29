@@ -496,6 +496,7 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	// Return to the default-disabled mapping and check the original
 	// mutation gates, including the atomic changeset below.
 	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_read=false WHERE id=$1`, relationshipID)
+	testOwnedReverseCollections(t, ctx, db, request, base, ownedReverseFixture{childTable: table, parentTable: otherTable, lookup: lookupID, relationship: relationshipID, directRole: directRole, childSet: setName, groupRole: groupRole, id: id})
 	_, _ = get(key(1)+"/parent", "admin", 404)
 	request("PATCH", key(1), "admin", `{"title":"no"}`, 404, nil)
 	request("POST", path, "admin", `{"title":"no"}`, 404, nil)
