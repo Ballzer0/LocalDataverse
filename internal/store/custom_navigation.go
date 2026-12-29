@@ -87,7 +87,7 @@ func addLookupBindings(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) e
 		FROM candidates c JOIN catalog_tables s ON s.id=c.source_id JOIN catalog_tables t ON t.id=c.target_id
 		JOIN catalog_record_routes sr ON sr.table_id=s.id
 		JOIN catalog_record_routes tr ON tr.table_id=t.id
-		WHERE c.matches=1 AND (
+		WHERE c.matches=1 AND (NOT c.many OR `+nativeBridgeTableSQL("c.bridge")+`) AND (
 			(s.ownership='OrganizationOwned' AND t.ownership='OrganizationOwned') OR
 			(c.owned_navigation AND (
 				(c.many AND c.bridge<>sr.relation_name AND c.bridge<>tr.relation_name AND

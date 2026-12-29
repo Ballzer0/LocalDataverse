@@ -42,6 +42,7 @@ func testOwnedUpdateEffects(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`INSERT INTO catalog_record_routes(table_id,relation_name,allow_update,allow_create) VALUES($1,$2,true,true)`, rootID, rootSet)
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','global'),($1,$2,'write','global')`, f.directRole, rootSet)
 	defer func() {
+		exec(`DROP VIEW IF EXISTS record_data.owned_update_alias`)
 		exec(`ALTER TABLE record_data.owned_read_rows DROP COLUMN IF EXISTS effect_link`)
 		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, f.directRole, rootSet)
 		exec(`DELETE FROM catalog_record_routes WHERE table_id=$1`, rootID)
@@ -132,13 +133,59 @@ func testOwnedUpdateEffects(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	// PostgreSQL UPDATE on an inheritance parent also reaches its
 	// children. A native FK isn't necessary for this effect.
 	exec(`ALTER TABLE record_data.owned_read_rows INHERIT record_data.owned_update_roots`)
-	capability(false)
-	request("PATCH", root+"("+f.id(4)+")", "admin", `{"title":"forbidden-inherited"}`, 500, star)
+	assertUnadvertised := func() {
+		t.Helper()
+		_, raw := request("GET", base+"$metadata", "admin", "", 200, nil)
+		if strings.Contains(raw, `EntitySet Name="`+rootSet+`"`) {
+			t.Fatal("invalid physical root advertised")
+		}
+	}
+	assertUnadvertised()
+	inherited := root + "(" + f.id(4) + ")"
+	request("GET", inherited, "reader", "", 500, nil)
+	request("GET", root+"?$count=true", "reader", "", 500, nil)
+	request("GET", inherited+"/title/$value", "reader", "", 500, nil)
+	request("GET", base+f.childSet+"("+f.id(4)+")", "admin", "", 500, nil)
+	request("PATCH", inherited, "admin", `{"title":"forbidden-inherited"}`, 500, star)
 	var inheritedTitle string
 	if err := db.QueryRow(ctx, `SELECT title FROM ONLY record_data.owned_read_rows WHERE id=$1`, f.id(4)).Scan(&inheritedTitle); err != nil || inheritedTitle != "outside" {
 		t.Fatalf("inheritance affected an owned row %q %v", inheritedTitle, err)
 	}
 	exec(`ALTER TABLE record_data.owned_read_rows NO INHERIT record_data.owned_update_roots`)
+	capability(true)
+	request("GET", inherited, "reader", "", 404, nil)
+	// A view of the protected table is not an independent native route.
+	// The requester's global privileges on the alias cannot expose it.
+	exec(`CREATE VIEW record_data.owned_update_alias AS SELECT id,title FROM record_data.owned_read_rows`)
+	exec(`UPDATE catalog_record_routes SET relation_name='owned_update_alias' WHERE table_id=$1`, rootID)
+	assertUnadvertised()
+	request("GET", inherited, "reader", "", 500, nil)
+	request("GET", root+"/$count", "reader", "", 500, nil)
+	request("GET", inherited+"/title", "reader", "", 500, nil)
+	request("PATCH", inherited, "admin", `{"title":"forbidden-view"}`, 500, star)
+	media, body = batchBody(t, batchGET(inherited), batchGET(base+"WhoAmI"))
+	h, raw = request("POST", base+"$batch", "reader", body, 200, http.Header{"Content-Type": {media}}, "odata.continue-on-error")
+	reads := readBatchResults(t, 200, h, io.NopCloser(strings.NewReader(raw)))
+	if len(reads) != 2 || reads[0].status != 500 || reads[1].status != 200 || strings.Contains(reads[0].body, "outside") {
+		t.Fatalf("physical alias batch %+v", reads)
+	}
+	exec(`UPDATE catalog_record_routes SET relation_name=$2 WHERE table_id=$1`, rootID, rootSet)
+	exec(`DROP VIEW record_data.owned_update_alias`)
+	// A UUID column with a unique index is not the registered primary key.
+	exec(`ALTER TABLE record_data.owned_update_roots DROP CONSTRAINT owned_update_roots_pkey, ADD UNIQUE(id)`)
+	assertUnadvertised()
+	request("GET", row, "reader", "", 500, nil)
+	request("PATCH", row, "admin", `{"title":"forbidden-key"}`, 500, star)
+	exec(`ALTER TABLE record_data.owned_update_roots ADD PRIMARY KEY(id)`)
+	capability(true)
+	request("GET", row, "reader", "", 200, nil)
+	// Rewrite rules can forward a mutation to another relation even
+	// without a foreign key. They invalidate otherwise ordinary routes.
+	exec(`CREATE RULE owned_update_rewrite AS ON UPDATE TO record_data.owned_update_roots DO INSTEAD NOTHING`)
+	assertUnadvertised()
+	request("GET", row, "reader", "", 500, nil)
+	request("PATCH", row, "admin", `{"title":"forbidden-rule"}`, 500, star)
+	exec(`DROP RULE owned_update_rewrite ON record_data.owned_update_roots`)
 	capability(true)
 	// Built-in Account updates must not cascade into a protected table.
 	exec(`ALTER TABLE accounts ADD CONSTRAINT owned_effect_account_key UNIQUE(id,name)`)
@@ -159,4 +206,19 @@ func testOwnedUpdateEffects(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	}
 	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT owned_effect_account_fk`)
 	request("PATCH", account, "admin", `{"name":"safe-account"}`, 204, nil)
+	// Built-in Accounts is not a custom route; use ONLY to avoid
+	// accidentally reading or mutating an unregistered inherited row.
+	exec(`CREATE TABLE record_data.account_inherited_test () INHERITS (public.accounts)`)
+	defer exec(`DROP TABLE record_data.account_inherited_test`)
+	exec(`INSERT INTO record_data.account_inherited_test(id,owner_id,business_unit,name,secret)
+		SELECT $1,owner_id,business_unit,'inherited account secret','inherited private secret' FROM ONLY accounts WHERE id=$2`, missing, id)
+	inheritedAccount := base + "accounts(" + missing + ")"
+	request("GET", inheritedAccount, "admin", "", 404, nil)
+	request("PATCH", inheritedAccount, "admin", `{"name":"forbidden"}`, 404, nil)
+	request("DELETE", inheritedAccount, "admin", "", 404, nil)
+	_, raw = request("GET", base+"accounts", "admin", "", 200, nil)
+	if strings.Contains(raw, "inherited account secret") || strings.Contains(raw, "inherited private secret") {
+		t.Fatal("inherited account leaked through collection")
+	}
+	request("GET", account, "admin", "", 200, nil)
 }

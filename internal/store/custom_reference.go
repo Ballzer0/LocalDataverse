@@ -209,6 +209,7 @@ func referenceForeignKeySQL(sourceRelation, column, targetRelation, targetPrimar
 		JOIN pg_catalog.pg_attribute sa ON sa.attrelid=src.oid AND sa.attname=` + column + `
 		JOIN pg_catalog.pg_attribute da ON da.attrelid=dst.oid AND da.attname=` + targetPrimary + `
 		WHERE sn.nspname='record_data' AND dn.nspname='record_data' AND src.relname=` + sourceRelation + ` AND dst.relname=` + targetRelation + `
+		AND ` + isolatedNativeTableSQL("src") + ` AND ` + isolatedNativeTableSQL("dst") + `
 		AND fk.contype='f' AND fk.convalidated AND fk.conkey=ARRAY[sa.attnum] AND fk.confkey=ARRAY[da.attnum]
 		AND NOT sa.attisdropped AND NOT da.attisdropped AND sa.attgenerated=''
 		AND sa.atttypid='pg_catalog.uuid'::regtype AND da.atttypid='pg_catalog.uuid'::regtype

@@ -174,6 +174,15 @@ func testOwnedManyToMany(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	if len(results) != 2 || results[0].status != 200 || results[0].body != "3" || results[1].status != 200 || results[1].body != "1" {
 		t.Fatalf("owned bridge batch %+v", results)
 	}
+	// Neither a validated FK on the bridge parent nor row grants on
+	// both endpoints legitimize edges inherited from another table.
+	exec(`CREATE TABLE record_data.owned_inherited_edges () INHERITS (record_data.owned_read_bridge)`)
+	exec(`INSERT INTO record_data.owned_inherited_edges VALUES($1,$2)`, f.id(4), f.id(2))
+	assertBindings(false)
+	get(collection, "reader", 500)
+	get(reverse, "admin", 500)
+	exec(`DROP TABLE record_data.owned_inherited_edges`)
+	assertBindings(true)
 	exec(`ALTER TABLE record_data.owned_read_bridge DROP CONSTRAINT owned_read_bridge_right_id_fkey`)
 	get(collection, "admin", 500)
 	get(reverse, "admin", 500)

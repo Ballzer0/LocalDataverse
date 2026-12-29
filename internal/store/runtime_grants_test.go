@@ -104,6 +104,16 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 		exec(`DELETE FROM catalog_tables WHERE id=$1`, table)
 		exec(`DROP TABLE record_data.runtime_grants_rows,record_data.runtime_grants_private`)
 	}()
+	exec(`CREATE TABLE record_data.runtime_grants_inherited () INHERITS (record_data.runtime_grants_rows)`)
+	if err = s.GrantRuntime(ctx, role); err == nil {
+		t.Fatal("inherited registered runtime route accepted")
+	}
+	exec(`DROP TABLE record_data.runtime_grants_inherited`)
+	exec(`CREATE TABLE record_data.runtime_grants_inherited_edge () INHERITS (record_data.runtime_grants_bridge)`)
+	if err = s.GrantRuntime(ctx, role); err == nil {
+		t.Fatal("inherited private bridge accepted")
+	}
+	exec(`DROP TABLE record_data.runtime_grants_inherited_edge`)
 	cleanupLifecycle := setupOwnedLifecycleFixture(t, ctx, s, principal, unit)
 	defer cleanupLifecycle()
 	// Preexisting column-level grants and unrelated data grants must fail,

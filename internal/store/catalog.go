@@ -24,7 +24,7 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 			AND EXISTS (SELECT 1 FROM catalog_attributes pk WHERE pk.table_id=tbl.id
 				AND pk.logical_name=tbl.primary_id AND pk.attribute_type='Uniqueidentifier'
 				AND pk.is_primary_id AND NOT pk.is_secured)
-		THEN `+versionConfigurationSQL("route.relation_name")+` ELSE false END
+		THEN `+nativeRecordTableSQL("route.relation_name", "tbl.primary_id")+` AND `+versionConfigurationSQL("route.relation_name")+` ELSE false END
 		FROM catalog_tables tbl LEFT JOIN catalog_record_routes route ON route.table_id=tbl.id
 		WHERE $1='' OR tbl.logical_name=$1 OR tbl.id::text=$1 ORDER BY tbl.logical_name`, key)
 	if err != nil {

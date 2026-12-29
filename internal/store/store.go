@@ -118,7 +118,7 @@ const accountQuery = `SELECT a.id::text,COALESCE(a.owner_id::text,''),a.business
  ) SELECT id::text FROM ancestors),
  EXISTS(SELECT 1 FROM account_shares sh WHERE sh.account_id=a.id AND sh.operation=$4::text
  AND ((NOT sh.grantee_is_team AND sh.grantee_id=$1::uuid) OR (sh.grantee_is_team AND sh.grantee_id::text=ANY($3::text[]))))
- FROM accounts a`
+ FROM ONLY accounts a`
 
 type scanner interface{ Scan(...any) error }
 
@@ -242,7 +242,7 @@ func (s *Store) PatchAccount(ctx context.Context, p security.Principal, id strin
 	if secret != nil {
 		nv = *secret
 	}
-	_, e = tx.Exec(ctx, `UPDATE accounts SET name=COALESCE($2::text,name),secret=CASE WHEN $3::bool THEN $4::text ELSE secret END WHERE id=$1::uuid`, id, name, secret != nil, nv)
+	_, e = tx.Exec(ctx, `UPDATE ONLY accounts SET name=COALESCE($2::text,name),secret=CASE WHEN $3::bool THEN $4::text ELSE secret END WHERE id=$1::uuid`, id, name, secret != nil, nv)
 	if e != nil {
 		return fmt.Errorf("update account: %w", e)
 	}
@@ -260,7 +260,7 @@ func (s *Store) DeleteAccount(ctx context.Context, p security.Principal, id stri
 	if e = validateRecordEffectsOnOwnedRoutes(ctx, tx, "public", "accounts", true); e != nil {
 		return e
 	}
-	if _, e = tx.Exec(ctx, `DELETE FROM accounts WHERE id=$1::uuid`, id); e != nil {
+	if _, e = tx.Exec(ctx, `DELETE FROM ONLY accounts WHERE id=$1::uuid`, id); e != nil {
 		return e
 	}
 	return tx.Commit(ctx)

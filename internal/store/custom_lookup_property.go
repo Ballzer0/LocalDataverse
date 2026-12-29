@@ -36,7 +36,9 @@ var lookupPropertyValidSQL = `EXISTS (
       AND a.logical_name ~ '^[a-z][a-z0-9_]{0,62}$'
       AND (
         (st.ownership='OrganizationOwned' AND NOT sr.allow_owned_read
-          AND tt.ownership='OrganizationOwned' AND NOT tr.allow_owned_read)
+          AND tt.ownership='OrganizationOwned' AND NOT tr.allow_owned_read
+		  AND ` + nativeRecordTableSQL("sr.relation_name", "st.primary_id") + `
+		  AND ` + nativeRecordTableSQL("tr.relation_name", "tt.primary_id") + `)
         OR (a.allow_owned_lookup_property_read AND rel.allow_owned_forward_read
           AND (sr.allow_owned_read OR tr.allow_owned_read)
           AND ` + lookupPropertyRouteSQL("st", "sr") + `
@@ -53,7 +55,7 @@ var lookupPropertyValidSQL = `EXISTS (
 // GUID is source field data, but its registered storage must be valid before
 // advertising the property or authorizing any projected reference.
 func lookupPropertyRouteSQL(table, route string) string {
-	return "((" + table + ".ownership='OrganizationOwned' AND NOT " + route + ".allow_owned_read) OR (" +
+	return "((" + table + ".ownership='OrganizationOwned' AND NOT " + route + ".allow_owned_read AND " + nativeRecordTableSQL(route+".relation_name", table+".primary_id") + ") OR (" +
 		table + ".ownership='UserOwned' AND " + route + ".allow_owned_read AND " +
 		ownedReadConfigurationSQL(route+".relation_name", table+".primary_id") + "))"
 }

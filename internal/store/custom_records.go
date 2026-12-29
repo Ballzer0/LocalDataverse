@@ -376,6 +376,15 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	if !recordIdentifier.MatchString(route.relation) || !recordIdentifier.MatchString(route.primary) {
 		return customRoute{}, fmt.Errorf("invalid custom record route")
 	}
+	if !route.ownedRead {
+		var valid bool
+		if err := tx.QueryRow(ctx, "SELECT "+nativeRecordTableSQL("$1", "$2"), route.relation, route.primary).Scan(&valid); err != nil {
+			return customRoute{}, err
+		}
+		if !valid {
+			return customRoute{}, fmt.Errorf("custom route lacks an isolated native table and immediate UUID primary key")
+		}
+	}
 	if route.ownedRead {
 		var valid bool
 		if err = tx.QueryRow(ctx, "SELECT "+ownedReadConfigurationSQL("$1", "$2"), route.relation, route.primary).Scan(&valid); err != nil {
@@ -610,7 +619,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		(r.allow_owned_delete AND `+ownedDeleteConfigurationSQL("r.relation_name")+`) AS readable_delete,
 		(r.allow_update AND `+safeRecordEffectRootSQL("'record_data'", "r.relation_name", false)+`) AS readable_update
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE (t.ownership='OrganizationOwned' AND NOT r.allow_owned_read)
+		WHERE (t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
 			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`)
 	)
 	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.allow_create,

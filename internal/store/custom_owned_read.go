@@ -14,11 +14,8 @@ import (
 func ownedReadConfigurationSQL(relation, primary string) string {
 	return `EXISTS(SELECT 1 FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-		WHERE n.nspname='record_data' AND c.relname=` + relation + ` AND c.relkind='r'
-		AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute pk JOIN pg_catalog.pg_constraint k
-			ON k.conrelid=pk.attrelid AND k.contype='p' AND k.conkey=ARRAY[pk.attnum]
-			WHERE pk.attrelid=c.oid AND pk.attname=` + primary + `
-			AND pk.atttypid='pg_catalog.uuid'::regtype AND pk.attnotnull AND NOT pk.attisdropped)
+		WHERE n.nspname='record_data' AND c.relname=` + relation + ` AND ` + isolatedNativeTableSQL("c") + `
+		AND ` + nativeGUIDPrimarySQL("c", primary) + `
 		AND (SELECT count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid
 		AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated='' AND a.atttypid='pg_catalog.uuid'::regtype
 		AND ((a.attname='_ldv_business_unit' AND a.attnotnull) OR

@@ -89,6 +89,15 @@ func runtimeRelations(ctx context.Context, tx pgx.Tx) ([]runtimeRelation, map[ui
 	// Registration and bridge opt-in are migration-controlled. This is a
 	// service capability, not an end-user grant. Go still authorizes each
 	// operation, including denials on routes whose write opt-ins are off.
+	var invalidRoute bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.catalog_record_routes r
+		JOIN public.catalog_tables t ON t.id=r.table_id
+		WHERE NOT `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)`).Scan(&invalidRoute); err != nil {
+		return nil, nil, err
+	}
+	if invalidRoute {
+		return nil, nil, errors.New("invalid native record route")
+	}
 	rows, err := tx.Query(ctx, `SELECT relation_name FROM public.catalog_record_routes
 		UNION SELECT intersect_entity_name FROM public.catalog_many_to_many_relationships WHERE allow_record_navigation
 		ORDER BY 1`)
@@ -111,7 +120,7 @@ func runtimeRelations(ctx context.Context, tx pgx.Tx) ([]runtimeRelation, map[ui
 	for _, r := range relations {
 		var relOID uint32
 		err = tx.QueryRow(ctx, `SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-			WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'`, r.schema, r.name).Scan(&relOID)
+			WHERE n.nspname=$1 AND c.relname=$2 AND `+isolatedNativeTableSQL("c"), r.schema, r.name).Scan(&relOID)
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid physical runtime relation: %w", err)
 		}
