@@ -96,6 +96,11 @@ func resolveAlternateKey(ctx context.Context, tx pgx.Tx, p security.Principal, r
 		out.values[name] = value
 		switch c.kind {
 		case "LookupValue":
+			// Keep new owned aliases out of all alternate-key paths,
+			// including mutation sources on organization-owned tables.
+			if c.ownedLookup {
+				return out, records.ErrInvalidAlternateKey
+			}
 			id, valid := value.GUID()
 			if !valid || !validCustomGUID(id) {
 				return out, records.ErrInvalidAlternateKey

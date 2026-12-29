@@ -26,6 +26,7 @@ var recordIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 type customColumn struct {
 	name, kind       string
 	secured, primary bool
+	ownedLookup      bool // separately opted-in lookup alias, not an alternate key
 }
 
 func (s *Store) CustomRecord(ctx context.Context, p security.Principal, entitySet, id string, selected map[string]bool) (records.Record, error) {
@@ -117,7 +118,7 @@ const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','P
         )`
 
 func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.allow_multiselect_read THEN 'MultiSelect' WHEN a.allow_lookup_property_read THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.allow_multiselect_read THEN 'MultiSelect' WHEN a.allow_lookup_property_read THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.allow_owned_lookup_property_read,
         CASE WHEN a.allow_multiselect_read THEN `+multiSelectReadValidSQL+` WHEN a.allow_lookup_property_read THEN `+lookupPropertyValidSQL+` ELSE `+scalarPhysicalColumnSQL+` END, a.attribute_type <> 'Picklist' OR `+choiceDefinitionSQL+` IS NOT NULL
         FROM catalog_attributes a WHERE a.table_id=$1::uuid ORDER BY a.logical_name`, tableID)
 	if err != nil {
@@ -125,7 +126,7 @@ func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]custom
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (c customColumn, e error) {
 		var physicalTypeMatches, choiceDefined bool
-		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary, &physicalTypeMatches, &choiceDefined)
+		e = r.Scan(&c.name, &c.kind, &c.secured, &c.primary, &c.ownedLookup, &physicalTypeMatches, &choiceDefined)
 		if e == nil && !physicalTypeMatches {
 			e = fmt.Errorf("custom scalar attribute does not match its physical PostgreSQL type")
 		} else if e == nil && !choiceDefined {

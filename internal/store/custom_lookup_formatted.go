@@ -13,8 +13,9 @@ import (
 )
 
 type lookupDisplayGroup struct {
-	columns []string
-	ids     map[string]bool
+	columns    []string
+	ids        map[string]bool
+	allowOwned bool
 }
 
 // addLookupAnnotations uses only the already-authorized source
@@ -24,10 +25,12 @@ type lookupDisplayGroup struct {
 // those checks. Group by target route to avoid per-record queries.
 func addLookupAnnotations(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, projected []customColumn, rows []records.Record, options records.AnnotationOptions) error {
 	wanted := make(map[string]map[string]bool)
+	owned := make(map[string]bool)
 	for _, column := range projected {
 		if column.kind != "LookupValue" {
 			continue
 		}
+		owned[column.name] = column.ownedLookup
 		for _, row := range rows {
 			value := row.Values[column.wireName()]
 			if value.IsNull() {
@@ -96,12 +99,13 @@ func addLookupAnnotations(ctx context.Context, tx pgx.Tx, p security.Principal, 
 			group = &lookupDisplayGroup{ids: make(map[string]bool)}
 			groups[m.set] = group
 		}
+		group.allowOwned = group.allowOwned || owned[m.column]
 		group.columns = append(group.columns, m.column)
 		maps.Copy(group.ids, wanted[m.column])
 	}
 	for _, set := range slices.Sorted(maps.Keys(groups)) {
 		group := groups[set]
-		target, err := loadCustomRoute(ctx, tx, p, set, "read")
+		target, err := loadCustomRouteMode(ctx, tx, p, set, "read", group.allowOwned)
 		if errors.Is(err, records.ErrForbidden) || errors.Is(err, records.ErrNotFound) {
 			continue // preserve authorized source GUID; never expose name
 		}
@@ -120,7 +124,7 @@ func addLookupAnnotations(ctx context.Context, tx pgx.Tx, p security.Principal, 
 				return err
 			}
 		}
-		labels, err := readLookupNames(ctx, tx, target, name, group.ids)
+		labels, err := readLookupNames(ctx, tx, p, target, set, name, group.ids)
 		if err != nil {
 			return err
 		}
@@ -176,12 +180,17 @@ func readablePrimaryName(ctx context.Context, tx pgx.Tx, p security.Principal, t
 	return name, nil
 }
 
-func readLookupNames(ctx context.Context, tx pgx.Tx, target customRoute, name string, ids map[string]bool) (map[string]string, error) {
+func readLookupNames(ctx context.Context, tx pgx.Tx, p security.Principal, target customRoute, set, name string, ids map[string]bool) (map[string]string, error) {
 	// All identifiers are validated catalog identifiers, not URI data.
 	relation := pgx.Identifier{"record_data", target.relation}.Sanitize()
-	key := pgx.Identifier{target.primary}.Sanitize()
-	field := pgx.Identifier{name}.Sanitize()
-	found, err := tx.Query(ctx, "SELECT "+key+"::text,"+field+"::text FROM "+relation+" WHERE "+key+"=ANY($1::uuid[])", slices.Sorted(maps.Keys(ids)))
+	key := pgx.Identifier{customRecordSource, target.primary}.Sanitize()
+	field := pgx.Identifier{customRecordSource, name}.Sanitize()
+	args := []any{slices.Sorted(maps.Keys(ids))}
+	where := key + "=ANY($1::uuid[])"
+	if target.ownedRead {
+		where += " AND " + ownedReadPredicate(p, set, target, &args)
+	}
+	found, err := tx.Query(ctx, "SELECT "+key+"::text,"+field+"::text FROM "+relation+" AS "+customRecordSource+" WHERE "+where, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -14,11 +14,11 @@ func (c customColumn) wireName() string {
 }
 
 // An opted-in lookup must be a single-target ordinary relationship between
-// registered organization-owned routes, with a validated UUID FK to the
+// registered readable routes, with a validated UUID FK to the
 // target's unsecured primary key. An arbitrary UUID column is not a lookup.
 // This expression uses only the migration-owned attribute alias a; the same
 // gate is used by record reads and CSDL. No caller or target-row data is read.
-const lookupPropertyValidSQL = `EXISTS (
+var lookupPropertyValidSQL = `EXISTS (
     SELECT 1 FROM catalog_one_to_many_relationships rel
     JOIN catalog_record_routes sr ON sr.table_id=a.table_id
     JOIN catalog_record_routes tr ON tr.table_id=rel.referenced_table_id
@@ -34,10 +34,26 @@ const lookupPropertyValidSQL = `EXISTS (
     WHERE rel.referencing_attribute_id=a.id AND rel.allow_record_navigation
       AND a.attribute_type='Lookup' AND NOT a.is_primary_id
       AND a.logical_name ~ '^[a-z][a-z0-9_]{0,62}$'
-      AND st.ownership='OrganizationOwned' AND tt.ownership='OrganizationOwned'
+      AND (
+        (st.ownership='OrganizationOwned' AND NOT sr.allow_owned_read
+          AND tt.ownership='OrganizationOwned' AND NOT tr.allow_owned_read)
+        OR (a.allow_owned_lookup_property_read AND rel.allow_owned_forward_read
+          AND (sr.allow_owned_read OR tr.allow_owned_read)
+          AND ` + lookupPropertyRouteSQL("st", "sr") + `
+          AND ` + lookupPropertyRouteSQL("tt", "tr") + `)
+      )
       AND pk.attribute_type='Uniqueidentifier' AND pk.is_primary_id AND NOT pk.is_secured
       AND (SELECT count(*) FROM catalog_lookup_targets l WHERE l.attribute_id=a.id)=1
       AND fk.contype='f' AND fk.convalidated AND fk.conkey=ARRAY[sa.attnum] AND fk.confkey=ARRAY[da.attnum]
       AND NOT sa.attisdropped AND NOT da.attisdropped AND sa.attgenerated=''
       AND sa.atttypid='pg_catalog.uuid'::regtype AND da.atttypid='pg_catalog.uuid'::regtype
 )`
+
+// Route validity is independent of caller grants. For an owned target the
+// GUID is source field data, but its registered storage must be valid before
+// advertising the property or authorizing any projected reference.
+func lookupPropertyRouteSQL(table, route string) string {
+	return "((" + table + ".ownership='OrganizationOwned' AND NOT " + route + ".allow_owned_read) OR (" +
+		table + ".ownership='UserOwned' AND " + route + ".allow_owned_read AND " +
+		ownedReadConfigurationSQL(route+".relation_name", table+".primary_id") + "))"
+}
