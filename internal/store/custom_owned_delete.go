@@ -48,19 +48,9 @@ func deleteOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		if id != "" {
 			return records.ErrInvalidAlternateKey
 		}
-		if !security.HasPrivilege(p, entitySet, "read") {
-			return records.ErrForbidden
-		}
-		resolved, err := resolveAlternateKey(ctx, tx, p, route, entitySet, alternate)
+		resolved, err := resolveOwnedScalarMutationKey(ctx, tx, p, route, entitySet, alternate)
 		if err != nil {
 			return err
-		}
-		// This first alternate DELETE contract is scalar-only, even if a
-		// future metadata configuration admits an ordinary lookup alias.
-		for _, value := range resolved.values {
-			if _, lookup := value.GUID(); lookup {
-				return records.ErrInvalidAlternateKey
-			}
 		}
 		args = resolved.args
 		where = "(" + resolved.predicate + ") AND " + ownedReadPredicate(p, entitySet, route, &args)

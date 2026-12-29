@@ -32,12 +32,13 @@ func setupOwnedLifecycleFixture(t *testing.T, ctx context.Context, s *Store, own
 	exec(`INSERT INTO roles(id) VALUES($1)`, lifecycleRole)
 	exec(`INSERT INTO principal_roles VALUES($1,$2)`, lifecycleReaderID, lifecycleRole)
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, lifecycleRole, lifecycleSet)
-	exec(`CREATE TABLE record_data.runtime_lifecycle_rows(id uuid PRIMARY KEY,title text UNIQUE,_ldv_owner_id uuid,_ldv_owner_team uuid,_ldv_business_unit uuid NOT NULL)`)
+	exec(`CREATE TABLE record_data.runtime_lifecycle_rows(id uuid PRIMARY KEY,title text UNIQUE,_ldv_owner_id uuid,_ldv_owner_team uuid,_ldv_business_unit uuid NOT NULL,note text)`)
 	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name)
 		VALUES($1,'runtime_lifecycle_row','RuntimeLifecycleRow',$2,'id','title','UserOwned',$2)`, lifecycleTableID, lifecycleSet)
 	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id) VALUES
 		(gen_random_uuid(),$1,'id','Id','Uniqueidentifier',true),
-		(gen_random_uuid(),$1,'title','Title','String',false)`, lifecycleTableID)
+		(gen_random_uuid(),$1,'title','Title','String',false),
+		(gen_random_uuid(),$1,'note','Note','String',false)`, lifecycleTableID)
 	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'lifecycle_title','LifecycleTitle',1)`, lifecycleKeyID, lifecycleTableID)
 	exec(`INSERT INTO catalog_entity_key_attributes(key_id,table_id,attribute_id,position) SELECT $1,$2,id,1 FROM catalog_attributes WHERE table_id=$2 AND logical_name='title'`, lifecycleKeyID, lifecycleTableID)
 	exec(`INSERT INTO catalog_record_routes(table_id,relation_name,allow_owned_read) VALUES($1,$2,true)`, lifecycleTableID, lifecycleSet)
@@ -468,6 +469,60 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 	}
 	if generation() != writeGeneration {
 		t.Fatal("write changed incarnation")
+	}
+	// Alternate update under the restricted login returns the canonical
+	// identity and must re-evaluate both scopes and key after contention.
+	exec(`UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1 WHERE id=$2`, lifecycleReaderID, lifecycleRowID)
+	alternateWriteKey := records.AlternateKey{"title": records.TextValue("write-ok")}
+	note := records.RecordUpdate{Fields: map[string]records.Scalar{"note": records.TextValue("alternate-ok")}}
+	actual, err := runtime.UpdateCustomRecordByAlternateKey(ctx, p, lifecycleSet, alternateWriteKey, note, nil)
+	if err != nil || actual != lifecycleRowID {
+		t.Fatalf("restricted alternate update %s %v", actual, err)
+	}
+	assertNote := func(want string) {
+		t.Helper()
+		var actual string
+		if err := operator.pool.QueryRow(ctx, `SELECT note FROM record_data.runtime_lifecycle_rows WHERE id=$1`, lifecycleRowID).Scan(&actual); err != nil || actual != want {
+			t.Fatalf("note %q want %q: %v", actual, want, err)
+		}
+	}
+	assertNote("alternate-ok")
+	note = records.RecordUpdate{Fields: map[string]records.Scalar{"note": records.TextValue("must-not-change")}}
+	for _, race := range []struct {
+		q     string
+		value string
+	}{
+		{`UPDATE record_data.runtime_lifecycle_rows SET title=$1 WHERE id=$2`, "renamed"},
+		{`UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1 WHERE id=$2`, owner},
+	} {
+		contender, err := operator.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer contender.Rollback(ctx)
+		if _, err = contender.Exec(ctx, race.q, race.value, lifecycleRowID); err != nil {
+			t.Fatal(err)
+		}
+		raceCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		done := make(chan error, 1)
+		go func() {
+			_, err := runtime.UpdateCustomRecordByAlternateKey(raceCtx, p, lifecycleSet, alternateWriteKey, note, nil)
+			done <- err
+		}()
+		waitLock(t, raceCtx, operator, done)
+		if err = contender.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; !errors.Is(err, records.ErrNotFound) {
+			t.Fatalf("stale alternate update: %v", err)
+		}
+		cancel()
+		assertNote("alternate-ok")
+		alternateWriteKey = records.AlternateKey{"title": records.TextValue("renamed")}
+	}
+	if generation() != writeGeneration {
+		t.Fatal("alternate update changed incarnation")
 	}
 	if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); err != nil {
 		t.Fatal(err)

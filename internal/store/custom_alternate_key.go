@@ -263,6 +263,29 @@ func resolveExistingMutationKey(ctx context.Context, tx pgx.Tx, p security.Princ
 	return resolved, nil
 }
 
+// Owned scalar mutation addresses require independent table/key-field
+// Read and exclude lookup keys. The caller must still intersect the
+// resolved predicate with row-level Read and the mutation's own scope.
+// This resolver inspects only metadata, never a record.
+func resolveOwnedScalarMutationKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
+	if !route.ownedRead || !route.ownedLifecycle {
+		return resolvedAlternateKey{}, records.ErrInvalidAlternateKey
+	}
+	if !security.HasPrivilege(p, entitySet, "read") {
+		return resolvedAlternateKey{}, records.ErrForbidden
+	}
+	resolved, err := resolveAlternateKey(ctx, tx, p, route, entitySet, key)
+	if err != nil {
+		return resolvedAlternateKey{}, err
+	}
+	for _, value := range resolved.values {
+		if _, lookup := value.GUID(); lookup {
+			return resolvedAlternateKey{}, records.ErrInvalidAlternateKey
+		}
+	}
+	return resolved, nil
+}
+
 func lockResolvedAlternateRecord(ctx context.Context, tx pgx.Tx, route customRoute, resolved resolvedAlternateKey) (string, error) {
 	return lockResolvedAlternateRecordMode(ctx, tx, route, resolved, false)
 }

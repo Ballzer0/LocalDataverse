@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
@@ -35,20 +38,18 @@ func ownedScalarInputValidSQL(relation string) string {
 		AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint fk WHERE fk.contype='f' AND fk.conrelid=physical.oid AND pa.attnum=ANY(fk.conkey)))`
 }
 
-// GUID update-only operations need Write, not Read, and never return row
-// values. The same predicate gates the single native mutation and excludes
-// invalid ownership or missing tracked incarnations, including admin.
+// GUID update-only operations need Write, not Read. Alternate addresses
+// additionally require independent key-field and row Read. Both use one
+// mutation predicate; no unscoped identity probe occurs before the update.
 func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string) (string, error) {
 	if !route.ownedRead || !route.ownedLifecycle || len(changes.Fields) == 0 {
 		return "", records.ErrInvalidUpdate
 	}
-	if alternate != nil {
-		return "", records.ErrInvalidAlternateKey
-	}
 	if version != nil {
 		return "", records.ErrVersionUnsupported
 	}
-	if !validCustomGUID(id) || len(changes.References) != 0 || (changes.StructuralOnly && len(changes.Fields) != 1) {
+	if (alternate == nil && !validCustomGUID(id)) || (alternate != nil && id != "") ||
+		len(changes.References) != 0 || (changes.StructuralOnly && len(changes.Fields) != 1) {
 		return "", records.ErrInvalidUpdate
 	}
 	// Do not reinterpret null as a relationship clear in this slice.
@@ -56,21 +57,53 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 	if err != nil {
 		return "", err
 	}
-	args := []any{id}
-	assignments := customFieldAssignments(&args, fields)
 	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
-	where := key + "=$1::uuid AND " + ownedWritePredicate(p, entitySet, route, &args)
+	var resolved resolvedAlternateKey
+	var args []any
+	var where string
+	if alternate == nil {
+		args = []any{id}
+		where = key + "=$1::uuid"
+	} else {
+		resolved, err = resolveOwnedScalarMutationKey(ctx, tx, p, route, entitySet, alternate)
+		if err != nil {
+			return "", err
+		}
+		// The physical address cannot be assigned, even to the same
+		// value, through PATCH, PUT or structural DELETE.
+		for _, field := range fields {
+			if slices.Contains(resolved.columns, field.column) {
+				return "", records.ErrInvalidUpdate
+			}
+		}
+		args = append([]any(nil), resolved.args...)
+		where = "(" + resolved.predicate + ") AND " + ownedReadPredicate(p, entitySet, route, &args)
+	}
+	assignments := customFieldAssignments(&args, fields)
+	where += " AND " + ownedWritePredicate(p, entitySet, route, &args)
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
-	tag, err := tx.Exec(ctx, "UPDATE ONLY "+relation+" AS "+customRecordSource+" SET "+assignments+" WHERE "+where, args...)
+	rows, err := tx.Query(ctx, "UPDATE ONLY "+relation+" AS "+customRecordSource+" SET "+assignments+" WHERE "+where+" RETURNING "+key+"::text", args...)
 	if err != nil {
 		return "", customCreateError(err)
 	}
-	switch tag.RowsAffected() {
-	case 0:
+	actual, err := pgx.CollectExactlyOneRow(rows, pgx.RowTo[string])
+	if errors.Is(err, pgx.ErrNoRows) {
 		return "", records.ErrNotFound
-	case 1:
-		return id, nil
-	default:
-		return "", fmt.Errorf("owned update did not affect exactly one row")
 	}
+	if err != nil {
+		return "", customCreateError(err)
+	}
+	if !validCustomGUID(actual) {
+		return "", fmt.Errorf("owned update returned an invalid identity")
+	}
+	if alternate != nil {
+		// Check only the already-authorized updated row's address, in the
+		// same transaction; never use this check to resolve permissions.
+		if err := requireAlternateIdentity(ctx, tx, route, resolved, actual); err != nil {
+			return "", err
+		}
+	} else if !strings.EqualFold(actual, id) {
+		return "", fmt.Errorf("owned update changed requested identity")
+	}
+	return actual, nil
 }
