@@ -119,6 +119,15 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 		t.Fatalf("source owner granted directory read: %v", err)
 	}
 	exec(`INSERT INTO role_grants VALUES($1,'teams','read','global')`, lifecycleRole)
+	labelPrincipal, err := runtime.Principal(ctx, lifecycleReaderID, []string{group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err = runtime.CustomRecord(annCtx, labelPrincipal, lifecycleSet, lifecycleRowID, map[string]bool{"_ownerid_value": true})
+	if err != nil || row.Formatted["_ownerid_value"] != "Runtime mapped" || row.Values["_ownerid_value"].Value() != team ||
+		row.LookupIdentities["_ownerid_value"].LogicalName != "team" || row.LookupIdentities["_ownerid_value"].Navigation != "" {
+		t.Fatalf("restricted owner label %+v %v", row, err)
+	}
 	dirPrincipal, err := runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
 	if err != nil {
 		t.Fatal(err)

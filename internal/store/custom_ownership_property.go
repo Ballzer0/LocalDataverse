@@ -66,7 +66,7 @@ func (c customColumn) valueSQL() string {
 }
 
 func projectedOwnerDiscriminator(projected []customColumn, options records.AnnotationOptions) bool {
-	if !options.LookupLogicalName {
+	if !options.LookupLogicalName && !options.Formatted {
 		return false
 	}
 	for _, c := range projected {
@@ -79,7 +79,7 @@ func projectedOwnerDiscriminator(projected []customColumn, options records.Annot
 
 // Logical type is source lookup identity metadata, not a name or a
 // navigation lookup. Only non-null authorized projected ownership values
-// receive it. The actual directory entity routes are not implemented yet.
+// receive it. Display names and directory navigation have separate gates.
 func addOwnershipLookupIdentities(row *records.Record, projected []customColumn, ownerType string) {
 	for _, c := range projected {
 		if !c.isOwnershipProperty() || row.Values[c.wireName()].IsNull() {

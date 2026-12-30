@@ -275,6 +275,9 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	if err != nil {
 		return records.RecordPage{}, err
 	}
+	// Retain the private discriminator only for rows decoded from this
+	// result, never in the response when logical-name annotation is absent.
+	var ownerTypes []string
 	decode := func(r pgx.CollectableRow) (records.Record, error) {
 		cells := make([]customReadCell, len(projected))
 		dest := make([]any, len(projected))
@@ -304,6 +307,9 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 			out[column.wireName()] = value
 		}
 		record := records.Record{Values: out, Version: version, VersionSufficient: version != "" && versionSufficient}
+		if options.Formatted && ownerDiscriminator {
+			ownerTypes = append(ownerTypes, ownerType)
+		}
 		if options.LookupLogicalName {
 			addOwnershipLookupIdentities(&record, projected, ownerType)
 		}
@@ -336,6 +342,9 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		page.NextAfter = last
 	}
 	if options.Formatted && !route.teamDirectory {
+		if err := addTeamOwnershipFormattedValues(ctx, tx, p, projected, page.Rows, ownerTypes); err != nil {
+			return records.RecordPage{}, err
+		}
 		if err := addChoiceFormattedValues(ctx, tx, route.tableID, p.UILanguageID, projected, page.Rows); err != nil {
 			return records.RecordPage{}, err
 		}
