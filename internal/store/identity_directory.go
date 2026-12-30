@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 	"github.com/jackc/pgx/v5"
 )
+
+const teamDirectorySource = " FROM (SELECT id AS teamid,name FROM ONLY public.group_teams) AS " + customRecordSource
 
 const userDirectorySource = " FROM (SELECT id AS systemuserid,directory_fullname AS fullname FROM ONLY public.principals) AS " + customRecordSource
 
@@ -94,4 +98,52 @@ func appendDirectoryReadSets(ctx context.Context, tx pgx.Tx, sets []records.Read
 		})
 	}
 	return sets, nil
+}
+
+// Resolve names using only the fixed directory descriptors and the same
+// catalog, table and field authorization as direct reads. Unknown user
+// names remain NULL and never become a guessed or empty annotation.
+func readDirectoryNames(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet string, ids map[string]bool) (map[string]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	route, enabled, err := loadDirectory(ctx, tx, p, entitySet)
+	if errors.Is(err, records.ErrForbidden) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !enabled {
+		return nil, nil
+	}
+	spec := route.directory
+	var secured bool
+	if err = tx.QueryRow(ctx, `SELECT is_secured FROM catalog_attributes WHERE table_id=$1::uuid AND logical_name=$2`, route.tableID, spec.name).Scan(&secured); err != nil {
+		return nil, err
+	}
+	if !security.CanField(p, spec.entitySet, spec.name, "read", secured) {
+		return nil, nil
+	}
+	// The physical source, key and name come exclusively from the
+	// closed directory descriptor, not request or catalog strings.
+	key := pgx.Identifier{spec.primary}.Sanitize()
+	name := pgx.Identifier{spec.name}.Sanitize()
+	result, err := tx.Query(ctx, "SELECT "+key+"::text,"+name+spec.source+" WHERE "+key+"=ANY($1::uuid[])", slices.Sorted(maps.Keys(ids)))
+	if err != nil {
+		return nil, err
+	}
+	defer result.Close()
+	out := make(map[string]string)
+	for result.Next() {
+		var id string
+		var label *string
+		if err = result.Scan(&id, &label); err != nil {
+			return nil, err
+		}
+		if label != nil {
+			out[id] = *label
+		}
+	}
+	return out, result.Err()
 }

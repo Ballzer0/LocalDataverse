@@ -342,7 +342,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		page.NextAfter = last
 	}
 	if options.Formatted && !route.directory.enabled() {
-		if err := addTeamOwnershipFormattedValues(ctx, tx, p, projected, page.Rows, ownerTypes); err != nil {
+		if err := addOwnershipFormattedValues(ctx, tx, p, projected, page.Rows, ownerTypes); err != nil {
 			return records.RecordPage{}, err
 		}
 		if err := addChoiceFormattedValues(ctx, tx, route.tableID, p.UILanguageID, projected, page.Rows); err != nil {

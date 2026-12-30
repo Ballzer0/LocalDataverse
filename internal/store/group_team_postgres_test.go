@@ -183,6 +183,18 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if err != nil || len(row.Values) != 1 || row.Values["systemuserid"].Value() != lifecycleReaderID {
 		t.Fatalf("restricted directory field grant %+v %v", row, err)
 	}
+	// Use a genuinely user-owned tracked row and an independently
+	// resolved Basic Read grant under the real restricted database login.
+	exec(`UPDATE group_roles SET direct_basic=true WHERE group_id=$1 AND role_id=$2`, legacy, lifecycleRole)
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1,_ldv_owner_team=NULL WHERE id=$2`, lifecycleReaderID, legacyRow)
+	dirPrincipal, err = runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err = runtime.CustomRecord(annCtx, dirPrincipal, lifecycleSet, legacyRow, map[string]bool{"_ownerid_value": true})
+	if err != nil || row.Values["_ownerid_value"].Value() != lifecycleReaderID || row.LookupIdentities["_ownerid_value"].LogicalName != "systemuser" || len(row.Formatted) != 0 {
+		t.Fatalf("restricted secured owner name %+v %v", row, err)
+	}
 	exec(`INSERT INTO role_field_grants VALUES($1,'systemusers','fullname','read')`, lifecycleRole)
 	defer exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='systemusers'`, lifecycleRole)
 	dirPrincipal, err = runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
@@ -192,6 +204,11 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	row, err = runtime.CustomRecord(ctx, dirPrincipal, "systemusers", lifecycleReaderID, nil)
 	if err != nil || len(row.Values) != 2 || row.Values["fullname"].Value() != "Runtime reader" {
 		t.Fatalf("restricted user name %+v %v", row, err)
+	}
+	row, err = runtime.CustomRecord(annCtx, dirPrincipal, lifecycleSet, legacyRow, map[string]bool{"_ownerid_value": true})
+	if err != nil || row.Values["_ownerid_value"].Value() != lifecycleReaderID || row.Formatted["_ownerid_value"] != "Runtime reader" ||
+		row.LookupIdentities["_ownerid_value"].LogicalName != "systemuser" || row.LookupIdentities["_ownerid_value"].Navigation != "" {
+		t.Fatalf("restricted user owner label %+v %v", row, err)
 	}
 	// The real runtime role reads the registry but cannot change it or
 	// disable the identity guard, even before the trigger could fire.
