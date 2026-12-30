@@ -610,6 +610,67 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 		}
 		assertCount(0, 0)
 	}
+	// Two competing unconditional upserts at an absent GUID both succeed
+	// under the restricted login, creating just one incarnation.
+	upsert := records.RecordUpdate{Fields: map[string]records.Scalar{"title": records.TextValue("upsert-race")}}
+	upsertCtx, cancelUpsert := context.WithTimeout(ctx, 10*time.Second)
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			id, err := runtime.UpsertCustomRecord(upsertCtx, p, lifecycleSet, lifecycleRowID, upsert)
+			if err == nil && id != lifecycleRowID {
+				err = errors.New("wrong upsert identity")
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < 2; i++ {
+		if err := <-results; err != nil {
+			t.Fatalf("concurrent owned upsert: %v", err)
+		}
+	}
+	cancelUpsert()
+	assertCount(0, 1)
+	assertReadable(true, "upsert-race")
+	upsertGeneration := generation()
+	// An actual concurrent ownership change must force a fresh scoped
+	// decision; a retry cannot fall back to an unscoped insert/update.
+	reassignUpsert, err := operator.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reassignUpsert.Rollback(ctx)
+	if _, err = reassignUpsert.Exec(ctx, `UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1 WHERE id=$2`, owner, lifecycleRowID); err != nil {
+		t.Fatal(err)
+	}
+	upsertCtx, cancelUpsert = context.WithTimeout(ctx, 5*time.Second)
+	defer cancelUpsert()
+	done := make(chan error, 1)
+	go func() {
+		_, err := runtime.UpsertCustomRecord(upsertCtx, p, lifecycleSet, lifecycleRowID, records.RecordUpdate{Fields: map[string]records.Scalar{"title": records.TextValue("forbidden-upsert")}})
+		done <- err
+	}()
+	waitLock(t, upsertCtx, operator, done)
+	if err = reassignUpsert.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("stale owned upsert: %v", err)
+	}
+	if generation() != upsertGeneration {
+		t.Fatal("denied upsert changed incarnation")
+	}
+	var actualTitle string
+	if err = operator.pool.QueryRow(ctx, `SELECT title,_ldv_owner_id::text FROM record_data.runtime_lifecycle_rows WHERE id=$1`, lifecycleRowID).Scan(&actualTitle, &actualOwner); err != nil || actualTitle != "upsert-race" || actualOwner != owner {
+		t.Fatalf("denied upsert state %s %s %v", actualTitle, actualOwner, err)
+	}
+	if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 0)
 	// A principal deactivated while creation is waiting on its lock
 	// must not be able to create using the earlier authenticated snapshot.
 	deactivate, err := operator.pool.Begin(ctx)
@@ -638,6 +699,9 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 	}
 	if _, err = runtime.CreateCustomRecordByAlternateKeyIfAbsent(ctx, p, lifecycleSet, records.AlternateKey{"title": records.TextValue("inactive-alias")}, records.RecordUpdate{}); !errors.Is(err, records.ErrForbidden) {
 		t.Fatalf("inactive alternate create %v", err)
+	}
+	if _, err = runtime.UpsertCustomRecord(ctx, p, lifecycleSet, lifecycleRowID, upsert); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("stale inactive upsert %v", err)
 	}
 	assertCount(0, 0)
 	exec(`UPDATE catalog_record_routes SET allow_owned_create=false,allow_owned_update=false,allow_owned_delete=false WHERE table_id=$1`, lifecycleTableID)

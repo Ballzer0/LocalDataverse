@@ -568,11 +568,11 @@ func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		return "", records.ErrInvalidUpdate
 	}
 	// Require both migration opt-ins and grants before probing existence.
-	route, err := loadCustomRoute(ctx, tx, p, entitySet, "create")
+	route, err := loadCustomRouteMode(ctx, tx, p, entitySet, "create", true)
 	if err != nil {
 		return "", err
 	}
-	writeRoute, err := loadCustomRoute(ctx, tx, p, entitySet, "write")
+	writeRoute, err := loadCustomRouteMode(ctx, tx, p, entitySet, "write", true)
 	if err != nil {
 		return "", err
 	}
@@ -581,6 +581,9 @@ func upsertCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	}
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
+	}
+	if route.ownedRead {
+		return upsertOwnedScalarRecord(ctx, tx, p, route, entitySet, id, alternate, changes)
 	}
 	createInputs := changes
 	updateValues := changes.Fields

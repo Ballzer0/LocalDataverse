@@ -79,6 +79,27 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 		args = append([]any(nil), resolved.args...)
 		where = "(" + resolved.predicate + ") AND " + ownedReadPredicate(p, entitySet, route, &args)
 	}
+	actual, err := updateOwnedFields(ctx, tx, p, route, entitySet, where, args, fields)
+	if err != nil {
+		return "", err
+	}
+	if alternate != nil {
+		// Check only the already-authorized updated row's address, in the
+		// same transaction; never use this check to resolve permissions.
+		if err := requireAlternateIdentity(ctx, tx, route, resolved, actual); err != nil {
+			return "", err
+		}
+	} else if !strings.EqualFold(actual, id) {
+		return "", fmt.Errorf("owned update changed requested identity")
+	}
+	return actual, nil
+}
+
+// The supplied address predicate and arguments must originate from a
+// validated GUID or resolved scalar key (with Read scope for the latter).
+// Write scope is always applied here, including in upserts.
+func updateOwnedFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, where string, args []any, fields []customWriteField) (string, error) {
+	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
 	assignments := customFieldAssignments(&args, fields)
 	where += " AND " + ownedWritePredicate(p, entitySet, route, &args)
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
@@ -95,15 +116,6 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 	}
 	if !validCustomGUID(actual) {
 		return "", fmt.Errorf("owned update returned an invalid identity")
-	}
-	if alternate != nil {
-		// Check only the already-authorized updated row's address, in the
-		// same transaction; never use this check to resolve permissions.
-		if err := requireAlternateIdentity(ctx, tx, route, resolved, actual); err != nil {
-			return "", err
-		}
-	} else if !strings.EqualFold(actual, id) {
-		return "", fmt.Errorf("owned update changed requested identity")
 	}
 	return actual, nil
 }

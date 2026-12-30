@@ -86,17 +86,42 @@ func insertOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 	if err != nil {
 		return "", err
 	}
-	facts, err := lockCallerOwnership(ctx, tx, p)
+	fields, facts, err := prepareOwnedCreateOwnership(ctx, tx, p, entitySet, fields)
 	if err != nil {
 		return "", err
 	}
+	id, err := insertOwnedFields(ctx, tx, route, suppliedID, conflictColumns, fields, facts)
+	if err != nil {
+		return "", err
+	}
+	if alternate != nil {
+		if err := requireAlternateIdentity(ctx, tx, route, resolved, id); err != nil {
+			return "", err
+		}
+	}
+	return id, nil
+}
+
+// Before choosing an upsert branch, validate the proposed caller-owned
+// row and obtain the locked ownership facts. Keep these private columns
+// separate from update assignments.
+func prepareOwnedCreateOwnership(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet string, fields []customWriteField) ([]customWriteField, security.Record, error) {
+	facts, err := lockCallerOwnership(ctx, tx, p)
+	if err != nil {
+		return nil, security.Record{}, err
+	}
 	if !security.Can(p, entitySet, "create", facts) || !security.Can(p, entitySet, "read", facts) {
-		return "", records.ErrForbidden
+		return nil, security.Record{}, records.ErrForbidden
 	}
 	fields = append(fields,
 		customWriteField{column: `"_ldv_owner_id"`, cast: "::uuid", value: records.TextValue(facts.OwnerID)},
 		customWriteField{column: `"_ldv_owner_team"`, cast: "::uuid"},
 		customWriteField{column: `"_ldv_business_unit"`, cast: "::uuid", value: records.TextValue(facts.BusinessUnit)})
+	return fields, facts, nil
+}
+
+// Only accepts validated create assignments plus the trusted owner facts.
+func insertOwnedFields(ctx context.Context, tx pgx.Tx, route customRoute, suppliedID *string, conflictColumns []string, fields []customWriteField, facts security.Record) (string, error) {
 	// Use the exact native unique arbiter; never resolve an existing
 	// row's GUID or modify it, even if the caller could read that row.
 	id, err := insertCustomFields(ctx, tx, route, suppliedID, conflictColumns, fields)
@@ -120,11 +145,6 @@ func insertOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 	}
 	if !valid {
 		return "", fmt.Errorf("owned create did not persist expected ownership and identity")
-	}
-	if alternate != nil {
-		if err := requireAlternateIdentity(ctx, tx, route, resolved, id); err != nil {
-			return "", err
-		}
 	}
 	return id, nil
 }
