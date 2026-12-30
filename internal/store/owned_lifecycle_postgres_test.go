@@ -739,6 +739,80 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 		}
 		assertCount(0, 0)
 	}
+	// Enable owned versions as a separately reviewed migration, then
+	// exercise real row-lock retries using the restricted runtime login.
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ADD COLUMN _ldv_version uuid NOT NULL DEFAULT gen_random_uuid()`)
+	exec(`CREATE TRIGGER ldv_version BEFORE INSERT OR UPDATE ON record_data.runtime_lifecycle_rows FOR EACH ROW EXECUTE FUNCTION record_data.refresh_record_version()`)
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ENABLE ALWAYS TRIGGER ldv_version`)
+	exec(`UPDATE catalog_record_routes SET allow_owned_version=true WHERE table_id=$1`, lifecycleTableID)
+	if _, err = runtime.CreateCustomRecord(ctx, p, lifecycleSet, create); err != nil {
+		t.Fatal(err)
+	}
+	row, err := runtime.CustomRecord(ctx, p, lifecycleSet, lifecycleRowID, nil)
+	if err != nil || !validCustomGUID(row.Version) {
+		t.Fatalf("restricted version read %+v %v", row, err)
+	}
+	oldVersion := row.Version
+	lockedVersion, err := operator.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockedVersion.Rollback(ctx)
+	if _, err = lockedVersion.Exec(ctx, `UPDATE record_data.runtime_lifecycle_rows SET rank_code=9 WHERE id=$1`, lifecycleRowID); err != nil {
+		t.Fatal(err)
+	}
+	versionCtx, cancelVersion := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelVersion()
+	versionDone := make(chan error, 1)
+	go func() {
+		err := runtime.UpdateCustomRecord(versionCtx, p, lifecycleSet, lifecycleRowID, altChange, &oldVersion)
+		versionDone <- err
+	}()
+	waitLock(t, versionCtx, operator, versionDone)
+	if err = lockedVersion.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-versionDone; !errors.Is(err, records.ErrVersionMismatch) {
+		t.Fatalf("stale owned token after concurrent update %v", err)
+	}
+	row, err = runtime.CustomRecord(ctx, p, lifecycleSet, lifecycleRowID, nil)
+	if err != nil || row.Version == oldVersion || row.Values["rank_code"].Value() != int32(9) {
+		t.Fatalf("stale mutation changed versioned row %+v %v", row, err)
+	}
+	freshVersion := row.Version
+	lockedOwner, err := operator.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockedOwner.Rollback(ctx)
+	if _, err = lockedOwner.Exec(ctx, `UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1 WHERE id=$2`, owner, lifecycleRowID); err != nil {
+		t.Fatal(err)
+	}
+	deleteCtx, cancelDeleteVersion := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelDeleteVersion()
+	versionDeleteDone := make(chan error, 1)
+	go func() {
+		versionDeleteDone <- runtime.DeleteCustomRecord(deleteCtx, p, lifecycleSet, lifecycleRowID, &freshVersion)
+	}()
+	waitLock(t, deleteCtx, operator, versionDeleteDone)
+	if err = lockedOwner.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-versionDeleteDone; !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("reassigned versioned delete revealed token %v", err)
+	}
+	assertCount(0, 1)
+	row, err = runtime.CustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, nil)
+	if err != nil || row.Version == freshVersion {
+		t.Fatalf("owner update version %+v %v", row, err)
+	}
+	if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, lifecycleRowID, &row.Version); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 0)
+	exec(`UPDATE catalog_record_routes SET allow_owned_version=false WHERE table_id=$1`, lifecycleTableID)
+	exec(`DROP TRIGGER ldv_version ON record_data.runtime_lifecycle_rows`)
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows DROP COLUMN _ldv_version`)
 	// A principal deactivated while creation is waiting on its lock
 	// must not be able to create using the earlier authenticated snapshot.
 	deactivate, err := operator.pool.Begin(ctx)

@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Only the lifecycle trigger may run on UPDATE. No generated column,
+// Only the lifecycle and explicitly validated version triggers may run on UPDATE. No generated column,
 // inherited/rewrite relation, or incoming mutating FK action can turn
 // a scalar write into an implicit relationship or another row's update.
 func ownedUpdateConfigurationSQL(relation string) string {
@@ -22,7 +22,7 @@ func ownedUpdateConfigurationSQL(relation string) string {
 		AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint fk WHERE fk.contype='f' AND fk.confrelid=c.oid AND fk.confupdtype NOT IN ('a','r'))
 		AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute pa WHERE pa.attrelid=c.oid AND pa.attnum>0 AND NOT pa.attisdropped AND pa.attgenerated<>'')
 		AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger tg WHERE tg.tgrelid=c.oid AND NOT tg.tgisinternal
-			AND (tg.tgtype & 16)<>0 AND tg.tgname<>'ldv_owned_identity_row'))`
+			AND (tg.tgtype & 16)<>0 AND tg.tgname<>'ldv_owned_identity_row' AND NOT ` + allowedOwnedVersionTriggerSQL("c.relname", "tg") + `))`
 }
 
 // Require an ordinary writable native field, not a physical FK member
@@ -45,7 +45,7 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 	if !route.ownedRead || !route.ownedLifecycle || len(changes.Fields) == 0 {
 		return "", records.ErrInvalidUpdate
 	}
-	if version != nil {
+	if version != nil && !route.versioned {
 		return "", records.ErrVersionUnsupported
 	}
 	if (alternate == nil && !validCustomGUID(id)) || (alternate != nil && id != "") ||
@@ -79,7 +79,7 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 		args = append([]any(nil), resolved.args...)
 		where = "(" + resolved.predicate + ") AND " + ownedReadPredicate(p, entitySet, route, &args)
 	}
-	actual, err := updateOwnedFields(ctx, tx, p, route, entitySet, where, args, fields)
+	actual, err := updateOwnedFields(ctx, tx, p, route, entitySet, where, args, fields, version)
 	if err != nil {
 		return "", err
 	}
@@ -98,10 +98,13 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 // The supplied address predicate and arguments must originate from a
 // validated GUID or resolved scalar key (with Read scope for the latter).
 // Write scope is always applied here, including in upserts.
-func updateOwnedFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, where string, args []any, fields []customWriteField) (string, error) {
+func updateOwnedFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, where string, args []any, fields []customWriteField, version *string) (string, error) {
 	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
-	assignments := customFieldAssignments(&args, fields)
 	where += " AND " + ownedWritePredicate(p, entitySet, route, &args)
+	if err := requireOwnedVersion(ctx, tx, route, where, args, version); err != nil {
+		return "", err
+	}
+	assignments := customFieldAssignments(&args, fields)
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	rows, err := tx.Query(ctx, "UPDATE ONLY "+relation+" AS "+customRecordSource+" SET "+assignments+" WHERE "+where+" RETURNING "+key+"::text", args...)
 	if err != nil {

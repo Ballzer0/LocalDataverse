@@ -30,7 +30,7 @@ func ownedDeleteConfigurationSQL(relation string) string {
 // require independent key-field and row Read scope; a read share can only
 // satisfy the latter, never Delete. No unscoped identity probe occurs.
 // The row trigger cleans the tracked generation and shares in the same tx.
-func deleteOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey) error {
+func deleteOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, version *string) error {
 	if !route.ownedRead || !route.ownedLifecycle {
 		return records.ErrInvalidUpdate
 	}
@@ -56,6 +56,9 @@ func deleteOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		where = "(" + resolved.predicate + ") AND " + ownedReadPredicate(p, entitySet, route, &args)
 	}
 	where += " AND " + ownedDeletePredicate(p, entitySet, route, &args)
+	if err := requireOwnedVersion(ctx, tx, route, where, args, version); err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx, "DELETE FROM ONLY "+relation+" AS "+customRecordSource+" WHERE "+where, args...)
 	if err != nil {
 		return err

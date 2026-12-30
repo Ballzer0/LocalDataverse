@@ -22,7 +22,9 @@ func ownedReadConfigurationSQL(relation, primary string) string {
 		(a.attname IN ('_ldv_owner_id','_ldv_owner_team') AND NOT a.attnotnull)))=3
 		AND (NOT EXISTS(SELECT 1 FROM public.catalog_record_routes r
 		    WHERE r.relation_name=c.relname AND r.allow_owned_lifecycle)
-		    OR ` + ownedLifecycleTriggersSQL("c.oid") + `))`
+		    OR ` + ownedLifecycleTriggersSQL("c.oid") + `)
+        AND (NOT EXISTS(SELECT 1 FROM public.catalog_record_routes vr WHERE vr.relation_name=c.relname AND vr.allow_owned_version)
+            OR ` + ownedVersionConfigurationSQL("c.oid") + `))`
 }
 
 // Require the exact always-enabled, unconditional row and truncate triggers.

@@ -77,7 +77,7 @@ func upsertOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 		suppliedID = nil
 		conflictColumns = resolved.columns
 	}
-	actual, err := updateOwnedFields(ctx, tx, p, route, entitySet, where, args, updateFields)
+	actual, err := updateOwnedFields(ctx, tx, p, route, entitySet, where, args, updateFields, nil)
 	if errors.Is(err, records.ErrNotFound) {
 		// A zero-row update must not lead to an unscoped lookup or
 		// overwrite. Only the exact native uniqueness arbiter can insert.

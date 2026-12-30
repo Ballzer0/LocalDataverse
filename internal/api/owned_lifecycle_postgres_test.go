@@ -134,4 +134,5 @@ func testOwnedLifecycleReads(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	testOwnedScalarUpdate(t, ctx, db, request, base, f)
 	testOwnedScalarCreate(t, ctx, db, request, base, f)
 	testOwnedScalarUpsert(t, ctx, db, request, base, f)
+	testOwnedVersions(t, ctx, db, request, base, f)
 }

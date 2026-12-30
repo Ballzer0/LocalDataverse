@@ -16,7 +16,7 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 	// Invalid/missing configuration is not advertised; unrelated metadata
 	// remains available, while attempts to use the broken route fail closed.
 	rows, err := s.pool.Query(ctx, `SELECT tbl.id::text,tbl.logical_name,tbl.schema_name,tbl.entity_set_name,tbl.primary_id,tbl.primary_name,tbl.ownership,tbl.logical_collection_name,tbl.display_name,tbl.description,
-		CASE WHEN route.emit_version AND tbl.ownership='OrganizationOwned'
+		CASE WHEN ((route.emit_version AND tbl.ownership='OrganizationOwned') OR (route.allow_owned_version AND tbl.ownership='UserOwned' AND route.allow_owned_read AND route.allow_owned_lifecycle))
 			AND tbl.entity_set_name<>'accounts'
 			AND tbl.entity_set_name ~ '^[a-z][a-z0-9_]{0,62}$'
 			AND tbl.logical_name ~ '^[a-z][a-z0-9_]{0,62}$'
@@ -24,7 +24,7 @@ func (s *Store) Tables(ctx context.Context, key string) ([]catalog.Table, error)
 			AND EXISTS (SELECT 1 FROM catalog_attributes pk WHERE pk.table_id=tbl.id
 				AND pk.logical_name=tbl.primary_id AND pk.attribute_type='Uniqueidentifier'
 				AND pk.is_primary_id AND NOT pk.is_secured)
-		THEN `+nativeRecordTableSQL("route.relation_name", "tbl.primary_id")+` AND `+versionConfigurationSQL("route.relation_name")+` ELSE false END
+		THEN CASE WHEN route.allow_owned_version THEN `+ownedReadConfigurationSQL("route.relation_name", "tbl.primary_id")+` ELSE `+nativeRecordTableSQL("route.relation_name", "tbl.primary_id")+` AND `+versionConfigurationSQL("route.relation_name")+` END ELSE false END
 		FROM catalog_tables tbl LEFT JOIN catalog_record_routes route ON route.table_id=tbl.id
 		WHERE $1='' OR tbl.logical_name=$1 OR tbl.id::text=$1 ORDER BY tbl.logical_name`, key)
 	if err != nil {

@@ -346,10 +346,10 @@ func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entit
 func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string, allowOwnedDirect bool) (customRoute, error) {
 	var route customRoute
 	var ownership string
-	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate, allowOwnedCreate bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create
+	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate, allowOwnedCreate, allowOwnedVersion bool
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create,r.allow_owned_version
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate)
+		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -362,6 +362,7 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 		if ownership != "UserOwned" || !allowOwnedDirect || !ownedEnabled || allowDelete || allowUpdate || allowCreate || route.versioned {
 			return customRoute{}, records.ErrNotFound
 		}
+		route.versioned = allowOwnedVersion
 		if !security.HasPrivilege(p, entitySet, op) {
 			return customRoute{}, records.ErrForbidden
 		}
@@ -423,7 +424,7 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 			return customRoute{}, err
 		}
 	}
-	if route.versioned {
+	if route.versioned && !route.ownedRead {
 		if err := validateVersionedRoute(ctx, tx, route); err != nil {
 			return customRoute{}, err
 		}
@@ -508,10 +509,10 @@ func deleteCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 		return err
 	}
 	if route.ownedRead {
-		if version != nil {
+		if version != nil && !route.versioned {
 			return records.ErrVersionUnsupported
 		}
-		return deleteOwnedRecord(ctx, tx, p, route, entitySet, id, alternate)
+		return deleteOwnedRecord(ctx, tx, p, route, entitySet, id, alternate, version)
 	}
 	if err := validateRecordEffectsOnOwnedRoutes(ctx, tx, "record_data", route.relation, true); err != nil {
 		return err

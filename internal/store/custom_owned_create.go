@@ -21,7 +21,7 @@ func ownedCreateConfigurationSQL(relation string) string {
 		AND ` + isolatedNativeTableSQL("c") + `
 		AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute pa WHERE pa.attrelid=c.oid AND pa.attnum>0 AND NOT pa.attisdropped AND pa.attgenerated<>'')
 		AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger tg WHERE tg.tgrelid=c.oid AND NOT tg.tgisinternal
-			AND (tg.tgtype & 4)<>0 AND tg.tgname<>'ldv_owned_identity_row')
+			AND (tg.tgtype & 4)<>0 AND tg.tgname<>'ldv_owned_identity_row' AND NOT ` + allowedOwnedVersionTriggerSQL("c.relname", "tg") + `)
 		AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint fk JOIN pg_catalog.pg_attribute pa
 			ON pa.attrelid=fk.conrelid AND pa.attnum=ANY(fk.conkey)
 			WHERE fk.conrelid=c.oid AND fk.contype='f'
