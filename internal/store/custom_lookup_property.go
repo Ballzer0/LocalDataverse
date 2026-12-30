@@ -7,7 +7,7 @@ import "regexp"
 var lookupWireName = regexp.MustCompile(`^_[a-z][a-z0-9_]{0,62}_value$`)
 
 func (c customColumn) wireName() string {
-	if c.kind == "LookupValue" {
+	if c.kind == "LookupValue" || c.isOwnershipProperty() {
 		return "_" + c.name + "_value"
 	}
 	return c.name

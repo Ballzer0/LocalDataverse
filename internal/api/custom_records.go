@@ -266,10 +266,10 @@ func customRecordPayload(row records.Record, annotationOptions records.Annotatio
 			}
 		}
 		if identity, ok := row.LookupIdentities[name]; ok && lookupPropertyName.MatchString(name) {
-			if annotationOptions.AssociatedNavigation {
+			if annotationOptions.AssociatedNavigation && identity.Navigation != "" {
 				out[name+"@"+associatedNavigationTerm] = identity.Navigation
 			}
-			if annotationOptions.LookupLogicalName {
+			if annotationOptions.LookupLogicalName && identity.LogicalName != "" {
 				out[name+"@"+lookupLogicalNameTerm] = identity.LogicalName
 			}
 		}

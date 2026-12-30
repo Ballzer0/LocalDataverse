@@ -38,7 +38,7 @@ func authorizeCustomOrder(p security.Principal, entitySet, primary string, colum
 		seen[requested.Field] = true
 		found := false
 		for _, c := range columns {
-			if c.name != requested.Field || c.kind == "LookupValue" || !supportedCustomColumn(c) {
+			if c.name != requested.Field || c.kind == "LookupValue" || c.isOwnershipProperty() || !supportedCustomColumn(c) {
 				continue
 			}
 			// Ordering can disclose an unprojected field. Check every term,

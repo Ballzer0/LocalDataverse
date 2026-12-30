@@ -118,8 +118,8 @@ const scalarPhysicalColumnSQL = `a.attribute_type NOT IN ('Boolean','Integer','P
         )`
 
 func loadCustomColumns(ctx context.Context, tx pgx.Tx, tableID string) ([]customColumn, error) {
-	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.allow_multiselect_read THEN 'MultiSelect' WHEN a.allow_lookup_property_read THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.allow_owned_lookup_property_read,
-        CASE WHEN a.allow_multiselect_read THEN `+multiSelectReadValidSQL+` WHEN a.allow_lookup_property_read THEN `+lookupPropertyValidSQL+` ELSE `+scalarPhysicalColumnSQL+` END, a.attribute_type <> 'Picklist' OR `+choiceDefinitionSQL+` IS NOT NULL
+	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.allow_ownership_property_read THEN 'OwnershipValue' WHEN a.allow_multiselect_read THEN 'MultiSelect' WHEN a.allow_lookup_property_read THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.allow_owned_lookup_property_read,
+        CASE WHEN a.allow_ownership_property_read THEN `+ownershipPropertyValidSQL+` WHEN a.allow_multiselect_read THEN `+multiSelectReadValidSQL+` WHEN a.allow_lookup_property_read THEN `+lookupPropertyValidSQL+` ELSE `+scalarPhysicalColumnSQL+` END, a.attribute_type <> 'Picklist' OR `+choiceDefinitionSQL+` IS NOT NULL
         FROM catalog_attributes a WHERE a.table_id=$1::uuid ORDER BY a.logical_name`, tableID)
 	if err != nil {
 		return nil, err
@@ -161,7 +161,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	// updating this row. Always return the current projection for such reads.
 	versionSufficient := route.versioned
 	for _, c := range columns {
-		if (c.secured || c.kind == "LookupValue") && (selected == nil || selected[c.wireName()]) {
+		if (c.secured || c.kind == "LookupValue" || c.isOwnershipProperty()) && (selected == nil || selected[c.wireName()]) {
 			versionSufficient = false
 			break
 		}
@@ -172,6 +172,11 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	from := " FROM " + pgx.Identifier{"record_data", relation}.Sanitize() + " AS " + customRecordSource
 	if route.versioned {
 		projection = append(projection, pgx.Identifier{customRecordSource, "_ldv_version"}.Sanitize()+"::text")
+	}
+	options := records.RequestedAnnotations(ctx)
+	ownerDiscriminator := projectedOwnerDiscriminator(projected, options)
+	if ownerDiscriminator {
+		projection = append(projection, "CASE WHEN "+pgx.Identifier{customRecordSource, "_ldv_owner_id"}.Sanitize()+" IS NOT NULL THEN 'systemuser' ELSE 'team' END")
 	}
 	q := "SELECT " + strings.Join(projection, ",")
 	var count *int
@@ -274,6 +279,10 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		if route.versioned {
 			dest = append(dest, &version)
 		}
+		var ownerType string
+		if ownerDiscriminator {
+			dest = append(dest, &ownerType)
+		}
 		if err := r.Scan(dest...); err != nil {
 			return records.Record{}, err
 		}
@@ -288,7 +297,11 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 			}
 			out[column.wireName()] = value
 		}
-		return records.Record{Values: out, Version: version, VersionSufficient: version != "" && versionSufficient}, nil
+		record := records.Record{Values: out, Version: version, VersionSufficient: version != "" && versionSufficient}
+		if options.LookupLogicalName {
+			addOwnershipLookupIdentities(&record, projected, ownerType)
+		}
+		return record, nil
 	}
 	var result []records.Record
 	if id != "" || alternate != nil {
@@ -316,7 +329,6 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		}
 		page.NextAfter = last
 	}
-	options := records.RequestedAnnotations(ctx)
 	if options.Formatted {
 		if err := addChoiceFormattedValues(ctx, tx, route.tableID, p.UILanguageID, projected, page.Rows); err != nil {
 			return records.RecordPage{}, err
@@ -589,7 +601,7 @@ func customProjection(p security.Principal, entitySet, primary string, columns [
 		}
 		if security.CanField(p, entitySet, c.name, "read", c.secured) {
 			projected = append(projected, c)
-			expr := pgx.Identifier{c.name}.Sanitize()
+			expr := c.valueSQL()
 			if c.kind == "MultiSelect" {
 				// Bound the transfer for malformed operator-supplied arrays;
 				// the null-element sentinel is rejected by the typed decoder.
@@ -618,7 +630,7 @@ func isTemporalColumn(c customColumn) bool {
 }
 
 func supportedCustomColumn(c customColumn) bool {
-	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "LookupValue" || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist" || c.kind == "MultiSelect" || c.kind == "BigInt" || c.kind == "Decimal" || c.kind == "Double" || isTemporalColumn(c))
+	return recordIdentifier.MatchString(c.name) && (isTextColumn(c) || c.kind == "Uniqueidentifier" || c.kind == "LookupValue" || c.isOwnershipProperty() || c.kind == "Boolean" || c.kind == "Integer" || c.kind == "Picklist" || c.kind == "MultiSelect" || c.kind == "BigInt" || c.kind == "Decimal" || c.kind == "Double" || isTemporalColumn(c))
 }
 
 func (c customColumn) validPrimary() bool {
@@ -642,7 +654,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`)
 	)
 	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.readable_create,
-		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
+		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_ownership_property_read AND `+ownershipPropertyValidSQL+` THEN 'OwnershipValue' WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
         COALESCE(((r.readable_create AND a.allow_custom_create) OR (r.readable_update AND a.allow_custom_update))
 			AND (NOT r.allow_owned_read OR `+ownedScalarInputValidSQL("r.relation_name")+`),false)
 		FROM read_routes r JOIN catalog_tables t ON t.id=r.table_id
@@ -674,7 +686,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 			validKey = false
 		}
 		if supportedCustomColumn(column) {
-			current.Properties = append(current.Properties, records.ReadProperty{Name: column.wireName(), Kind: column.kind, ReadOnly: !writable || column.kind == "LookupValue"})
+			current.Properties = append(current.Properties, records.ReadProperty{Name: column.wireName(), Kind: column.kind, ReadOnly: !writable || column.kind == "LookupValue" || column.isOwnershipProperty()})
 		}
 		if column.name == key {
 			validKey = column.validPrimary()

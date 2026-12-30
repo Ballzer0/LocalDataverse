@@ -183,4 +183,5 @@ func testRegisteredGroupTeams(t *testing.T, ctx context.Context, db *pgxpool.Poo
 		t.Fatalf("mapped team page %+v %v", page, err)
 	}
 	count("reader", "3")
+	testOwnershipProperties(t, ctx, db, request, base, f)
 }

@@ -5,8 +5,6 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/Ballzer0/LocalDataverse/internal/decimal"
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
@@ -83,7 +81,7 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 		if !security.CanField(p, entitySet, c.name, "read", c.secured) {
 			return "", records.ErrForbidden
 		}
-		column := pgx.Identifier{c.name}.Sanitize()
+		column := c.valueSQL()
 		placeholder := fmt.Sprintf("$%d", len(*args)+1)
 		if kind == records.FilterContainValues || kind == records.FilterDoesNotContainValues {
 			return multiSelectMembershipSQL(c, match, kind, placeholder, args)
@@ -167,7 +165,7 @@ func customComparisonSQL(p security.Principal, entitySet string, columns []custo
 			}
 			*args = append(*args, int32(parsed))
 			return column + op + placeholder + "::integer", nil
-		case match.Kind == records.GUIDLiteral && (c.kind == "Uniqueidentifier" || c.kind == "LookupValue"):
+		case match.Kind == records.GUIDLiteral && (c.kind == "Uniqueidentifier" || c.kind == "LookupValue" || c.isOwnershipProperty()):
 			*args = append(*args, match.Value)
 			return column + op + placeholder + "::uuid", nil
 		}

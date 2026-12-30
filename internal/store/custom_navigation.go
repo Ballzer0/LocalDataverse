@@ -28,7 +28,7 @@ const lookupMappings = `WITH ordinary AS (
 	SELECT a.table_id,a.logical_name,a.is_secured,r.referenced_table_id,
 		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write,r.allow_reference_create,r.allow_reverse_reference_write,r.allow_owned_forward_read,r.allow_owned_reverse_read
 	FROM catalog_one_to_many_relationships r JOIN catalog_attributes a ON a.id=r.referencing_attribute_id
-	WHERE (r.allow_record_navigation OR r.allow_reverse_navigation) AND a.attribute_type='Lookup' AND NOT a.is_primary_id
+	WHERE (r.allow_record_navigation OR r.allow_reverse_navigation) AND a.attribute_type='Lookup' AND NOT a.is_primary_id AND NOT a.allow_ownership_property_read
 	  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
 ), directions AS (
 	SELECT table_id AS source_id,referenced_table_id AS target_id,logical_name,is_secured,
@@ -51,7 +51,7 @@ const lookupMappings = `WITH ordinary AS (
 	SELECT d.*,t.entity_set_name AS target_set,count(*) OVER (PARTITION BY d.source_id,d.navigation) AS matches
 	FROM directions d JOIN catalog_tables t ON t.id=d.target_id
 	WHERE NOT EXISTS (SELECT 1 FROM catalog_attributes p WHERE p.table_id=d.source_id
-		AND p.logical_name=d.navigation AND (p.attribute_type IN ` + customScalarKindsSQL + ` OR p.allow_multiselect_read))
+		AND p.logical_name=d.navigation AND (p.attribute_type IN ` + customScalarKindsSQL + ` OR p.allow_multiselect_read OR p.allow_ownership_property_read))
 )
 `
 
@@ -159,7 +159,7 @@ func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, ad
 	// scalar properties against colliding navigation names.
 	var structural bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_attributes
-        WHERE table_id=$1::uuid AND logical_name=$2 AND (attribute_type IN `+customScalarKindsSQL+` OR allow_multiselect_read))`, source.tableID, name).Scan(&structural)
+        WHERE table_id=$1::uuid AND logical_name=$2 AND (attribute_type IN `+customScalarKindsSQL+` OR allow_multiselect_read OR allow_ownership_property_read))`, source.tableID, name).Scan(&structural)
 	if err != nil {
 		return out, err
 	}

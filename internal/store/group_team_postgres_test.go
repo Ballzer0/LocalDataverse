@@ -86,6 +86,28 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if _, err = runtime.CustomRecord(ctx, legacyPrincipal, lifecycleSet, legacyRow, nil); err != nil {
 		t.Fatal(err)
 	}
+	// The same source projection works under the restricted runtime
+	// login; the target directory remains metadata-only.
+	const userCatalog = "7a0a4321-cb72-42c8-9c03-dbafa4123035"
+	const teamCatalog = "7a0a4321-cb72-42c8-9c03-dbafa4123036"
+	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name) VALUES
+		($1,'systemuser','SystemUser','systemusers','systemuserid','fullname','OrganizationOwned','systemusers'),
+		($2,'team','Team','teams','teamid','name','OrganizationOwned','teams')`, userCatalog, teamCatalog)
+	defer func() {
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name='ownerid'`, lifecycleTableID)
+		exec(`DELETE FROM catalog_tables WHERE id IN ($1,$2)`, userCatalog, teamCatalog)
+	}()
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,allow_ownership_property_read)
+		VALUES(gen_random_uuid(),$1,'ownerid','OwnerId','Owner',true)`, lifecycleTableID)
+	exec(`INSERT INTO catalog_lookup_targets(attribute_id,attribute_type,target_table_id)
+		SELECT id,attribute_type,$2::uuid FROM catalog_attributes WHERE table_id=$1 AND logical_name='ownerid'
+		UNION ALL SELECT id,attribute_type,$3::uuid FROM catalog_attributes WHERE table_id=$1 AND logical_name='ownerid'`, lifecycleTableID, userCatalog, teamCatalog)
+	annCtx := records.WithAnnotations(ctx, records.AnnotationOptions{LookupLogicalName: true, Formatted: true, AssociatedNavigation: true})
+	row, err := runtime.CustomRecord(annCtx, p, lifecycleSet, lifecycleRowID, map[string]bool{"_ownerid_value": true})
+	if err != nil || row.Values["_ownerid_value"].Value() != team ||
+		row.LookupIdentities["_ownerid_value"].LogicalName != "team" || row.LookupIdentities["_ownerid_value"].Navigation != "" || len(row.Formatted) != 0 {
+		t.Fatalf("restricted owner projection %+v %v", row, err)
+	}
 	exec(`UPDATE group_teams SET active=false WHERE id=$1`, team)
 	p, err = runtime.Principal(ctx, lifecycleReaderID, []string{group})
 	if err != nil || len(p.Teams) != 0 || len(p.Grants) != 0 || p.Admin {
