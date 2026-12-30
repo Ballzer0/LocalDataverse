@@ -671,6 +671,74 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 		t.Fatal(err)
 	}
 	assertCount(0, 0)
+	// The same two-branch helper must serialize concurrent upserts
+	// through exact alternate-key uniqueness, including an overlapping
+	// single-key constraint on the composite key.
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ADD COLUMN rank_code integer NOT NULL DEFAULT 7`)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,allow_custom_create,allow_custom_update)
+		VALUES(gen_random_uuid(),$1,'rank_code','RankCode','Integer',true,true)`, lifecycleTableID)
+	altChange := records.RecordUpdate{Fields: map[string]records.Scalar{"rank_code": records.IntegerValue(8)}}
+	for _, address := range []records.AlternateKey{
+		{"title": records.TextValue("upsert-alt-race")},
+		{"title": records.TextValue("upsert-alt-composite"), "note": records.TextValue("key")},
+	} {
+		type result struct {
+			id  string
+			err error
+		}
+		ctxRace, cancel := context.WithTimeout(ctx, 10*time.Second)
+		start := make(chan struct{})
+		out := make(chan result, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				id, err := runtime.UpsertCustomRecordByAlternateKey(ctxRace, p, lifecycleSet, address, altChange)
+				out <- result{id, err}
+			}()
+		}
+		close(start)
+		first, second := <-out, <-out
+		cancel()
+		if first.err != nil || second.err != nil || !validCustomGUID(first.id) || first.id != second.id {
+			t.Fatalf("concurrent alternate upserts %+v %+v", first, second)
+		}
+		assertCount(0, 1)
+		var rank int
+		if err = operator.pool.QueryRow(ctx, `SELECT _ldv_owner_id::text,_ldv_business_unit::text,rank_code FROM record_data.runtime_lifecycle_rows WHERE id=$1`, first.id).Scan(&actualOwner, &actualBU, &rank); err != nil || actualOwner != lifecycleReaderID || actualBU != bu || rank != 8 {
+			t.Fatalf("alternate upsert facts %s %s %d %v", actualOwner, actualBU, rank, err)
+		}
+		// The earlier snapshot may see an owned record, but the
+		// mutation must re-evaluate scope when the row lock is released.
+		locked, err := operator.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locked.Rollback(ctx)
+		if _, err = locked.Exec(ctx, `UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1 WHERE id=$2`, owner, first.id); err != nil {
+			t.Fatal(err)
+		}
+		ctxRace, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := runtime.UpsertCustomRecordByAlternateKey(ctxRace, p, lifecycleSet, address, records.RecordUpdate{Fields: map[string]records.Scalar{"rank_code": records.IntegerValue(9)}})
+			done <- err
+		}()
+		waitLock(t, ctxRace, operator, done)
+		if err = locked.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; !errors.Is(err, records.ErrNotFound) {
+			t.Fatalf("alternate upsert after reassignment %v", err)
+		}
+		if err = operator.pool.QueryRow(ctx, `SELECT _ldv_owner_id::text,rank_code FROM record_data.runtime_lifecycle_rows WHERE id=$1`, first.id).Scan(&actualOwner, &rank); err != nil || actualOwner != owner || rank != 8 {
+			t.Fatalf("denied alternate upsert changed row %s %d %v", actualOwner, rank, err)
+		}
+		if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, first.id, nil); err != nil {
+			t.Fatal(err)
+		}
+		assertCount(0, 0)
+	}
 	// A principal deactivated while creation is waiting on its lock
 	// must not be able to create using the earlier authenticated snapshot.
 	deactivate, err := operator.pool.Begin(ctx)
@@ -702,6 +770,9 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 	}
 	if _, err = runtime.UpsertCustomRecord(ctx, p, lifecycleSet, lifecycleRowID, upsert); !errors.Is(err, records.ErrForbidden) {
 		t.Fatalf("stale inactive upsert %v", err)
+	}
+	if _, err = runtime.UpsertCustomRecordByAlternateKey(ctx, p, lifecycleSet, records.AlternateKey{"title": records.TextValue("inactive-upsert")}, altChange); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("inactive alternate upsert %v", err)
 	}
 	assertCount(0, 0)
 	exec(`UPDATE catalog_record_routes SET allow_owned_create=false,allow_owned_update=false,allow_owned_delete=false WHERE table_id=$1`, lifecycleTableID)
