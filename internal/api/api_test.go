@@ -28,6 +28,8 @@ func (testVerifier) Verify(_ context.Context, token string) (identity.Principal,
 	switch token {
 	case "reader":
 		return identity.Principal{ObjectID: readerID, Groups: []string{testGroup}}, nil
+	case "reader-team-id-only":
+		return identity.Principal{ObjectID: readerID, Groups: []string{mappedFixtureTeamID}}, nil
 	case "reader-no-groups":
 		return identity.Principal{ObjectID: readerID}, nil
 	case "admin":

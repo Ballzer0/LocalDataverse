@@ -41,18 +41,38 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 
 func (s *Store) Close() { s.pool.Close() }
 
-// Each group role retains its assigned business unit and basic inheritance setting.
-// Tokens attest group membership only; local assignments alone convey privileges.
-const assigned = `WITH assigned AS (
+// A verified group claim maps to a local team only through the
+// migration/operator-managed registry. A registered local team ID is
+// reserved: a coincidentally equal, unrelated signed group claim must
+// never impersonate it. Unregistered groups retain legacy behavior;
+// registered inactive groups have no legacy fallback.
+const groupMembership = `WITH signed_groups AS (
+ SELECT DISTINCT signed.group_id::uuid AS group_id FROM unnest($1::text[]) AS signed(group_id)
+), group_membership AS (
+ SELECT t.entra_group_id AS group_id,t.id AS team_id
+ FROM public.group_teams t JOIN signed_groups signed ON signed.group_id=t.entra_group_id WHERE t.active
+ UNION
+ SELECT signed.group_id,signed.group_id FROM signed_groups signed
+ WHERE NOT EXISTS(SELECT 1 FROM public.group_teams t WHERE t.id=signed.group_id OR t.entra_group_id=signed.group_id)
+)`
+
+// Each group role retains its independently assigned BU and inheritance
+// setting. Signed membership alone provides no role or field grant.
+const assigned = groupMembership + `, assigned AS (
  SELECT pr.role_id,p.business_unit,NULL::uuid AS team,true AS direct_basic
- FROM principal_roles pr JOIN principals p ON p.id=pr.principal_id WHERE p.id=$1::uuid AND p.active
+ FROM principal_roles pr JOIN principals p ON p.id=pr.principal_id WHERE p.id=$2::uuid AND p.active
  UNION ALL
- SELECT gr.role_id,gr.business_unit,gr.group_id,gr.direct_basic
- FROM group_roles gr WHERE gr.group_id::text=ANY($2::text[])
+ SELECT gr.role_id,gr.business_unit,m.team_id,gr.direct_basic
+ FROM group_roles gr JOIN group_membership m ON m.group_id=gr.group_id
 )`
 
 func (s *Store) Principal(ctx context.Context, oid string, groups []string) (security.Principal, error) {
 	var p security.Principal
+	for _, group := range groups {
+		if !validCustomGUID(group) {
+			return p, records.ErrForbidden
+		}
+	}
 	tx, e := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if e != nil {
 		return p, e
@@ -65,12 +85,19 @@ func (s *Store) Principal(ctx context.Context, oid string, groups []string) (sec
 	if e != nil {
 		return p, e
 	}
-	p.Teams = append([]string(nil), groups...)
-	e = tx.QueryRow(ctx, assigned+` SELECT COALESCE(bool_or(r.admin),false) FROM assigned a JOIN roles r ON r.id=a.role_id`, oid, groups).Scan(&p.Admin)
+	memberships, e := tx.Query(ctx, groupMembership+` SELECT DISTINCT team_id::text FROM group_membership ORDER BY team_id::text`, groups)
 	if e != nil {
 		return security.Principal{}, e
 	}
-	rows, e := tx.Query(ctx, assigned+` SELECT g.entity,g.operation,g.depth,a.business_unit::text,COALESCE(a.team::text,''),a.direct_basic FROM assigned a JOIN role_grants g ON g.role_id=a.role_id`, oid, groups)
+	p.Teams, e = pgx.CollectRows(memberships, pgx.RowTo[string])
+	if e != nil {
+		return security.Principal{}, e
+	}
+	e = tx.QueryRow(ctx, assigned+` SELECT COALESCE(bool_or(r.admin),false) FROM assigned a JOIN roles r ON r.id=a.role_id`, groups, oid).Scan(&p.Admin)
+	if e != nil {
+		return security.Principal{}, e
+	}
+	rows, e := tx.Query(ctx, assigned+` SELECT g.entity,g.operation,g.depth,a.business_unit::text,COALESCE(a.team::text,''),a.direct_basic FROM assigned a JOIN role_grants g ON g.role_id=a.role_id`, groups, oid)
 	if e != nil {
 		return security.Principal{}, e
 	}
@@ -85,7 +112,7 @@ func (s *Store) Principal(ctx context.Context, oid string, groups []string) (sec
 	if e = rows.Err(); e != nil {
 		return security.Principal{}, e
 	}
-	rows, e = tx.Query(ctx, assigned+` SELECT DISTINCT g.entity,g.field,g.operation FROM assigned a JOIN role_field_grants g ON g.role_id=a.role_id`, oid, groups)
+	rows, e = tx.Query(ctx, assigned+` SELECT DISTINCT g.entity,g.field,g.operation FROM assigned a JOIN role_field_grants g ON g.role_id=a.role_id`, groups, oid)
 	if e != nil {
 		return security.Principal{}, e
 	}

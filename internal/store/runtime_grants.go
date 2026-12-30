@@ -14,7 +14,7 @@ var runtimeRoleName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 // Keep this allowlist explicit. A future catalog migration must intentionally
 // add its runtime-readable tables here; arbitrary public tables are not grants.
 var runtimeReadTables = []string{
-	"business_units", "principals", "roles", "principal_roles", "group_roles",
+	"business_units", "principals", "roles", "principal_roles", "group_roles", "group_teams",
 	"role_grants", "role_field_grants", "account_shares", "custom_record_shares",
 	"catalog_tables", "catalog_attributes", "catalog_lookup_targets",
 	"catalog_choices", "catalog_choice_options", "catalog_boolean_options",

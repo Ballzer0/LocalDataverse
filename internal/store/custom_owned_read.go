@@ -63,6 +63,12 @@ func ownedRowPredicate(p security.Principal, route customRoute, scope security.R
 	const team = customRecordSource + `._ldv_owner_team`
 	const bu = customRecordSource + `._ldv_business_unit`
 	valid := "((" + owner + " IS NULL) <> (" + team + " IS NULL)) AND EXISTS(SELECT 1 FROM public.business_units b WHERE b.id=" + bu + ") AND (" + owner + " IS NULL OR EXISTS(SELECT 1 FROM public.principals u WHERE u.id=" + owner + "))"
+	// A tracked route can require actual registered owner team IDs.
+	// Inactive owners remain valid record identities for independently
+	// authorized users; their membership grants are not active.
+	if route.registeredTeams {
+		valid += " AND (" + team + " IS NULL OR EXISTS(SELECT 1 FROM public.group_teams gt WHERE gt.id=" + team + "))"
+	}
 	if !scope.Granted {
 		return "FALSE"
 	}
@@ -80,7 +86,11 @@ func ownedRowPredicate(p security.Principal, route customRoute, scope security.R
 		classes = append(classes, owner+"::text="+bind(p.ID)+"::text")
 	}
 	if len(scope.OwnerTeams) > 0 {
-		classes = append(classes, team+"::text=ANY("+bind(scope.OwnerTeams)+"::text[])")
+		teamScope := team + "::text=ANY(" + bind(scope.OwnerTeams) + "::text[])"
+		if route.registeredTeams {
+			teamScope += " AND EXISTS(SELECT 1 FROM public.group_teams gt WHERE gt.id=" + team + " AND gt.active)"
+		}
+		classes = append(classes, "("+teamScope+")")
 	}
 	if len(scope.LocalUnits) > 0 {
 		classes = append(classes, bu+"::text=ANY("+bind(scope.LocalUnits)+"::text[])")
@@ -93,7 +103,11 @@ func ownedRowPredicate(p security.Principal, route customRoute, scope security.R
 		// record key, never just the GUID or a caller-controlled alias.
 		grantee := "(NOT sh.grantee_is_team AND sh.grantee_id::text=" + bind(p.ID) + "::text)"
 		if len(p.Teams) > 0 {
-			grantee += " OR (sh.grantee_is_team AND sh.grantee_id::text=ANY(" + bind(p.Teams) + "::text[]))"
+			teamShare := "sh.grantee_is_team AND sh.grantee_id::text=ANY(" + bind(p.Teams) + "::text[])"
+			if route.registeredTeams {
+				teamShare += " AND EXISTS(SELECT 1 FROM public.group_teams gt WHERE gt.id=sh.grantee_id AND gt.active)"
+			}
+			grantee += " OR (" + teamShare + ")"
 		}
 		key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
 		classes = append(classes, "EXISTS(SELECT 1 FROM public.custom_record_shares sh WHERE sh.table_id="+bind(route.tableID)+"::uuid AND sh.record_id="+key+" AND sh.operation='read' AND ("+grantee+"))")

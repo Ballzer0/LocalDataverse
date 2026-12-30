@@ -213,6 +213,8 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 		"UPDATE public.custom_record_shares SET operation='read'", "DELETE FROM public.custom_record_shares",
 		"CREATE TEMP TABLE unsafe(id int)", "CREATE SCHEMA unsafe", "CREATE TABLE public.unsafe(id int)",
 		"CREATE TABLE record_data.unsafe(id int)", "ALTER TABLE record_data.runtime_grants_rows ADD COLUMN unsafe int",
+		"INSERT INTO public.group_teams(id,entra_group_id,business_unit,name) VALUES(gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'denied')",
+		"UPDATE public.group_teams SET active=false", "DELETE FROM public.group_teams", "TRUNCATE public.group_teams",
 		"UPDATE public.principals SET active=false", "UPDATE public.catalog_attributes SET allow_custom_update=true",
 		"DELETE FROM public.role_grants", "SELECT * FROM record_data.runtime_grants_private", "TRUNCATE public.accounts",
 		"UPDATE public.schema_migrations SET dirty=true",
@@ -224,6 +226,7 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 		}
 	}
 	testOwnedLifecycleRuntime(t, ctx, s, restricted, principal, unit)
+	testGroupTeamRuntime(t, ctx, s, restricted, unit)
 	if err = restricted.BootstrapAdmin(ctx, principal); err == nil || strings.Contains(err.Error(), password) {
 		t.Fatal("runtime operator bootstrap accepted or leaked password")
 	}
