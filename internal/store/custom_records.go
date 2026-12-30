@@ -377,7 +377,7 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate, allowOwnedCreate, allowOwnedVersion bool
 	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create,r.allow_owned_version,r.require_registered_teams
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1 AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams)
+		WHERE t.entity_set_name=$1 AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -666,7 +666,7 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		(r.allow_owned_update AND `+ownedUpdateConfigurationSQL("r.relation_name")+`)) AS readable_update,
 		(r.allow_create OR (r.allow_owned_create AND `+ownedCreateConfigurationSQL("r.relation_name")+`)) AS readable_create
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND ((t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
+		WHERE NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read AND ((t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
 			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`))
 	)
 	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.readable_create,

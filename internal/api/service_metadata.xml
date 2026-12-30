@@ -198,6 +198,7 @@
 <EnumType Name="OptionSetType"><Member Name="Picklist" Value="0"/><Member Name="Boolean" Value="3"/></EnumType>
 <EnumType Name="OwnershipTypes">
   <Member Name="UserOwned" Value="1"/>
+  <Member Name="BusinessOwned" Value="4"/>
   <Member Name="OrganizationOwned" Value="8"/>
 </EnumType>
 <EnumType Name="AttributeTypeCode">

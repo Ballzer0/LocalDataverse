@@ -210,9 +210,54 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 		row.LookupIdentities["_ownerid_value"].LogicalName != "systemuser" || row.LookupIdentities["_ownerid_value"].Navigation != "" {
 		t.Fatalf("restricted user owner label %+v %v", row, err)
 	}
+	// Business-unit identity is separately authorized under the same
+	// real restricted login and sourced from the tracked record fact.
+	const buCatalog = "7a0a4321-cb72-42c8-9c03-dbafa4123037"
+	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,primary_id,primary_name,ownership,logical_collection_name,allow_bu_directory_read)
+		VALUES($1,'businessunit','BusinessUnit','businessunits','businessunitid','name','BusinessOwned','businessunits',true)`, buCatalog)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id,is_secured) VALUES
+		(gen_random_uuid(),$1,'businessunitid','BusinessUnitId','Uniqueidentifier',true,false),
+		(gen_random_uuid(),$1,'name','Name','String',false,true)`, buCatalog)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,allow_ownership_property_read)
+		VALUES(gen_random_uuid(),$1,'owningbusinessunit','OwningBusinessUnit','Lookup',true)`, lifecycleTableID)
+	exec(`INSERT INTO catalog_lookup_targets(attribute_id,attribute_type,target_table_id)
+		SELECT id,attribute_type,$2::uuid FROM catalog_attributes WHERE table_id=$1 AND logical_name='owningbusinessunit'`, lifecycleTableID, buCatalog)
+	exec(`UPDATE business_units SET directory_name='Runtime BU' WHERE id=$1`, bu)
+	defer func() {
+		exec(`UPDATE business_units SET directory_name=NULL WHERE id=$1`, bu)
+		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='businessunits'`, lifecycleRole)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='businessunits'`, lifecycleRole)
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1 AND logical_name='owningbusinessunit'`, lifecycleTableID)
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1`, buCatalog)
+		exec(`DELETE FROM catalog_tables WHERE id=$1`, buCatalog)
+	}()
+	if _, err = runtime.CustomRecord(ctx, dirPrincipal, "businessunits", bu, nil); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("user/team grants implied BU directory %v", err)
+	}
+	checkBU := func(name string) {
+		t.Helper()
+		dirPrincipal, err = runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, err = runtime.CustomRecord(annCtx, dirPrincipal, lifecycleSet, legacyRow, map[string]bool{"_owningbusinessunit_value": true})
+		label, exists := row.Formatted["_owningbusinessunit_value"]
+		if err != nil || row.Values["_owningbusinessunit_value"].Value() != bu || row.LookupIdentities["_owningbusinessunit_value"].LogicalName != "businessunit" || label != name || exists != (name != "") {
+			t.Fatalf("restricted BU annotation %+v %v", row, err)
+		}
+	}
+	checkBU("")
+	exec(`INSERT INTO role_grants VALUES($1,'businessunits','read','global')`, lifecycleRole)
+	checkBU("")
+	exec(`INSERT INTO role_field_grants VALUES($1,'businessunits','name','read')`, lifecycleRole)
+	checkBU("Runtime BU")
+	row, err = runtime.CustomRecord(ctx, dirPrincipal, "businessunits", bu, nil)
+	if err != nil || len(row.Values) != 2 || row.Values["name"].Value() != "Runtime BU" {
+		t.Fatalf("restricted BU directory %+v %v", row, err)
+	}
 	// The real runtime role reads the registry but cannot change it or
 	// disable the identity guard, even before the trigger could fire.
-	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`} {
+	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`, `UPDATE catalog_tables SET allow_bu_directory_read=false`, `UPDATE business_units SET directory_name='unauthorized'`} {
 		_, err = runtime.pool.Exec(ctx, q)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {

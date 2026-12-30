@@ -51,8 +51,10 @@ func addOwnershipFormattedValues(ctx context.Context, tx pgx.Tx, p security.Prin
 				set = "teams"
 			case "owninguser":
 				set = "systemusers"
+			case "owningbusinessunit":
+				set = "businessunits"
 			default:
-				continue // no owning-BU directory label yet
+				continue
 			}
 			id, ok := value.Text()
 			if !ok || !validCustomGUID(id) {
@@ -69,7 +71,7 @@ func addOwnershipFormattedValues(ctx context.Context, tx pgx.Tx, p security.Prin
 	}
 	// At most one bounded set query per actual target kind and page;
 	// neither an unauthorized field nor a lookahead row enters a batch.
-	for _, set := range []string{"teams", "systemusers"} {
+	for _, set := range []string{"teams", "systemusers", "businessunits"} {
 		batch := batches[set]
 		if batch == nil {
 			continue

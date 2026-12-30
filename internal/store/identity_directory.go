@@ -14,6 +14,8 @@ import (
 
 const teamDirectorySource = " FROM (SELECT id AS teamid,name FROM ONLY public.group_teams) AS " + customRecordSource
 
+const buDirectorySource = " FROM (SELECT id AS businessunitid,directory_name AS name FROM ONLY public.business_units) AS " + customRecordSource
+
 const userDirectorySource = " FROM (SELECT id AS systemuserid,directory_fullname AS fullname FROM ONLY public.principals) AS " + customRecordSource
 
 // Only this closed set of code-defined projections may read identity
@@ -29,6 +31,8 @@ func directoryFor(set string) directorySpec {
 		return directorySpec{entitySet: "teams", logical: "team", primary: "teamid", name: "name", flag: "allow_team_directory_read", source: teamDirectorySource}
 	case "systemusers":
 		return directorySpec{entitySet: "systemusers", logical: "systemuser", primary: "systemuserid", name: "fullname", flag: "allow_user_directory_read", source: userDirectorySource}
+	case "businessunits":
+		return directorySpec{entitySet: "businessunits", logical: "businessunit", primary: "businessunitid", name: "name", flag: "allow_bu_directory_read", source: buDirectorySource}
 	default:
 		return directorySpec{}
 	}
@@ -78,7 +82,7 @@ func loadDirectory(ctx context.Context, tx pgx.Tx, p security.Principal, entityS
 }
 
 func appendDirectoryReadSets(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) ([]records.ReadSet, error) {
-	for _, entitySet := range []string{"teams", "systemusers"} {
+	for _, entitySet := range []string{"teams", "systemusers", "businessunits"} {
 		spec := directoryFor(entitySet)
 		var enabled bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_tables t
@@ -101,7 +105,7 @@ func appendDirectoryReadSets(ctx context.Context, tx pgx.Tx, sets []records.Read
 }
 
 // Resolve names using only the fixed directory descriptors and the same
-// catalog, table and field authorization as direct reads. Unknown user
+// catalog, table and field authorization as direct reads. Unknown directory
 // names remain NULL and never become a guessed or empty annotation.
 func readDirectoryNames(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet string, ids map[string]bool) (map[string]string, error) {
 	if len(ids) == 0 {
