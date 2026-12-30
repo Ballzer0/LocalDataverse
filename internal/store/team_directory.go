@@ -2,71 +2,52 @@ package store
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"maps"
+	"slices"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 	"github.com/jackc/pgx/v5"
 )
 
-// The directory is deliberately not a record_data route. Its native SQL
-// projection contains only the two supported Dataverse properties, never
-// Entra claims, membership, role assignments or private policy columns.
+// The fixed team projection includes no Entra claims, membership, role
+// assignments or private policy columns. Also used by owner-name lookup.
 const teamDirectorySource = " FROM (SELECT id AS teamid,name FROM ONLY public.group_teams) AS " + customRecordSource
 
-// Both the service model and execution validate the same fixed migration
-// metadata. Incompatible or overlapping native routes fail closed.
-const teamDirectoryValidSQL = `NOT EXISTS(SELECT 1 FROM catalog_record_routes r WHERE r.table_id=t.id)
-    AND (SELECT count(*) FROM catalog_attributes a WHERE a.table_id=t.id)=2
-    AND EXISTS(SELECT 1 FROM catalog_attributes a WHERE a.table_id=t.id
-        AND a.logical_name='teamid' AND a.attribute_type='Uniqueidentifier'
-        AND a.is_primary_id AND NOT a.is_secured)
-    AND EXISTS(SELECT 1 FROM catalog_attributes a WHERE a.table_id=t.id
-        AND a.logical_name='name' AND a.attribute_type='String' AND NOT a.is_primary_id)
-    AND NOT EXISTS(SELECT 1 FROM catalog_attributes a WHERE a.table_id=t.id
-        AND (a.allow_custom_create OR a.allow_custom_update OR a.allow_lookup_property_read
-             OR a.allow_multiselect_read OR a.allow_ownership_property_read))`
-
-// No caller-supplied relation/field mapping is ever used here. Only direct
-// reads use this loader; alternate addresses and navigation retain their
-// existing native-route requirements.
-func loadTeamDirectory(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet string) (customRoute, bool, error) {
-	if entitySet != "teams" {
-		return customRoute{}, false, nil
-	}
-	var route customRoute
-	var valid bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,`+teamDirectoryValidSQL+`
-        FROM catalog_tables t WHERE t.allow_team_directory_read`).Scan(&route.tableID, &valid)
-	if err == pgx.ErrNoRows {
-		return customRoute{}, false, nil
+// The directory's exact migration-owned opt-in and independent table
+// and primary-name field authorization are shared with its direct reads.
+// One bounded set-oriented query per source page, in the same snapshot.
+func readTeamDirectoryNames(ctx context.Context, tx pgx.Tx, p security.Principal, ids map[string]bool) (map[string]string, error) {
+	route, enabled, err := loadDirectory(ctx, tx, p, "teams")
+	if errors.Is(err, records.ErrForbidden) {
+		return nil, nil
 	}
 	if err != nil {
-		return customRoute{}, true, err
+		return nil, err
 	}
-	if !security.Can(p, "teams", "read", security.Record{OrganizationOwned: true}) {
-		return customRoute{}, true, records.ErrForbidden
+	if !enabled {
+		return nil, nil
 	}
-	if !valid {
-		return customRoute{}, true, fmt.Errorf("invalid team directory catalog")
+	var secured bool
+	if err = tx.QueryRow(ctx, `SELECT is_secured FROM catalog_attributes WHERE table_id=$1::uuid AND logical_name='name'`, route.tableID).Scan(&secured); err != nil {
+		return nil, err
 	}
-	route.primary = "teamid"
-	route.teamDirectory = true
-	return route, true, nil
-}
-
-func appendTeamDirectoryReadSet(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) ([]records.ReadSet, error) {
-	var enabled bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_tables t
-        WHERE t.allow_team_directory_read AND `+teamDirectoryValidSQL+`)`).Scan(&enabled)
-	if err != nil || !enabled {
-		return sets, err
+	if !security.CanField(p, "teams", "name", "read", secured) {
+		return nil, nil
 	}
-	return append(sets, records.ReadSet{
-		EntitySet: "teams", LogicalName: "team", PrimaryKey: "teamid",
-		Properties: []records.ReadProperty{
-			{Name: "teamid", Kind: "Uniqueidentifier", ReadOnly: true},
-			{Name: "name", Kind: "String", ReadOnly: true},
-		},
-	}), nil
+	result, err := tx.Query(ctx, "SELECT teamid::text,name"+teamDirectorySource+" WHERE teamid=ANY($1::uuid[])", slices.Sorted(maps.Keys(ids)))
+	if err != nil {
+		return nil, err
+	}
+	defer result.Close()
+	out := make(map[string]string)
+	for result.Next() {
+		var id, name string
+		if err = result.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		out[id] = name
+	}
+	return out, result.Err()
 }

@@ -161,9 +161,41 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if err != nil || row.Values["name"].Value() != "Runtime mapped" || len(row.Values) != 2 {
 		t.Fatalf("retained team directory %+v %v", row, err)
 	}
+	// The same restricted login sees only independently granted
+	// system-user fields. A name is not an authentication credential.
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id,is_secured) VALUES
+		(gen_random_uuid(),$1,'systemuserid','SystemUserId','Uniqueidentifier',true,false),
+		(gen_random_uuid(),$1,'fullname','FullName','String',false,true)`, userCatalog)
+	defer exec(`DELETE FROM catalog_attributes WHERE table_id=$1`, userCatalog)
+	exec(`UPDATE catalog_tables SET allow_user_directory_read=true WHERE id=$1`, userCatalog)
+	exec(`UPDATE principals SET directory_fullname='Runtime reader' WHERE id=$1`, lifecycleReaderID)
+	defer exec(`UPDATE principals SET directory_fullname=NULL WHERE id=$1`, lifecycleReaderID)
+	if _, err = runtime.CustomRecord(ctx, dirPrincipal, "systemusers", lifecycleReaderID, nil); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("team directory grant implied user directory: %v", err)
+	}
+	exec(`INSERT INTO role_grants VALUES($1,'systemusers','read','global')`, lifecycleRole)
+	defer exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='systemusers'`, lifecycleRole)
+	dirPrincipal, err = runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err = runtime.CustomRecord(ctx, dirPrincipal, "systemusers", lifecycleReaderID, nil)
+	if err != nil || len(row.Values) != 1 || row.Values["systemuserid"].Value() != lifecycleReaderID {
+		t.Fatalf("restricted directory field grant %+v %v", row, err)
+	}
+	exec(`INSERT INTO role_field_grants VALUES($1,'systemusers','fullname','read')`, lifecycleRole)
+	defer exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity='systemusers'`, lifecycleRole)
+	dirPrincipal, err = runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err = runtime.CustomRecord(ctx, dirPrincipal, "systemusers", lifecycleReaderID, nil)
+	if err != nil || len(row.Values) != 2 || row.Values["fullname"].Value() != "Runtime reader" {
+		t.Fatalf("restricted user name %+v %v", row, err)
+	}
 	// The real runtime role reads the registry but cannot change it or
 	// disable the identity guard, even before the trigger could fire.
-	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_team_directory_read=false`} {
+	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`} {
 		_, err = runtime.pool.Exec(ctx, q)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
