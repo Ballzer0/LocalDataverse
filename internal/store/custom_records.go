@@ -79,7 +79,10 @@ func (s *Store) readCustomRecords(ctx context.Context, p security.Principal, ent
 		return records.RecordPage{}, err
 	}
 	defer tx.Rollback(ctx)
-	route, err := loadCustomRouteMode(ctx, tx, p, entitySet, "read", true)
+	route, directory, err := loadTeamDirectory(ctx, tx, p, entitySet)
+	if err == nil && !directory {
+		route, err = loadCustomRouteMode(ctx, tx, p, entitySet, "read", true)
+	}
 	if err != nil {
 		return records.RecordPage{}, err
 	}
@@ -170,6 +173,9 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	// catalog, are checked and quoted, and are independent of request input.
 	keyColumn := pgx.Identifier{primary}.Sanitize()
 	from := " FROM " + pgx.Identifier{"record_data", relation}.Sanitize() + " AS " + customRecordSource
+	if route.teamDirectory {
+		from = teamDirectorySource
+	}
 	if route.versioned {
 		projection = append(projection, pgx.Identifier{customRecordSource, "_ldv_version"}.Sanitize()+"::text")
 	}
@@ -329,12 +335,12 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		}
 		page.NextAfter = last
 	}
-	if options.Formatted {
+	if options.Formatted && !route.teamDirectory {
 		if err := addChoiceFormattedValues(ctx, tx, route.tableID, p.UILanguageID, projected, page.Rows); err != nil {
 			return records.RecordPage{}, err
 		}
 	}
-	if options.Formatted || options.LookupRequested() {
+	if !route.teamDirectory && (options.Formatted || options.LookupRequested()) {
 		if err := addLookupAnnotations(ctx, tx, p, route, projected, page.Rows, options); err != nil {
 			return records.RecordPage{}, err
 		}
@@ -344,7 +350,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 
 type customRoute struct {
 	tableID, relation, primary                 string
-	versioned                                  bool
+	versioned, teamDirectory                   bool
 	ownedRead, ownedLifecycle, registeredTeams bool
 }
 
@@ -361,7 +367,7 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate, allowOwnedCreate, allowOwnedVersion bool
 	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create,r.allow_owned_version,r.require_registered_teams
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams)
+		WHERE t.entity_set_name=$1 AND NOT t.allow_team_directory_read`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}
@@ -650,8 +656,8 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		(r.allow_owned_update AND `+ownedUpdateConfigurationSQL("r.relation_name")+`)) AS readable_update,
 		(r.allow_create OR (r.allow_owned_create AND `+ownedCreateConfigurationSQL("r.relation_name")+`)) AS readable_create
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE (t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
-			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`)
+		WHERE NOT t.allow_team_directory_read AND ((t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
+			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`))
 	)
 	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.readable_create,
 		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_ownership_property_read AND `+ownershipPropertyValidSQL+` THEN 'OwnershipValue' WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
@@ -701,6 +707,10 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		if err := addLookupBindings(ctx, tx, out); err != nil {
 			return nil, err
 		}
+	}
+	out, err = appendTeamDirectoryReadSet(ctx, tx, out)
+	if err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err

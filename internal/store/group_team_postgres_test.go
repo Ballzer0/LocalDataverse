@@ -108,6 +108,30 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 		row.LookupIdentities["_ownerid_value"].LogicalName != "team" || row.LookupIdentities["_ownerid_value"].Navigation != "" || len(row.Formatted) != 0 {
 		t.Fatalf("restricted owner projection %+v %v", row, err)
 	}
+	// The directory has an independent read privilege and the fixed
+	// projection works under the actual migration-provisioned login.
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id) VALUES
+		(gen_random_uuid(),$1,'teamid','TeamId','Uniqueidentifier',true),
+		(gen_random_uuid(),$1,'name','Name','String',false)`, teamCatalog)
+	defer exec(`DELETE FROM catalog_attributes WHERE table_id=$1`, teamCatalog)
+	exec(`UPDATE catalog_tables SET allow_team_directory_read=true WHERE id=$1`, teamCatalog)
+	if _, err = runtime.CustomRecord(ctx, p, "teams", team, nil); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("source owner granted directory read: %v", err)
+	}
+	exec(`INSERT INTO role_grants VALUES($1,'teams','read','global')`, lifecycleRole)
+	dirPrincipal, err := runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := runtime.CustomRecords(ctx, dirPrincipal, "teams", nil, records.PageRequest{Top: -1, PageSize: 1, Count: true, Order: []records.RecordOrder{{Field: "name"}}})
+	if err != nil || len(page.Rows) != 1 || page.Count == nil || *page.Count != 2 || page.NextAfter == "" || len(page.Rows[0].Values) != 2 {
+		t.Fatalf("restricted directory page %+v %v", page, err)
+	}
+	second, err := runtime.CustomRecords(ctx, dirPrincipal, "teams", nil, records.PageRequest{Top: -1, PageSize: 1, After: page.NextAfter, Count: true, Order: []records.RecordOrder{{Field: "name"}}})
+	if err != nil || len(second.Rows) != 1 || second.Rows[0].Values["teamid"].Value() != team || second.NextAfter != "" {
+		t.Fatalf("restricted directory continuation %+v %v", second, err)
+	}
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='teams'`, lifecycleRole)
 	exec(`UPDATE group_teams SET active=false WHERE id=$1`, team)
 	p, err = runtime.Principal(ctx, lifecycleReaderID, []string{group})
 	if err != nil || len(p.Teams) != 0 || len(p.Grants) != 0 || p.Admin {
@@ -116,9 +140,21 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if _, err = runtime.CustomRecord(ctx, p, lifecycleSet, lifecycleRowID, nil); !errors.Is(err, records.ErrForbidden) {
 		t.Fatalf("inactive team runtime read %v", err)
 	}
+	// Deactivation revokes the group's grants, but does not erase
+	// directory identity for an independently authorized caller.
+	exec(`INSERT INTO role_grants VALUES($1,'teams','read','global')`, lifecycleRole)
+	defer exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='teams'`, lifecycleRole)
+	dirPrincipal, err = runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err = runtime.CustomRecord(ctx, dirPrincipal, "teams", team, nil)
+	if err != nil || row.Values["name"].Value() != "Runtime mapped" || len(row.Values) != 2 {
+		t.Fatalf("retained team directory %+v %v", row, err)
+	}
 	// The real runtime role reads the registry but cannot change it or
 	// disable the identity guard, even before the trigger could fire.
-	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`} {
+	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_team_directory_read=false`} {
 		_, err = runtime.pool.Exec(ctx, q)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {

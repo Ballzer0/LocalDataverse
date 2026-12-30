@@ -150,7 +150,13 @@ func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, ad
 		return out, err
 	}
 	defer tx.Rollback(ctx)
-	source, err := loadCustomRouteMode(ctx, tx, p, address.EntitySet, "read", true)
+	source, directory, err := loadTeamDirectory(ctx, tx, p, address.EntitySet)
+	if err == nil && !directory {
+		source, err = loadCustomRouteMode(ctx, tx, p, address.EntitySet, "read", true)
+	}
+	if err == nil && directory && (address.Alternate != nil || (name != "teamid" && name != "name")) {
+		return out, records.ErrNotFound
+	}
 	if err != nil {
 		return out, err
 	}
