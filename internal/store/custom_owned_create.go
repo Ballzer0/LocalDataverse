@@ -49,19 +49,33 @@ func lockCallerOwnership(ctx context.Context, tx pgx.Tx, p security.Principal) (
 
 // Dataverse Create+Read scope applies to the proposed caller-owned row,
 // not an existing record or caller-provided owner/team/BU. Only scalar
-// POST and GUID create-only PATCH can use this path.
+// POST and GUID or scalar alternate-key create-only PATCH use this path.
 func insertOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, suppliedID *string, urlKey string, alternate records.AlternateKey, values map[string]records.Scalar, references map[string]*records.RecordReference) (string, error) {
 	if !route.ownedRead || !route.ownedLifecycle || len(references) != 0 {
 		return "", records.ErrInvalidUpdate
-	}
-	if alternate != nil {
-		return "", records.ErrInvalidAlternateKey
 	}
 	if !security.HasPrivilege(p, entitySet, "read") {
 		return "", records.ErrForbidden
 	}
 	var conflictColumns []string
-	if urlKey != "" {
+	var resolved resolvedAlternateKey
+	if alternate != nil {
+		if suppliedID != nil || urlKey != "" {
+			return "", records.ErrInvalidAlternateKey
+		}
+		var err error
+		resolved, err = resolveOwnedScalarMutationKey(ctx, tx, p, route, entitySet, alternate)
+		if err != nil {
+			return "", err
+		}
+		// URL members are real scalar create inputs, requiring the same
+		// migration opt-ins, field grants and typed validation as the body.
+		values, err = alternateCreateValues(values, resolved)
+		if err != nil {
+			return "", err
+		}
+		conflictColumns = resolved.columns
+	} else if urlKey != "" {
 		if suppliedID != nil || !validCustomGUID(urlKey) {
 			return "", records.ErrInvalidUpdate
 		}
@@ -83,6 +97,8 @@ func insertOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 		customWriteField{column: `"_ldv_owner_id"`, cast: "::uuid", value: records.TextValue(facts.OwnerID)},
 		customWriteField{column: `"_ldv_owner_team"`, cast: "::uuid"},
 		customWriteField{column: `"_ldv_business_unit"`, cast: "::uuid", value: records.TextValue(facts.BusinessUnit)})
+	// Use the exact native unique arbiter; never resolve an existing
+	// row's GUID or modify it, even if the caller could read that row.
 	id, err := insertCustomFields(ctx, tx, route, suppliedID, conflictColumns, fields)
 	if err != nil {
 		return "", err
@@ -104,6 +120,11 @@ func insertOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 	}
 	if !valid {
 		return "", fmt.Errorf("owned create did not persist expected ownership and identity")
+	}
+	if alternate != nil {
+		if err := requireAlternateIdentity(ctx, tx, route, resolved, id); err != nil {
+			return "", err
+		}
 	}
 	return id, nil
 }

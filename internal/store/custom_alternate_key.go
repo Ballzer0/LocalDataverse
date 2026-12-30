@@ -264,8 +264,9 @@ func resolveExistingMutationKey(ctx context.Context, tx pgx.Tx, p security.Princ
 }
 
 // Owned scalar mutation addresses require independent table/key-field
-// Read and exclude lookup keys. The caller must still intersect the
-// resolved predicate with row-level Read and the mutation's own scope.
+// Read and exclude lookup keys. For existing-row operations the caller
+// must intersect the key predicate with row Read and the mutation scope;
+// for creation both Create and Read must cover the proposed owner.
 // This resolver inspects only metadata, never a record.
 func resolveOwnedScalarMutationKey(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string, key records.AlternateKey) (resolvedAlternateKey, error) {
 	if !route.ownedRead || !route.ownedLifecycle {

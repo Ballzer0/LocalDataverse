@@ -553,6 +553,63 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 		t.Fatal(err)
 	}
 	assertCount(0, 0)
+	// Competing conditional requests for the same native address can
+	// create only one caller-owned incarnation, even with overlapping
+	// scalar unique constraints. Use the real restricted service login.
+	const compositeCreateKeyID = "7a0a4321-cb72-42c8-9c03-dbafa4123014"
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ADD UNIQUE(title,note)`)
+	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'lifecycle_composite','LifecycleComposite',2)`, compositeCreateKeyID, lifecycleTableID)
+	exec(`INSERT INTO catalog_entity_key_attributes(key_id,table_id,attribute_id,position) SELECT $1,$2,id,CASE WHEN logical_name='title' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id=$2 AND logical_name IN ('title','note')`, compositeCreateKeyID, lifecycleTableID)
+	exec(`UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
+	for _, address := range []records.AlternateKey{
+		{"title": records.TextValue("conditional-race")},
+		{"title": records.TextValue("composite-race"), "note": records.TextValue("key-note")},
+	} {
+		type result struct {
+			id  string
+			err error
+		}
+		const competitors = 6
+		start := make(chan struct{})
+		out := make(chan result, competitors)
+		raceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		for i := 0; i < competitors; i++ {
+			go func() {
+				<-start
+				id, err := runtime.CreateCustomRecordByAlternateKeyIfAbsent(raceCtx, p, lifecycleSet, address, records.RecordUpdate{})
+				out <- result{id, err}
+			}()
+		}
+		close(start)
+		var winner string
+		for i := 0; i < competitors; i++ {
+			r := <-out
+			if r.err == nil {
+				if winner != "" || !validCustomGUID(r.id) {
+					t.Fatalf("more than one conditional create: %s %s", winner, r.id)
+				}
+				winner = r.id
+			} else if !errors.Is(r.err, records.ErrRecordExists) || r.id != "" {
+				t.Fatalf("conditional conflict %s %v", r.id, r.err)
+			}
+		}
+		cancel()
+		if winner == "" {
+			t.Fatal("conditional create had no winner")
+		}
+		assertCount(0, 1)
+		row, err := runtime.CustomRecordByAlternateKey(ctx, p, lifecycleSet, address, nil)
+		if err != nil || row.Values["id"].Value() != winner {
+			t.Fatalf("canonical conditional identity %+v %v", row, err)
+		}
+		if err = operator.pool.QueryRow(ctx, `SELECT _ldv_owner_id::text,_ldv_business_unit::text FROM record_data.runtime_lifecycle_rows WHERE id=$1`, winner).Scan(&actualOwner, &actualBU); err != nil || actualOwner != lifecycleReaderID || actualBU != bu {
+			t.Fatalf("conditional owner %s %s %v", actualOwner, actualBU, err)
+		}
+		if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, winner, nil); err != nil {
+			t.Fatal(err)
+		}
+		assertCount(0, 0)
+	}
 	// A principal deactivated while creation is waiting on its lock
 	// must not be able to create using the earlier authenticated snapshot.
 	deactivate, err := operator.pool.Begin(ctx)
@@ -579,6 +636,10 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 	if _, err = runtime.CreateCustomRecord(ctx, p, lifecycleSet, create); !errors.Is(err, records.ErrForbidden) {
 		t.Fatalf("stale inactive create %v", err)
 	}
+	if _, err = runtime.CreateCustomRecordByAlternateKeyIfAbsent(ctx, p, lifecycleSet, records.AlternateKey{"title": records.TextValue("inactive-alias")}, records.RecordUpdate{}); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("inactive alternate create %v", err)
+	}
+	assertCount(0, 0)
 	exec(`UPDATE catalog_record_routes SET allow_owned_create=false,allow_owned_update=false,allow_owned_delete=false WHERE table_id=$1`, lifecycleTableID)
 }
 
