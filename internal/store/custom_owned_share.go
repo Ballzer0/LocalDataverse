@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func validReadShareTarget(c records.ReadShareTarget) bool {
+func validShareTarget(c records.ShareTarget) bool {
 	exact := func(r records.RecordReference) bool {
 		return r.EntitySet != "" && validCustomGUID(r.ID) && r.Alternate == nil && r.PriorCreate == 0
 	}
@@ -27,12 +27,12 @@ func validReadShareTarget(c records.ReadShareTarget) bool {
 }
 
 // Source authorization and locking precede recipient resolution. Only a
-// proven local user or registered team with underlying Read is eligible
+// proven local user or registered team with underlying Read and every requested privilege is eligible
 // to receive a grant; revocation intentionally has no recipient eligibility gate.
 // No membership inference, field grants, cascading effects, or other
 // access rights are created.
-func changeOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.ReadShareTarget, revoke bool) error {
-	if !validReadShareTarget(c) {
+func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.ShareTarget, rights records.ShareRights, revoke bool) error {
+	if !validShareTarget(c) || (revoke && rights != 0) || (!revoke && !rights.Valid()) {
 		return records.ErrInvalidUpdate
 	}
 	if t := c.TypedSource; t != nil {
@@ -62,10 +62,12 @@ func changeOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	if err != nil {
 		return err
 	}
-	enabledForOperation := route.grantUserRead
+	readEnabled := route.grantUserRead
 	if c.Recipient.EntitySet == "teams" {
-		enabledForOperation = route.grantTeamRead
+		readEnabled = route.grantTeamRead
 	}
+	enabledForOperation := (rights&records.ShareRead == 0 || readEnabled) &&
+		(rights&records.ShareWrite == 0 || (route.writeShares && route.grantWrite))
 	if revoke {
 		enabledForOperation = route.revokeRead
 	}
@@ -75,11 +77,17 @@ func changeOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, 
 	if !security.HasPrivilege(p, entitySet, "share") {
 		return records.ErrForbidden
 	}
+	if rights&records.ShareWrite != 0 && !security.HasPrivilege(p, entitySet, "write") {
+		return records.ErrForbidden
+	}
 	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	args := []any{c.Source.ID}
 	where := key + "=$1::uuid AND " + ownedReadPredicate(p, entitySet, route, &args)
 	where += " AND " + ownedRowPredicate(p, route, security.ScopeForShare(p, entitySet), &args)
+	if rights&records.ShareWrite != 0 {
+		where += " AND " + ownedWritePredicate(p, entitySet, route, &args)
+	}
 	var actual string
 	err = tx.QueryRow(ctx, "SELECT "+key+"::text FROM ONLY "+relation+" AS "+customRecordSource+" WHERE "+where+" FOR UPDATE", args...).Scan(&actual)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -116,40 +124,59 @@ func changeOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		}
 		return nil
 	}
-	var granted bool
+	// Validate each requested recipient privilege before inserting any fact.
+	operations := []string{"read"}
+	if rights&records.ShareWrite != 0 {
+		operations = append(operations, "write")
+	}
 	switch c.Recipient.EntitySet {
 	case "systemusers":
 		facts, err := lockActivePrincipalOwnership(ctx, tx, c.Recipient.ID)
 		if err != nil {
 			return err
 		}
-		// Recipient's own direct Read is independent of sharing the row.
-		if err = requireDirectRecipientRead(ctx, tx, entitySet, facts); err != nil {
-			return err
-		}
-		err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_user_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid)`,
-			route.tableID, actual, generation, facts.OwnerID).Scan(&granted)
-		if err != nil {
-			return err
+		for _, operation := range operations {
+			if err = requireDirectRecipientPrivilege(ctx, tx, entitySet, facts, operation); err != nil {
+				return err
+			}
 		}
 	case "teams":
 		facts, group, err := lockActiveTeamOwnership(ctx, tx, c.Recipient.ID)
 		if err != nil {
 			return err
 		}
-		if err = requireTeamRecipientRead(ctx, tx, entitySet, group, facts.OwnerTeam); err != nil {
-			return err
-		}
-		err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_team_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid)`,
-			route.tableID, actual, generation, facts.OwnerTeam).Scan(&granted)
-		if err != nil {
-			return err
+		for _, operation := range operations {
+			if err = requireTeamRecipientPrivilege(ctx, tx, entitySet, group, facts.OwnerTeam, operation); err != nil {
+				return err
+			}
 		}
 	default:
 		return records.ErrInvalidUpdate
 	}
-	if !granted {
-		return records.ErrForbidden
+	isTeam := c.Recipient.EntitySet == "teams"
+	if rights&records.ShareRead != 0 {
+		var granted bool
+		if isTeam {
+			err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_team_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid)`, route.tableID, actual, generation, c.Recipient.ID).Scan(&granted)
+		} else {
+			err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_user_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid)`, route.tableID, actual, generation, c.Recipient.ID).Scan(&granted)
+		}
+		if err != nil {
+			return err
+		}
+		if !granted {
+			return records.ErrForbidden
+		}
+	}
+	if rights&records.ShareWrite != 0 {
+		var granted bool
+		err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_write_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean)`, route.tableID, actual, generation, c.Recipient.ID, isTeam).Scan(&granted)
+		if err != nil {
+			return err
+		}
+		if !granted {
+			return records.ErrForbidden
+		}
 	}
 	return nil
 }

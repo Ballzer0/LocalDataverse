@@ -32,7 +32,9 @@ func TestGrantAccessStrictPayload(t *testing.T) {
 		"wrong type":               strings.Replace(good, "Microsoft.Dynamics.CRM.sample_item", "https://example.org/sample_item", 1),
 		"wrong principal":          strings.Replace(good, "CRM.systemuser", "CRM.team", 1),
 		"wrong principal property": strings.Replace(good, "systemuserid", "teamid", 1),
-		"extra rights":             strings.Replace(good, "ReadAccess", "ReadAccess, WriteAccess", 1),
+		"extra rights":             strings.Replace(good, "ReadAccess", "ReadAccess, DeleteAccess", 1),
+		"duplicate flags":          strings.Replace(good, "ReadAccess", "ReadAccess, ReadAccess", 1),
+		"empty flag":               strings.Replace(good, "ReadAccess", "ReadAccess,", 1),
 		"numeric mask":             strings.Replace(good, `"ReadAccess"`, "1", 1),
 		"null mask":                strings.Replace(good, `"ReadAccess"`, "null", 1),
 		"bad guid":                 strings.Replace(good, rowID, "$1", 1),
@@ -53,9 +55,9 @@ func TestGrantAccessStrictPayload(t *testing.T) {
 		r := httptest.NewRequest("POST", base+grantAccessAction, strings.NewReader(wire))
 		r.Header.Set("Content-Type", "application/json; charset=utf-8")
 		c, ok := decodeShareAction(httptest.NewRecorder(), r, grantAccessAction)
-		if !ok || c.GrantRead == nil || c.GrantRead.TypedSource == nil ||
-			*c.GrantRead.TypedSource != (records.TypedRecordTarget{LogicalName: "sample_item", PrimaryProperty: "sample_id", ID: rowID}) ||
-			c.GrantRead.RecipientPrimaryProperty != "systemuserid" || c.GrantRead.Recipient.EntitySet != "systemusers" || c.GrantRead.Recipient.ID != readerID || c.GrantRead.Recipient.Alternate != nil || c.GrantRead.Recipient.PriorCreate != 0 {
+		if !ok || c.GrantShare == nil || c.GrantShare.Rights != records.ShareRead || c.GrantShare.TypedSource == nil ||
+			*c.GrantShare.TypedSource != (records.TypedRecordTarget{LogicalName: "sample_item", PrimaryProperty: "sample_id", ID: rowID}) ||
+			c.GrantShare.RecipientPrimaryProperty != "systemuserid" || c.GrantShare.Recipient.EntitySet != "systemusers" || c.GrantShare.Recipient.ID != readerID || c.GrantShare.Recipient.Alternate != nil || c.GrantShare.Recipient.PriorCreate != 0 {
 			t.Fatalf("incorrect typed mutation %+v %t", c, ok)
 		}
 	}
@@ -64,7 +66,7 @@ func TestGrantAccessStrictPayload(t *testing.T) {
 		r := httptest.NewRequest("POST", base+grantAccessAction, strings.NewReader(wire))
 		r.Header.Set("Content-Type", "application/json")
 		c, ok := decodeShareAction(httptest.NewRecorder(), r, grantAccessAction)
-		if !ok || c.GrantRead == nil || c.GrantRead.Recipient.EntitySet != "teams" || c.GrantRead.Recipient.ID != readerID || c.GrantRead.RecipientPrimaryProperty != key {
+		if !ok || c.GrantShare == nil || c.GrantShare.Recipient.EntitySet != "teams" || c.GrantShare.Recipient.ID != readerID || c.GrantShare.RecipientPrimaryProperty != key {
 			t.Fatalf("incorrect team mutation %+v %t", c, ok)
 		}
 	}
@@ -230,9 +232,9 @@ func TestRevokeAccessStrictPayload(t *testing.T) {
 		r := httptest.NewRequest("POST", base+revokeAccessAction, strings.NewReader(revokeBody("sample_item", "sample_id", rowID, readerID, tc.typ, tc.key)))
 		r.Header.Set("Content-Type", "application/json")
 		c, ok := decodeShareAction(httptest.NewRecorder(), r, revokeAccessAction)
-		if !ok || c.GrantRead != nil || c.RevokeRead == nil || c.RevokeRead.TypedSource == nil ||
-			*c.RevokeRead.TypedSource != (records.TypedRecordTarget{LogicalName: "sample_item", PrimaryProperty: "sample_id", ID: rowID}) ||
-			c.RevokeRead.RecipientPrimaryProperty != tc.key || c.RevokeRead.Recipient.EntitySet != tc.set || c.RevokeRead.Recipient.ID != readerID {
+		if !ok || c.GrantShare != nil || c.RevokeShare == nil || c.RevokeShare.TypedSource == nil ||
+			*c.RevokeShare.TypedSource != (records.TypedRecordTarget{LogicalName: "sample_item", PrimaryProperty: "sample_id", ID: rowID}) ||
+			c.RevokeShare.RecipientPrimaryProperty != tc.key || c.RevokeShare.Recipient.EntitySet != tc.set || c.RevokeShare.Recipient.ID != readerID {
 			t.Fatalf("incorrect revoke change %+v", c)
 		}
 	}
@@ -245,5 +247,16 @@ func TestRevokeAccessStrictPayload(t *testing.T) {
 	}
 	if w := request(t, h, http.MethodPost, revokeAccessAction, "admin", good); w.Code != 501 {
 		t.Fatal(w.Code)
+	}
+}
+
+func TestShareRights(t *testing.T) {
+	for mask, want := range map[string]records.ShareRights{"ReadAccess": records.ShareRead, "WriteAccess": records.ShareWrite, "ReadAccess, WriteAccess": records.ShareRead | records.ShareWrite, "WriteAccess,ReadAccess": records.ShareRead | records.ShareWrite} {
+		r := httptest.NewRequest("POST", base+grantAccessAction, strings.NewReader(strings.Replace(grantBody("sample_item", "sample_id", rowID, readerID), "ReadAccess", mask, 1)))
+		r.Header.Set("Content-Type", "application/json")
+		m, ok := decodeShareAction(httptest.NewRecorder(), r, grantAccessAction)
+		if !ok || m.GrantShare == nil || m.GrantShare.Rights != want {
+			t.Fatalf("invalid decoded mask %s", mask)
+		}
 	}
 }

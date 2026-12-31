@@ -141,6 +141,7 @@ func decodeShareAction(w http.ResponseWriter, r *http.Request, action string) (r
 	if !ok {
 		return records.CustomMutation{}, false
 	}
+	var rights records.ShareRights
 	recipientRaw := obj["Revokee"]
 	if action == grantAccessAction {
 		access, ok := actionObject(obj["PrincipalAccess"], 2)
@@ -148,7 +149,11 @@ func decodeShareAction(w http.ResponseWriter, r *http.Request, action string) (r
 			return records.CustomMutation{}, false
 		}
 		mask, ok := actionString(access["AccessMask"])
-		if !ok || mask != "ReadAccess" {
+		if !ok {
+			return records.CustomMutation{}, false
+		}
+		rights, ok = decodeShareRights(mask)
+		if !ok {
 			return records.CustomMutation{}, false
 		}
 		recipientRaw = access["Principal"]
@@ -169,12 +174,34 @@ func decodeShareAction(w http.ResponseWriter, r *http.Request, action string) (r
 	if recipient.PrimaryProperty != primary && recipient.PrimaryProperty != "ownerid" {
 		return records.CustomMutation{}, false
 	}
-	share := &records.ReadShareTarget{
+	share := &records.ShareTarget{
 		TypedSource: &target, RecipientPrimaryProperty: recipient.PrimaryProperty,
 		Recipient: records.RecordReference{EntitySet: entitySet, ID: recipient.ID},
 	}
 	if action == revokeAccessAction {
-		return records.CustomMutation{RevokeRead: share}, true
+		return records.CustomMutation{RevokeShare: share}, true
 	}
-	return records.CustomMutation{GrantRead: share}, true
+	return records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: *share, Rights: rights}}, true
+}
+
+// Only the explicitly implemented rights are accepted, in either order.
+// Numeric, duplicate, empty and unsupported flags fail closed.
+func decodeShareRights(mask string) (records.ShareRights, bool) {
+	var rights records.ShareRights
+	for _, part := range strings.Split(mask, ",") {
+		var right records.ShareRights
+		switch strings.TrimSpace(part) {
+		case "ReadAccess":
+			right = records.ShareRead
+		case "WriteAccess":
+			right = records.ShareWrite
+		default:
+			return 0, false
+		}
+		if rights&right != 0 {
+			return 0, false
+		}
+		rights |= right
+	}
+	return rights, rights.Valid()
 }

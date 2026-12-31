@@ -52,7 +52,7 @@ func testGrantAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='id'`, f.childTable)
 	grant("admin", body, 404)
 	exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='id'`, f.childTable)
-	grant("admin", strings.Replace(body, "ReadAccess", "WriteAccess", 1), 400)
+	grant("admin", strings.Replace(body, "ReadAccess", "WriteAccess", 1), 404)
 	aliasBody := strings.Replace(body, "systemuserid", "ownerid", 1)
 	grant("admin", aliasBody, 404)
 	exec(`UPDATE catalog_tables SET allow_principal_directory_key=true WHERE entity_set_name='systemusers'`)
@@ -90,7 +90,7 @@ func testGrantAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
 	// Preflight is checked against the still-unshared row, not a
 	// previously idempotent grant.
-	media, wire := changesetBody(t, first, changePost(path, strings.Replace(body, "ReadAccess", "WriteAccess", 1)))
+	media, wire := changesetBody(t, first, changePost(path, strings.Replace(body, "ReadAccess", "DeleteAccess", 1)))
 	request("POST", base+"$batch", "admin", wire, 400, http.Header{"Content-Type": {media}})
 	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
 	batch("admin", true, 204, changePost(path, aliasBody), first)

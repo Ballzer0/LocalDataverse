@@ -18,7 +18,7 @@ func validCustomMutation(m records.CustomMutation) bool {
 		return ref.EntitySet != "" && (validReferenceIdentity(ref) || ref.PriorCreate != 0)
 	}
 	count := 0
-	for _, present := range []bool{m.Collection != nil, m.Patch != nil, m.Delete != nil, m.Create != nil, m.Upsert != nil, m.GrantRead != nil, m.RevokeRead != nil} {
+	for _, present := range []bool{m.Collection != nil, m.Patch != nil, m.Delete != nil, m.Create != nil, m.Upsert != nil, m.GrantShare != nil, m.RevokeShare != nil} {
 		if present {
 			count++
 		}
@@ -39,10 +39,10 @@ func validCustomMutation(m records.CustomMutation) bool {
 		return source.EntitySet != "" && ((source.ID == "" && source.Alternate == nil && source.PriorCreate == 0) || validReferenceIdentity(source))
 	case m.Upsert != nil:
 		return sourceIdentity(m.Upsert.Source)
-	case m.GrantRead != nil:
-		return validReadShareTarget(*m.GrantRead)
-	case m.RevokeRead != nil:
-		return validReadShareTarget(*m.RevokeRead)
+	case m.GrantShare != nil:
+		return m.GrantShare.Rights.Valid() && validShareTarget(m.GrantShare.ShareTarget)
+	case m.RevokeShare != nil:
+		return validShareTarget(*m.RevokeShare)
 	default:
 		return false
 	}
@@ -98,10 +98,10 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 			return nil, i, err
 		}
 		switch {
-		case m.GrantRead != nil:
-			err = changeOwnedReadShare(ctx, tx, p, *m.GrantRead, false)
-		case m.RevokeRead != nil:
-			err = changeOwnedReadShare(ctx, tx, p, *m.RevokeRead, true)
+		case m.GrantShare != nil:
+			err = changeOwnedShare(ctx, tx, p, m.GrantShare.ShareTarget, m.GrantShare.Rights, false)
+		case m.RevokeShare != nil:
+			err = changeOwnedShare(ctx, tx, p, *m.RevokeShare, 0, true)
 		case m.Collection != nil:
 			c := m.Collection
 			err = changeCustomCollectionReference(ctx, tx, p, c.Source, c.Navigation, c.Target, c.Remove)

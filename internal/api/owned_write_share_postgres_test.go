@@ -53,7 +53,7 @@ func testScalarWriteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.Po
 	exec(`UPDATE catalog_record_routes SET allow_owned_write_shares=true WHERE table_id=$1`, f.childTable)
 	defer func() {
 		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, f.childTable, id)
-		exec(`UPDATE catalog_record_routes SET allow_owned_write_shares=false,allow_owned_assign_user=false,allow_owned_delete=false WHERE table_id=$1`, f.childTable)
+		exec(`UPDATE catalog_record_routes SET allow_owned_grant_write=false,allow_owned_write_shares=false,allow_owned_assign_user=false,allow_owned_delete=false WHERE table_id=$1`, f.childTable)
 		exec(`UPDATE catalog_attributes SET allow_custom_update=false WHERE table_id=$1 AND logical_name='private_note'`, f.childTable)
 		exec(`UPDATE catalog_attributes SET allow_ownership_navigation_read=false WHERE table_id=$1 AND logical_name='ownerid'`, f.childTable)
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity=$2 AND field='ownerid'`, f.directRole, f.childSet)
@@ -172,6 +172,95 @@ func testScalarWriteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.Po
 	reject(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'write',true,$4)`, f.childTable, id, readerID, generation)
 	patch(path, "reader-no-groups", `{"rank_code":99}`, 404)
 	rank(7)
-	// HTTP Write-grant still rejects masks until the next audited slice.
-	request("POST", base+grantAccessAction, "admin", strings.Replace(grantBody("owned_read_row", "id", id, readerID), "ReadAccess", "WriteAccess", 1), 400, nil)
+	// Route issuance is separate from consumption. Write-only grants must
+	// not manufacture Read, and combined rights require both flags/privileges.
+	grant := func(who, body, mask string, status int) {
+		t.Helper()
+		request("POST", base+grantAccessAction, who, strings.Replace(body, "ReadAccess", mask, 1), status, nil)
+	}
+	userBody := grantBody("owned_read_row", "id", id, readerID)
+	teamBody := grantTeamBody("owned_read_row", "id", id, mappedFixtureTeamID)
+	count := func(want int) {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, f.childTable, id).Scan(&n); err != nil || n != want {
+			t.Fatalf("share facts %d want %d: %v", n, want, err)
+		}
+	}
+	grant("admin", userBody, "WriteAccess", 404)
+	reject(`UPDATE catalog_record_routes SET allow_owned_grant_write=true WHERE table_id=$1`, f.parentTable)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_write=true WHERE table_id=$1`, f.childTable)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='write'`, f.directRole, f.childSet)
+	grant("admin", userBody, "ReadAccess, WriteAccess", 403)
+	count(0)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='write'`, f.groupRole, f.childSet)
+	grant("reader", grantBody("owned_read_row", "id", f.id(96), adminID), "WriteAccess", 403)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'write','basic')`, f.groupRole, f.childSet)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'write','basic')`, f.directRole, f.childSet)
+	grant("admin", userBody, "WriteAccess", 204)
+	grant("admin", userBody, "WriteAccess", 204)
+	count(1)
+	get("reader-no-groups", 404)
+	patch(path, "reader-no-groups", `{"rank_code":18}`, 204)
+	rank(18)
+	grant("admin", userBody, "WriteAccess, ReadAccess", 204)
+	count(2)
+	get("reader-no-groups", 200)
+	// Shared Read and Write plus global Share still do not permit delegation.
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='share'`, f.directRole, f.childSet)
+	grant("reader", userBody, "WriteAccess", 404)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='share'`, f.directRole, f.childSet)
+	request("POST", base+revokeAccessAction, "admin", revokeBody("owned_read_row", "id", id, readerID, "systemuser", "systemuserid"), 204, nil)
+	count(0)
+	// A disabled read-grant kind does not block Write-only, but must
+	// reject combined requests before issuing either right.
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=false WHERE table_id=$1`, f.childTable)
+	grant("admin", userBody, "ReadAccess, WriteAccess", 404)
+	count(0)
+	// Underlying recipient Read is needed even for Write-only.
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, f.directRole, f.childSet)
+	grant("admin", userBody, "WriteAccess", 403)
+	count(0)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, f.directRole, f.childSet)
+	// Independent batch operation with ONLY the Write issuance flag.
+	media, wire = mixedBatchBody(t, mixedTestGroup{operations: []string{changePost(base+grantAccessAction, strings.Replace(userBody, "ReadAccess", "WriteAccess", 1))}})
+	_, raw = request("POST", base+"$batch", "admin", wire, 200, http.Header{"Content-Type": {media}})
+	if !strings.Contains(raw, "204 No Content") {
+		t.Fatalf("independent Write grant %s", raw)
+	}
+	count(1)
+	get("reader-no-groups", 404)
+	patch(path, "reader-no-groups", `{"rank_code":18}`, 204)
+	request("POST", base+revokeAccessAction, "admin", revokeBody("owned_read_row", "id", id, readerID, "systemuser", "systemuserid"), 204, nil)
+	count(0)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=true WHERE table_id=$1`, f.childTable)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_team_read=true WHERE table_id=$1`, f.childTable)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_grant_team_read=false WHERE table_id=$1`, f.childTable)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='write'`, f.groupRole, f.childSet)
+	grant("admin", teamBody, "ReadAccess, WriteAccess", 403)
+	count(0)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'write','basic')`, f.groupRole, f.childSet)
+	// Restore the surrounding assignment fixture's existing group Write.
+	combined := strings.Replace(teamBody, "ReadAccess", "ReadAccess, WriteAccess", 1)
+	badGrant := strings.Replace(combined, id, f.id(99), 1)
+	media, wire = changesetBody(t, changePost(base+grantAccessAction, combined), changePost(base+grantAccessAction, badGrant))
+	h, raw = request("POST", base+"$batch", "admin", wire, 200, http.Header{"Content-Type": {media}})
+	ok, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(raw))})
+	if ok || len(results) != 1 || results[0].status != 404 {
+		t.Fatalf("combined grant rollback %+v", results)
+	}
+	count(0)
+	media, wire = changesetBody(t, changePost(base+grantAccessAction, combined))
+	h, raw = request("POST", base+"$batch", "admin", wire, 200, http.Header{"Content-Type": {media}})
+	ok, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(raw))})
+	if !ok || len(results) != 1 || results[0].status != 204 {
+		t.Fatalf("combined grant commit %+v", results)
+	}
+	count(2)
+	patch(path, "reader", `{"rank_code":19}`, 204)
+	patch(path, "reader-team-id-only", `{"rank_code":99}`, 404)
+	rank(19)
+	request("POST", base+revokeAccessAction, "admin", revokeBody("owned_read_row", "id", id, mappedFixtureTeamID, "team", "teamid"), 204, nil)
+	count(0)
+	patch(path, "reader", `{"rank_code":99}`, 404)
 }

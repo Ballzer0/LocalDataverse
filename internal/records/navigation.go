@@ -118,14 +118,30 @@ type RecordUpsert struct {
 	Changes RecordUpdate
 }
 
-// ReadShareTarget is the address shared by grant/revoke operations. Only exact GUIDs
-// and an exact systemusers or teams recipient are accepted; no other rights are modeled.
-type ReadShareTarget struct {
+// ShareTarget is the address shared by grant/revoke operations. Only exact GUIDs
+// and an exact systemusers or teams recipient are accepted.
+type ShareTarget struct {
 	// Exactly one source form is allowed. TypedSource addresses the
 	// action's entity type and primary property, not a guessed plural.
 	Source, Recipient        RecordReference
 	TypedSource              *TypedRecordTarget
 	RecipientPrimaryProperty string
+}
+
+// ShareRights is a closed set of supported grant rights, not a generic
+// Dataverse mask. No zero or unknown values are accepted for a grant.
+type ShareRights uint8
+
+const (
+	ShareRead ShareRights = 1 << iota
+	ShareWrite
+)
+
+func (r ShareRights) Valid() bool { return r != 0 && r & ^(ShareRead|ShareWrite) == 0 }
+
+type ShareGrant struct {
+	ShareTarget
+	Rights ShareRights
 }
 
 type TypedRecordTarget struct {
@@ -135,13 +151,13 @@ type TypedRecordTarget struct {
 // CustomMutation is a closed union at the transaction boundary. Exactly
 // one member must be supplied. No raw request or SQL crosses this port.
 type CustomMutation struct {
-	Collection *CollectionReferenceChange
-	Patch      *RecordPatch
-	Delete     *RecordDelete
-	Create     *RecordCreate
-	Upsert     *RecordUpsert
-	GrantRead  *ReadShareTarget
-	RevokeRead *ReadShareTarget
+	Collection  *CollectionReferenceChange
+	Patch       *RecordPatch
+	Delete      *RecordDelete
+	Create      *RecordCreate
+	Upsert      *RecordUpsert
+	GrantShare  *ShareGrant
+	RevokeShare *ShareTarget
 }
 
 // MutationResult identifies the canonical record created or changed by a record mutation.

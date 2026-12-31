@@ -192,10 +192,14 @@ func lockActiveTeamOwnership(ctx context.Context, tx pgx.Tx, team string) (secur
 // Group role assignments are keyed by Entra group ID, NOT by the local
 // team GUID. The locked mapping supplies the sole eligible group ID.
 func requireTeamRecipientRead(ctx context.Context, tx pgx.Tx, entitySet, group, team string) error {
+	return requireTeamRecipientPrivilege(ctx, tx, entitySet, group, team, "read")
+}
+
+func requireTeamRecipientPrivilege(ctx context.Context, tx pgx.Tx, entitySet, group, team, operation string) error {
 	rows, err := tx.Query(ctx, `SELECT r.admin,COALESCE(g.depth,''),gr.business_unit::text,gr.direct_basic
         FROM public.group_roles gr JOIN public.roles r ON r.id=gr.role_id
-        LEFT JOIN public.role_grants g ON g.role_id=r.id AND g.entity=$2 AND g.operation='read'
-        WHERE gr.group_id=$1::uuid`, group, entitySet)
+        LEFT JOIN public.role_grants g ON g.role_id=r.id AND g.entity=$2 AND g.operation=$3
+        WHERE gr.group_id=$1::uuid`, group, entitySet, operation)
 	if err != nil {
 		return err
 	}
@@ -204,7 +208,7 @@ func requireTeamRecipientRead(ctx context.Context, tx pgx.Tx, entitySet, group, 
 	var admin bool
 	for rows.Next() {
 		var isAdmin bool
-		g := security.Grant{Entity: entitySet, Operation: "read", Team: team}
+		g := security.Grant{Entity: entitySet, Operation: operation, Team: team}
 		if err = rows.Scan(&isAdmin, &g.Depth, &g.BusinessUnit, &g.DirectBasic); err != nil {
 			return err
 		}
@@ -214,7 +218,7 @@ func requireTeamRecipientRead(ctx context.Context, tx pgx.Tx, entitySet, group, 
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	if !security.CanAssignTeamOwnership(team, entitySet, grants, admin) {
+	if !security.TeamHasPrivilege(team, entitySet, operation, grants, admin) {
 		return records.ErrForbidden
 	}
 	return nil
@@ -224,10 +228,17 @@ func requireTeamRecipientRead(ctx context.Context, tx pgx.Tx, entitySet, group, 
 // recipient. Reuse the pure row policy on the proposed owner facts instead
 // of inventing an entitlement from the assigner's Entra memberships.
 func requireDirectRecipientRead(ctx context.Context, tx pgx.Tx, entitySet string, facts security.Record) error {
+	return requireDirectRecipientPrivilege(ctx, tx, entitySet, facts, "read")
+}
+
+func requireDirectRecipientPrivilege(ctx context.Context, tx pgx.Tx, entitySet string, facts security.Record, operation string) error {
+	if operation != "read" && operation != "write" {
+		return records.ErrForbidden
+	}
 	rows, err := tx.Query(ctx, `SELECT r.admin,COALESCE(g.depth,'')
         FROM public.principal_roles pr JOIN public.roles r ON r.id=pr.role_id
-        LEFT JOIN public.role_grants g ON g.role_id=r.id AND g.entity=$2 AND g.operation='read'
-        WHERE pr.principal_id=$1::uuid`, facts.OwnerID, entitySet)
+        LEFT JOIN public.role_grants g ON g.role_id=r.id AND g.entity=$2 AND g.operation=$3
+        WHERE pr.principal_id=$1::uuid`, facts.OwnerID, entitySet, operation)
 	if err != nil {
 		return err
 	}
@@ -241,13 +252,13 @@ func requireDirectRecipientRead(ctx context.Context, tx pgx.Tx, entitySet string
 		}
 		recipient.Admin = recipient.Admin || admin
 		if depth != "" {
-			recipient.Grants = append(recipient.Grants, security.Grant{Entity: entitySet, Operation: "read", Depth: depth, BusinessUnit: facts.BusinessUnit, DirectBasic: true})
+			recipient.Grants = append(recipient.Grants, security.Grant{Entity: entitySet, Operation: operation, Depth: depth, BusinessUnit: facts.BusinessUnit, DirectBasic: true})
 		}
 	}
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	if !security.Can(recipient, entitySet, "read", facts) {
+	if !security.Can(recipient, entitySet, operation, facts) {
 		return records.ErrForbidden
 	}
 	return nil

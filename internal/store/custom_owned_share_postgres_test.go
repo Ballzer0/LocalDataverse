@@ -47,7 +47,7 @@ func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime
 	}
 	source := records.RecordReference{EntitySet: lifecycleSet, ID: row}
 	to := records.RecordReference{EntitySet: "systemusers", ID: recipient}
-	m := records.CustomMutation{GrantRead: &records.ReadShareTarget{Source: source, Recipient: to}}
+	m := records.CustomMutation{GrantShare: &records.ShareGrant{Rights: records.ShareRead, ShareTarget: records.ShareTarget{Source: source, Recipient: to}}}
 	apply := func(p security.Principal, ch ...records.CustomMutation) error {
 		t.Helper()
 		_, _, err := runtime.ApplyCustomMutations(ctx, p, ch)
@@ -104,7 +104,7 @@ func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic'),($1,$2,'write','basic'),($1,$2,'share','basic'),($1,'systemusers','read','global')`, recRole, lifecycleSet)
 	rec := principal(recipient)
 	expect(apply(noDirectory, m), records.ErrForbidden)
-	wrongKind := records.CustomMutation{GrantRead: &records.ReadShareTarget{Source: source, Recipient: records.RecordReference{EntitySet: "teams", ID: recipient}}}
+	wrongKind := records.CustomMutation{GrantShare: &records.ShareGrant{Rights: records.ShareRead, ShareTarget: records.ShareTarget{Source: source, Recipient: records.RecordReference{EntitySet: "teams", ID: recipient}}}}
 	expect(apply(p, wrongKind), records.ErrNotFound) // team route opt-in is independent
 	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
 	exec(`UPDATE record_data.runtime_lifecycle_rows SET note='private share fixture' WHERE id=$1`, row)
@@ -118,7 +118,7 @@ func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime
 	expect(apply(p, m), records.ErrForbidden)
 	probeHelper(lifecycleTableID, row, generation, recipient)
 	exec(`UPDATE principals SET active=true WHERE id=$1`, recipient)
-	bad := records.CustomMutation{GrantRead: &records.ReadShareTarget{Source: records.RecordReference{EntitySet: lifecycleSet, ID: absent}, Recipient: to}}
+	bad := records.CustomMutation{GrantShare: &records.ShareGrant{Rights: records.ShareRead, ShareTarget: records.ShareTarget{Source: records.RecordReference{EntitySet: lifecycleSet, ID: absent}, Recipient: to}}}
 	expect(apply(p, m, bad), records.ErrNotFound)
 	count(0)
 	// Strong source rights are independent; actual recipient Read does
@@ -206,7 +206,7 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := records.CustomMutation{GrantRead: &records.ReadShareTarget{Source: records.RecordReference{EntitySet: lifecycleSet, ID: row}, Recipient: records.RecordReference{EntitySet: "teams", ID: team}}}
+	m := records.CustomMutation{GrantShare: &records.ShareGrant{Rights: records.ShareRead, ShareTarget: records.ShareTarget{Source: records.RecordReference{EntitySet: lifecycleSet, ID: row}, Recipient: records.RecordReference{EntitySet: "teams", ID: team}}}}
 	apply := func(want error) {
 		t.Helper()
 		_, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{m})
@@ -258,7 +258,7 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
 	exec(`UPDATE record_data.runtime_lifecycle_rows SET note='team share private fixture' WHERE id=$1`, row)
 	bad := m
-	bad.GrantRead = &records.ReadShareTarget{Source: records.RecordReference{EntitySet: lifecycleSet, ID: member}, Recipient: m.GrantRead.Recipient}
+	bad.GrantShare = &records.ShareGrant{Rights: records.ShareRead, ShareTarget: records.ShareTarget{Source: records.RecordReference{EntitySet: lifecycleSet, ID: member}, Recipient: m.GrantShare.Recipient}}
 	if _, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{m, bad}); !errors.Is(err, records.ErrNotFound) {
 		t.Fatalf("failed team share changeset %v", err)
 	}
@@ -295,7 +295,7 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 		t.Fatalf("team share write %v", err)
 	}
 
-	rev := records.CustomMutation{RevokeRead: m.GrantRead}
+	rev := records.CustomMutation{RevokeShare: &m.GrantShare.ShareTarget}
 	revoke := func(ch ...records.CustomMutation) error {
 		t.Helper()
 		_, _, err := runtime.ApplyCustomMutations(ctx, source, ch)
@@ -322,11 +322,11 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	}
 	read([]string{group}, nil)
 	both := m
-	both.RevokeRead = m.GrantRead
+	both.RevokeShare = &m.GrantShare.ShareTarget
 	if err := revoke(both); !errors.Is(err, records.ErrInvalidUpdate) {
 		t.Fatalf("combined grant/revoke %v", err)
 	}
-	badRevoke := records.CustomMutation{RevokeRead: bad.GrantRead}
+	badRevoke := records.CustomMutation{RevokeShare: &bad.GrantShare.ShareTarget}
 	if err := revoke(rev, badRevoke); !errors.Is(err, records.ErrNotFound) {
 		t.Fatalf("revocation rollback %v", err)
 	}
@@ -368,7 +368,7 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	exec(`UPDATE catalog_record_routes SET allow_owned_write_shares=true WHERE table_id=$1`, lifecycleTableID)
 	defer func() {
 		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id IN ($3,$4) AND operation='write'`, lifecycleTableID, row, member, team)
-		exec(`UPDATE catalog_record_routes SET allow_owned_write_shares=false WHERE table_id=$1`, lifecycleTableID)
+		exec(`UPDATE catalog_record_routes SET allow_owned_grant_write=false,allow_owned_write_shares=false WHERE table_id=$1`, lifecycleTableID)
 	}()
 	writeShare := func(recipient string, asTeam bool) {
 		t.Helper()
@@ -381,7 +381,49 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 			t.Fatalf("write share update %v want %v", err, want)
 		}
 	}
-	writeShare(member, false)
+	// Exercise exact helper denial and issuance under the restricted runtime role.
+	probeWrite := func(gen, recipient string, team bool, want bool) {
+		t.Helper()
+		var got bool
+		if err := runtime.pool.QueryRow(ctx, `SELECT ldv_internal.grant_owned_write_share($1,$2,$3,$4,$5)`, lifecycleTableID, row, gen, recipient, team).Scan(&got); err != nil || got != want {
+			t.Fatalf("write grant helper %v want %v: %v", got, want, err)
+		}
+	}
+	probeWrite(generation, member, false, false)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_write=true WHERE table_id=$1`, lifecycleTableID)
+	probeWrite(member, member, false, false)
+	probeWrite(generation, group, true, false)
+	exec(`UPDATE principals SET active=false WHERE id=$1`, member)
+	probeWrite(generation, member, false, false)
+	exec(`UPDATE principals SET active=true WHERE id=$1`, member)
+	// The application must check the grantor and recipient roles, not just
+	// rely on the SQL helper's narrow capability. Source is caller-owned.
+	writeGrant := records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: records.ShareTarget{Source: m.GrantShare.Source, Recipient: records.RecordReference{EntitySet: "systemusers", ID: member}}, Rights: records.ShareWrite}}
+	for _, invalid := range []records.ShareRights{0, 4, records.ShareRead | 4} {
+		bad := writeGrant
+		bad.GrantShare = &records.ShareGrant{ShareTarget: writeGrant.GrantShare.ShareTarget, Rights: invalid}
+		if _, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{bad}); !errors.Is(err, records.ErrInvalidUpdate) {
+			t.Fatalf("invalid grant rights %d: %v", invalid, err)
+		}
+	}
+	// Two simultaneous grants to the same recipient converge rather than
+	// creating duplicate facts, even with repeatable-read retries.
+	startWrite := make(chan struct{})
+	writes := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-startWrite
+			_, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{writeGrant})
+			writes <- err
+		}()
+	}
+	close(startWrite)
+	for i := 0; i < 2; i++ {
+		if err := <-writes; err != nil {
+			t.Fatalf("restricted Write issuance: %v", err)
+		}
+	}
+	probeWrite(generation, member, false, true)
 	direct, err := runtime.Principal(ctx, member, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -396,7 +438,7 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	}
 	// Revoke exact direct Write even without a Read fact; the team's
 	// user twin Read share on the same record remains untouched.
-	directRev := records.CustomMutation{RevokeRead: &records.ReadShareTarget{Source: m.GrantRead.Source, Recipient: records.RecordReference{EntitySet: "systemusers", ID: member}}}
+	directRev := records.CustomMutation{RevokeShare: &records.ShareTarget{Source: m.GrantShare.Source, Recipient: records.RecordReference{EntitySet: "systemusers", ID: member}}}
 	if err := revoke(directRev); err != nil {
 		t.Fatal(err)
 	}

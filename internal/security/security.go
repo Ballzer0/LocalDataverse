@@ -108,14 +108,19 @@ func Can(p Principal, entity, op string, rec Record) bool {
 // not any hypothetical authenticated principal or member's user grants.
 // The caller must resolve the active registry identity and only its roles.
 func CanAssignTeamOwnership(team, entity string, grants []Grant, admin bool) bool {
-	if team == "" || entity == "" {
+	return TeamHasPrivilege(team, entity, "read", grants, admin)
+}
+
+// TeamHasPrivilege checks only the specified team’s independently proven roles.
+func TeamHasPrivilege(team, entity, operation string, grants []Grant, admin bool) bool {
+	if team == "" || entity == "" || (operation != "read" && operation != "write") {
 		return false
 	}
 	if admin {
 		return true
 	}
 	for _, g := range grants {
-		if g.Team == team && g.Entity == entity && g.Operation == "read" && validGrantDepth(g) {
+		if g.Team == team && g.Entity == entity && g.Operation == operation && validGrantDepth(g) {
 			return true
 		}
 	}
