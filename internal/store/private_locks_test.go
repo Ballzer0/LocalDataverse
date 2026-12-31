@@ -40,6 +40,9 @@ func TestPrivateCatalogLocksUnderRestrictedRole(t *testing.T) {
 	const principal = "740c09a1-2331-4dd5-8e99-23e525616103"
 	const inactive = "740c09a1-2331-4dd5-8e99-23e525616104"
 	const table = "740c09a1-2331-4dd5-8e99-23e525616105"
+	const team = "740c09a1-2331-4dd5-8e99-23e525616106"
+	const group = "740c09a1-2331-4dd5-8e99-23e525616107"
+	const disabledTeam = "740c09a1-2331-4dd5-8e99-23e525616108"
 	exec("CREATE ROLE " + role + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
 	defer func() {
 		exec("DROP OWNED BY " + role)
@@ -48,12 +51,27 @@ func TestPrivateCatalogLocksUnderRestrictedRole(t *testing.T) {
 	exec(`INSERT INTO business_units(id) VALUES($1)`, unit)
 	exec(`INSERT INTO principals(id,business_unit,active) VALUES($1,$3,true),($2,$3,false)`, principal, inactive, unit)
 	exec(`INSERT INTO principal_roles VALUES($1,'systemadministrator')`, principal)
+	exec(`INSERT INTO group_teams(id,entra_group_id,business_unit,name,active) VALUES($1,$2,$3,'Lock fixture team',true),($4,$4,$3,'Inactive fixture team',false)`, team, group, unit, disabledTeam)
 	exec(`INSERT INTO catalog_choices(id,name) VALUES($1,'private_lock_fixture')`, choice)
 	exec(`INSERT INTO catalog_choice_options(choice_id,value,position) VALUES($1,1,0),($1,2,1),($1,3,2)`, choice)
 	defer func() {
 		exec(`DELETE FROM accounts WHERE owner_id=$1`, principal)
 		exec(`DELETE FROM principal_roles WHERE principal_id=$1`, principal)
 		exec(`DELETE FROM principals WHERE id IN ($1,$2)`, principal, inactive)
+		// Disposable operator cleanup; normal runtime cannot remove identities.
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		for _, q := range []string{`ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `DELETE FROM group_teams WHERE id IN ('` + team + `','` + disabledTeam + `')`, `ALTER TABLE group_teams ENABLE ALWAYS TRIGGER ldv_group_team_identity`} {
+			if _, err = tx.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
 		exec(`DELETE FROM business_units WHERE id=$1`, unit)
 		exec(`DELETE FROM catalog_choices WHERE id=$1`, choice)
 	}()
@@ -108,9 +126,13 @@ func TestPrivateCatalogLocksUnderRestrictedRole(t *testing.T) {
 	// Merely granting schema usage does not permit default PUBLIC execution.
 	denied(`SELECT * FROM ldv_internal.lock_choice_options($1,ARRAY[1])`, choice)
 	denied(`SELECT * FROM ldv_internal.lock_active_principal($1)`, principal)
-	exec("GRANT EXECUTE ON FUNCTION ldv_internal.lock_choice_options(uuid,integer[]),ldv_internal.lock_active_principal(uuid) TO " + role)
+	denied(`SELECT * FROM ldv_internal.lock_active_group_team($1)`, team)
+	exec("GRANT EXECUTE ON FUNCTION ldv_internal.lock_choice_options(uuid,integer[]),ldv_internal.lock_active_principal(uuid),ldv_internal.lock_active_group_team(uuid) TO " + role)
 	denied(`SELECT value FROM public.catalog_choice_options WHERE choice_id=$1 FOR KEY SHARE`, choice)
 	denied(`SELECT id FROM public.principals WHERE id=$1 FOR SHARE`, principal)
+	denied(`SELECT id FROM public.group_teams WHERE id=$1 FOR SHARE`, team)
+	denied(`UPDATE public.group_teams SET active=false WHERE id=$1`, team)
+	denied(`ALTER FUNCTION ldv_internal.lock_active_group_team(uuid) SECURITY INVOKER`)
 	denied(`UPDATE public.catalog_choice_options SET label='[]' WHERE choice_id=$1`, choice)
 	denied(`UPDATE public.principals SET active=false WHERE id=$1`, principal)
 	denied(`INSERT INTO public.principal_roles VALUES($1,'systemadministrator')`, inactive)
@@ -130,13 +152,17 @@ func TestPrivateCatalogLocksUnderRestrictedRole(t *testing.T) {
 	defer tx.Rollback(ctx)
 	// The definer functions must not consult untrusted temporary relations.
 	if _, err = tx.Exec(ctx, `CREATE TEMP TABLE catalog_choice_options(choice_id uuid,value integer) ON COMMIT DROP;
-		CREATE TEMP TABLE principals(id uuid,business_unit uuid,active boolean) ON COMMIT DROP`); err != nil {
+		CREATE TEMP TABLE principals(id uuid,business_unit uuid,active boolean) ON COMMIT DROP;
+        CREATE TEMP TABLE group_teams(id uuid,business_unit uuid,entra_group_id uuid,active boolean) ON COMMIT DROP`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO pg_temp.catalog_choice_options VALUES($1,99)`, choice); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO pg_temp.principals VALUES($1,$2,true)`, inactive, unit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO pg_temp.group_teams VALUES($1,$2,$1,true)`, disabledTeam, unit); err != nil {
 		t.Fatal(err)
 	}
 	if err = requireChoiceOptions(ctx, tx, choice, []int32{2, 1}); err != nil {
@@ -152,7 +178,16 @@ func TestPrivateCatalogLocksUnderRestrictedRole(t *testing.T) {
 	if err = tx.QueryRow(ctx, `SELECT b::text FROM ldv_internal.lock_active_principal($1) AS x(b)`, inactive).Scan(&bu); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("inactive principal shadow bypass: %v", err)
 	}
-	// Both locks last until the surrounding caller transaction ends; an
+	var mapped string
+	if err = tx.QueryRow(ctx, `SELECT business_unit::text,entra_group_id::text FROM ldv_internal.lock_active_group_team($1)`, team).Scan(&bu, &mapped); err != nil || bu != unit || mapped != group {
+		t.Fatalf("registered lock %s %s %v", bu, mapped, err)
+	}
+	for _, invalid := range []string{group, disabledTeam} {
+		if err = tx.QueryRow(ctx, `SELECT business_unit::text,entra_group_id::text FROM ldv_internal.lock_active_group_team($1)`, invalid).Scan(&bu, &mapped); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("invalid team lock %v", err)
+		}
+	}
+	// All locks last until the surrounding caller transaction ends; an
 	// unrelated option remains available. NOWAIT avoids timing assumptions.
 	for _, tc := range []struct {
 		q      string
@@ -162,6 +197,8 @@ func TestPrivateCatalogLocksUnderRestrictedRole(t *testing.T) {
 		{`SELECT value FROM public.catalog_choice_options WHERE choice_id=$1 AND value=1 FOR UPDATE NOWAIT`, []any{choice}, true},
 		{`SELECT value FROM public.catalog_choice_options WHERE choice_id=$1 AND value=3 FOR UPDATE NOWAIT`, []any{choice}, false},
 		{`SELECT id FROM public.principals WHERE id=$1 FOR UPDATE NOWAIT`, []any{principal}, true},
+		{`SELECT id FROM public.group_teams WHERE id=$1 FOR UPDATE NOWAIT`, []any{team}, true},
+		{`SELECT id FROM public.group_teams WHERE id=$1 FOR UPDATE NOWAIT`, []any{disabledTeam}, false},
 	} {
 		other, err := s.pool.Begin(ctx)
 		if err != nil {

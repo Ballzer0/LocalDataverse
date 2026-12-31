@@ -30,13 +30,16 @@ func ownedAssignmentConfigurationSQL(relation string) string {
                 OR (a.attname='_ldv_owner_team' AND fk.confrelid='public.group_teams'::regclass))))`
 }
 
-// The first assignment slice is an update-only, single GUID owner bind to
-// an active local user in the existing owning BU. It cannot set the BU,
-// infer another user's Entra memberships, mix scalar writes, or insert.
-func assignOwnedUser(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, assignee *records.RecordReference, version *string) (string, error) {
-	if !route.ownedRead || !route.ownedLifecycle || !route.registeredTeams || !route.assignUser ||
+// Both assignment kinds share exactly the same scoped source mutation.
+// The target is a single active local identity in the existing owning BU;
+// this cannot infer membership, change BU, mix scalar writes, or insert.
+func assignOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, assignee *records.RecordReference, version *string) (string, error) {
+	if !route.ownedRead || !route.ownedLifecycle || !route.registeredTeams ||
 		alternate != nil || !validCustomGUID(id) || !changes.ConditionalPatch || changes.StructuralOnly || len(changes.Fields) != 0 || len(changes.References) != 1 ||
-		assignee == nil || assignee.EntitySet != "systemusers" || assignee.Alternate != nil || assignee.PriorCreate != 0 || !validCustomGUID(assignee.ID) {
+		assignee == nil || assignee.Alternate != nil || assignee.PriorCreate != 0 || !validCustomGUID(assignee.ID) {
+		return "", records.ErrInvalidUpdate
+	}
+	if !((assignee.EntitySet == "systemusers" && route.assignUser) || (assignee.EntitySet == "teams" && route.assignTeam)) {
 		return "", records.ErrInvalidUpdate
 	}
 	for _, op := range []string{"read", "write", "assign"} {
@@ -88,33 +91,35 @@ func assignOwnedUser(ctx context.Context, tx pgx.Tx, p security.Principal, route
 	}
 	// This conservative slice always enforces the optional Dataverse
 	// assignee AppendTo gate and independent directory Read.
-	target, enabled, err := loadDirectory(ctx, tx, p, "systemusers")
+	target, enabled, err := loadDirectory(ctx, tx, p, assignee.EntitySet)
 	if err != nil {
 		return "", err
 	}
 	if !enabled || !target.directory.principalKey {
 		return "", records.ErrNotFound
 	}
-	if !security.Can(p, "systemusers", "appendto", security.Record{OrganizationOwned: true}) {
+	if !security.Can(p, assignee.EntitySet, "appendto", security.Record{OrganizationOwned: true}) {
 		return "", records.ErrForbidden
 	}
-	facts, err := lockActivePrincipalOwnership(ctx, tx, assignee.ID)
+	facts, err := authorizeAssignmentRecipient(ctx, tx, entitySet, assignee, currentBU)
 	if err != nil {
 		return "", err
 	}
-	if facts.BusinessUnit != currentBU {
-		return "", records.ErrForbidden
-	}
-	if err = requireDirectRecipientRead(ctx, tx, entitySet, facts); err != nil {
-		return "", err
+	if (facts.OwnerID == "") == (facts.OwnerTeam == "") || facts.BusinessUnit != currentBU {
+		return "", fmt.Errorf("invalid assignment recipient facts")
 	}
 	fields := []customWriteField{
-		{column: `"_ldv_owner_id"`, cast: "::uuid", value: records.TextValue(facts.OwnerID)},
+		{column: `"_ldv_owner_id"`, cast: "::uuid"},
 		{column: `"_ldv_owner_team"`, cast: "::uuid"},
 	}
+	if facts.OwnerID != "" {
+		fields[0].value = records.TextValue(facts.OwnerID)
+	} else {
+		fields[1].value = records.TextValue(facts.OwnerTeam)
+	}
 	assignments := customFieldAssignments(&args, fields)
-	var actual, owner, bu string
-	var team *string
+	var actual, bu string
+	var owner, team *string
 	err = tx.QueryRow(ctx, "UPDATE ONLY "+relation+" AS "+customRecordSource+" SET "+assignments+" WHERE "+where+
 		" RETURNING "+key+"::text,_ldv_owner_id::text,_ldv_owner_team::text,_ldv_business_unit::text", args...).Scan(&actual, &owner, &team, &bu)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -123,10 +128,86 @@ func assignOwnedUser(ctx context.Context, tx pgx.Tx, p security.Principal, route
 	if err != nil {
 		return "", customCreateError(err)
 	}
-	if !strings.EqualFold(actual, id) || !strings.EqualFold(owner, assignee.ID) || team != nil || bu != currentBU {
+	matches := func(actual *string, expected string) bool {
+		if expected == "" {
+			return actual == nil
+		}
+		return actual != nil && strings.EqualFold(*actual, expected)
+	}
+	if !strings.EqualFold(actual, id) || !matches(owner, facts.OwnerID) || !matches(team, facts.OwnerTeam) || bu != currentBU {
 		return "", fmt.Errorf("owner assignment did not persist exact intended identity")
 	}
 	return actual, nil
+}
+
+// The caller has already authorized and locked the source and the
+// exact target directory. Check only the native identity named by that
+// directory, then its independently proven underlying Read eligibility.
+func authorizeAssignmentRecipient(ctx context.Context, tx pgx.Tx, entitySet string, assignee *records.RecordReference, currentBU string) (security.Record, error) {
+	switch assignee.EntitySet {
+	case "systemusers":
+		facts, err := lockActivePrincipalOwnership(ctx, tx, assignee.ID)
+		if err != nil {
+			return security.Record{}, err
+		}
+		if facts.BusinessUnit != currentBU {
+			return security.Record{}, records.ErrForbidden
+		}
+		if err = requireDirectRecipientRead(ctx, tx, entitySet, facts); err != nil {
+			return security.Record{}, err
+		}
+		return facts, nil
+	case "teams":
+		facts := security.Record{OwnerTeam: assignee.ID}
+		var group string
+		err := tx.QueryRow(ctx, `SELECT business_unit::text,entra_group_id::text FROM ldv_internal.lock_active_group_team($1::uuid)`, assignee.ID).Scan(&facts.BusinessUnit, &group)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return security.Record{}, records.ErrForbidden
+		}
+		if err != nil {
+			return security.Record{}, err
+		}
+		if facts.BusinessUnit != currentBU {
+			return security.Record{}, records.ErrForbidden
+		}
+		if err = requireTeamRecipientRead(ctx, tx, entitySet, group, facts.OwnerTeam); err != nil {
+			return security.Record{}, err
+		}
+		return facts, nil
+	default:
+		return security.Record{}, records.ErrInvalidUpdate
+	}
+}
+
+// Group role assignments are keyed by Entra group ID, NOT by the local
+// team GUID. The locked mapping supplies the sole eligible group ID.
+func requireTeamRecipientRead(ctx context.Context, tx pgx.Tx, entitySet, group, team string) error {
+	rows, err := tx.Query(ctx, `SELECT r.admin,COALESCE(g.depth,''),gr.business_unit::text,gr.direct_basic
+        FROM public.group_roles gr JOIN public.roles r ON r.id=gr.role_id
+        LEFT JOIN public.role_grants g ON g.role_id=r.id AND g.entity=$2 AND g.operation='read'
+        WHERE gr.group_id=$1::uuid`, group, entitySet)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var grants []security.Grant
+	var admin bool
+	for rows.Next() {
+		var isAdmin bool
+		g := security.Grant{Entity: entitySet, Operation: "read", Team: team}
+		if err = rows.Scan(&isAdmin, &g.Depth, &g.BusinessUnit, &g.DirectBasic); err != nil {
+			return err
+		}
+		admin = admin || isAdmin
+		grants = append(grants, g)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if !security.CanAssignTeamOwnership(team, entitySet, grants, admin) {
+		return records.ErrForbidden
+	}
+	return nil
 }
 
 // Only proven direct local role assignments are available for an arbitrary

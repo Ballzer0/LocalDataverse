@@ -42,9 +42,9 @@ func ownedScalarInputValidSQL(relation string) string {
 // additionally require independent key-field and row Read. Both use one
 // mutation predicate; no unscoped identity probe occurs before the update.
 func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string) (string, error) {
-	if route.assignUser {
+	if route.assignUser || route.assignTeam {
 		if assignee, present := changes.References["ownerid"]; present {
-			return assignOwnedUser(ctx, tx, p, route, entitySet, id, alternate, changes, assignee, version)
+			return assignOwnedRecord(ctx, tx, p, route, entitySet, id, alternate, changes, assignee, version)
 		}
 	}
 	if !route.ownedRead || !route.ownedLifecycle || len(changes.Fields) == 0 {

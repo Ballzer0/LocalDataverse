@@ -175,6 +175,26 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 		t.Fatalf("incorrect runtime session identity: %s %s %v", session, effective, err)
 	}
 	restricted := &Store{pool: pool}
+	// Upgraded runtime must explicitly provision the new narrow lock.
+	exec("REVOKE EXECUTE ON FUNCTION ldv_internal.lock_active_group_team(uuid) FROM " + ident)
+	if err = restricted.ValidateRuntime(ctx); err == nil {
+		t.Fatal("missing team-lock grant accepted")
+	}
+	if err = s.GrantRuntime(ctx, role); err != nil {
+		t.Fatal(err)
+	}
+	if err = restricted.ValidateRuntime(ctx); err != nil {
+		t.Fatal(err)
+	}
+	exec("GRANT EXECUTE ON FUNCTION ldv_internal.lock_active_group_team(uuid) TO " + ident + " WITH GRANT OPTION")
+	if err = restricted.ValidateRuntime(ctx); err == nil {
+		t.Fatal("team-lock delegation accepted")
+	}
+	exec("REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION ldv_internal.lock_active_group_team(uuid) FROM " + ident)
+	if err = restricted.ValidateRuntime(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	p, err := restricted.Principal(ctx, principal, nil)
 	if err != nil || !p.Admin {
 		t.Fatalf("runtime principal: %v", err)

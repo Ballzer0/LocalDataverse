@@ -122,3 +122,32 @@ func TestCombinedChecksDoNotBorrowAnotherRole(t *testing.T) {
 		t.Fatal("entity names must match exactly")
 	}
 }
+
+func TestTeamAssignmentEligibility(t *testing.T) {
+	basic := Grant{Team: "actual", Entity: "rows", Operation: "read", Depth: "basic"}
+	invalid := basic
+	invalid.Depth = "invalid"
+	wrongTeam := basic
+	wrongTeam.Team = "local-collision"
+	wrongOperation := basic
+	wrongOperation.Operation = "write"
+	noUnit := basic
+	noUnit.Depth = "local"
+	for _, tc := range []struct {
+		team, entity string
+		grants       []Grant
+		admin, want  bool
+	}{
+		{"actual", "rows", []Grant{basic}, false, true},
+		{"actual", "rows", []Grant{wrongTeam, invalid, wrongOperation, noUnit}, false, false},
+		{"actual", "rows", nil, false, false},
+		{"actual", "rows", nil, true, true},
+		{"", "rows", nil, true, false},
+		{"actual", "", nil, true, false},
+		{"actual", "other", []Grant{basic}, false, false},
+	} {
+		if got := CanAssignTeamOwnership(tc.team, tc.entity, tc.grants, tc.admin); got != tc.want {
+			t.Fatalf("team eligibility %+v got %v", tc, got)
+		}
+	}
+}

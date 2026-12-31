@@ -148,7 +148,7 @@ func grantRuntimeInTx(ctx context.Context, tx pgx.Tx, role string) error {
 	for _, statement := range []string{
 		"GRANT CONNECT ON DATABASE " + pgx.Identifier{database}.Sanitize() + " TO " + ident,
 		"GRANT USAGE ON SCHEMA public,record_data,ldv_internal TO " + ident,
-		"GRANT EXECUTE ON FUNCTION ldv_internal.lock_choice_options(uuid,integer[]),ldv_internal.lock_active_principal(uuid) TO " + ident,
+		"GRANT EXECUTE ON FUNCTION ldv_internal.lock_choice_options(uuid,integer[]),ldv_internal.lock_active_principal(uuid),ldv_internal.lock_active_group_team(uuid) TO " + ident,
 	} {
 		if _, err = tx.Exec(ctx, statement); err != nil {
 			return err
@@ -225,14 +225,15 @@ func auditRuntimeACL(ctx context.Context, tx pgx.Tx, oid uint32, allowed map[uin
 	if !safe {
 		return errors.New("runtime login lacks schema usage or connect grants")
 	}
-	// Reject preexisting definer calls beyond the two explicitly audited
+	// Reject preexisting definer calls beyond the explicitly audited
 	// helpers. They could otherwise bypass the table-level ACL checks.
 	err = tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
 		WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')
 		AND has_schema_privilege($1::oid,n.oid,'USAGE') AND has_function_privilege($1::oid,p.oid,'EXECUTE')
-		AND (p.oid NOT IN ('ldv_internal.lock_choice_options(uuid,integer[])'::regprocedure,'ldv_internal.lock_active_principal(uuid)'::regprocedure) OR has_function_privilege($1::oid,p.oid,'EXECUTE WITH GRANT OPTION')))
+		AND (p.oid NOT IN ('ldv_internal.lock_choice_options(uuid,integer[])'::regprocedure,'ldv_internal.lock_active_principal(uuid)'::regprocedure,'ldv_internal.lock_active_group_team(uuid)'::regprocedure) OR has_function_privilege($1::oid,p.oid,'EXECUTE WITH GRANT OPTION')))
 		AND has_function_privilege($1::oid,'ldv_internal.lock_choice_options(uuid,integer[])','EXECUTE')
-		AND has_function_privilege($1::oid,'ldv_internal.lock_active_principal(uuid)','EXECUTE')`, oid).Scan(&safe)
+		AND has_function_privilege($1::oid,'ldv_internal.lock_active_principal(uuid)','EXECUTE')
+        AND has_function_privilege($1::oid,'ldv_internal.lock_active_group_team(uuid)','EXECUTE')`, oid).Scan(&safe)
 	if err != nil {
 		return err
 	}

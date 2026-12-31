@@ -40,6 +40,10 @@ func applies(p Principal, g Grant, entity, op string) bool {
 	if g.Entity != entity || g.Operation != op || (g.Team != "" && !slices.Contains(p.Teams, g.Team)) {
 		return false
 	}
+	return validGrantDepth(g)
+}
+
+func validGrantDepth(g Grant) bool {
 	switch g.Depth {
 	case "basic", "global":
 		return true
@@ -94,6 +98,24 @@ func Can(p Principal, entity, op string, rec Record) bool {
 			return true
 		}
 		if rec.OwnerTeam != "" && slices.Contains(p.Teams, rec.OwnerTeam) && (g.Team == "" || g.Team == rec.OwnerTeam) {
+			return true
+		}
+	}
+	return false
+}
+
+// CanAssignTeamOwnership checks the recipient's own role eligibility,
+// not any hypothetical authenticated principal or member's user grants.
+// The caller must resolve the active registry identity and only its roles.
+func CanAssignTeamOwnership(team, entity string, grants []Grant, admin bool) bool {
+	if team == "" || entity == "" {
+		return false
+	}
+	if admin {
+		return true
+	}
+	for _, g := range grants {
+		if g.Team == team && g.Entity == entity && g.Operation == "read" && validGrantDepth(g) {
 			return true
 		}
 	}
