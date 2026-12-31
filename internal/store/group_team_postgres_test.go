@@ -288,11 +288,65 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if err != nil || member.Related == nil || member.Related.Record == nil || member.Related.DerivedLogicalName != "systemuser" || member.Related.Record.Values["ownerid"].Value() != lifecycleReaderID {
 		t.Fatalf("restricted polymorphic owner %+v %v", member, err)
 	}
+	// Verify assignment under the real restricted login without policy
+	// UPDATE permission. Source is user-owned via Direct Basic grant.
+	const assignee = "7a0a4321-cb72-42c8-9c03-dbafa4123038"
+	exec(`INSERT INTO principals(id,business_unit) VALUES($1,$2)`, assignee, bu)
+	defer exec(`DELETE FROM principals WHERE id=$1`, assignee)
+	exec(`INSERT INTO principal_roles VALUES($1,$2)`, assignee, lifecycleRole)
+	defer exec(`DELETE FROM principal_roles WHERE principal_id=$1`, assignee)
+	exec(`UPDATE catalog_record_routes SET allow_owned_update=true,allow_owned_assign_user=true WHERE table_id=$1`, lifecycleTableID)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'write','basic'),($1,$2,'assign','basic'),($1,'systemusers','appendto','global')`, lifecycleRole, lifecycleSet)
+	dirPrincipal, err = runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := records.RecordUpdate{ConditionalPatch: true, References: map[string]*records.RecordReference{"ownerid": {EntitySet: "systemusers", ID: assignee}}}
+	// Two competing assignments start with the same authorized owner.
+	// Only one may commit; a retry must re-evaluate the current row.
+	start := make(chan struct{})
+	outcome := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			outcome <- runtime.UpdateCustomRecord(ctx, dirPrincipal, lifecycleSet, legacyRow, change, nil)
+		}()
+	}
+	close(start)
+	success, denied := 0, 0
+	for i := 0; i < 2; i++ {
+		e := <-outcome
+		switch {
+		case e == nil:
+			success++
+		case errors.Is(e, records.ErrNotFound):
+			denied++
+		default:
+			t.Fatalf("restricted assignment %v", e)
+		}
+	}
+	if success != 1 || denied != 1 {
+		t.Fatalf("competing assignments success=%d denied=%d", success, denied)
+	}
+
+	if _, err = runtime.CustomRecord(ctx, dirPrincipal, lifecycleSet, legacyRow, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("former owner retained scope %v", err)
+	}
+	recipient, err := runtime.Principal(ctx, assignee, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtime.CustomRecord(ctx, recipient, lifecycleSet, legacyRow, nil); err != nil {
+		t.Fatalf("recipient could not read own row %v", err)
+	}
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1 WHERE id=$2`, lifecycleReaderID, legacyRow)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND ((entity=$2 AND operation IN ('write','assign')) OR (entity='systemusers' AND operation='appendto'))`, lifecycleRole, lifecycleSet)
+	exec(`UPDATE catalog_record_routes SET allow_owned_assign_user=false,allow_owned_update=false WHERE table_id=$1`, lifecycleTableID)
 	exec(`UPDATE catalog_attributes SET allow_ownership_navigation_read=false WHERE table_id=$1 AND logical_name='ownerid'`, lifecycleTableID)
 	exec(`UPDATE catalog_tables SET allow_principal_directory_key=false WHERE id IN ($1,$2)`, userCatalog, teamCatalog)
 	// The real runtime role reads the registry but cannot change it or
 	// disable the identity guard, even before the trigger could fire.
-	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_principal_directory_key=true`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`, `UPDATE catalog_tables SET allow_bu_directory_read=false`, `UPDATE business_units SET directory_name='unauthorized'`, `UPDATE catalog_attributes SET allow_ownership_navigation_read=false`} {
+	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_record_routes SET allow_owned_assign_user=true`, `UPDATE catalog_tables SET allow_principal_directory_key=true`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`, `UPDATE catalog_tables SET allow_bu_directory_read=false`, `UPDATE business_units SET directory_name='unauthorized'`, `UPDATE catalog_attributes SET allow_ownership_navigation_read=false`} {
 		_, err = runtime.pool.Exec(ctx, q)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {

@@ -367,6 +367,7 @@ type customRoute struct {
 	versioned                                  bool
 	directory                                  directorySpec
 	ownedRead, ownedLifecycle, registeredTeams bool
+	assignUser                                 bool
 }
 
 func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string) (customRoute, error) {
@@ -380,9 +381,9 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	var route customRoute
 	var ownership string
 	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate, allowOwnedCreate, allowOwnedVersion bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create,r.allow_owned_version,r.require_registered_teams
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create,r.allow_owned_version,r.require_registered_teams,r.allow_owned_assign_user
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1 AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams)
+		WHERE t.entity_set_name=$1 AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams, &route.assignUser)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}

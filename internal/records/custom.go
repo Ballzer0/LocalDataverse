@@ -50,6 +50,10 @@ type RecordUpdate struct {
 	// StructuralOnly denotes a property-segment write: exactly one
 	// structural field, never a navigation or primary ID.
 	StructuralOnly bool
+	// ConditionalPatch denotes an explicit update-only record PATCH
+	// (including a changeset member). Reference/property methods do
+	// not set it; operation-specific gates must not inherit them.
+	ConditionalPatch bool
 }
 
 const MaxReferenceChanges = 8

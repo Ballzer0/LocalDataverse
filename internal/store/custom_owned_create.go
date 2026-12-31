@@ -32,12 +32,16 @@ func ownedCreateConfigurationSQL(relation string) string {
 // Lock the trusted active caller's business unit through the narrow
 // migration-owned function; the API login needs no policy-table UPDATE.
 func lockCallerOwnership(ctx context.Context, tx pgx.Tx, p security.Principal) (security.Record, error) {
+	return lockActivePrincipalOwnership(ctx, tx, p.ID)
+}
+
+func lockActivePrincipalOwnership(ctx context.Context, tx pgx.Tx, id string) (security.Record, error) {
 	var facts security.Record
-	facts.OwnerID = p.ID
+	facts.OwnerID = id
 	err := tx.QueryRow(ctx, `SELECT p.business_unit::text,ARRAY(WITH RECURSIVE parents(id) AS (
 	 SELECT parent_id FROM business_units WHERE id=p.business_unit AND parent_id IS NOT NULL
 	 UNION SELECT b.parent_id FROM business_units b JOIN parents t ON b.id=t.id WHERE b.parent_id IS NOT NULL
-	 ) SELECT id::text FROM parents) FROM ldv_internal.lock_active_principal($1::uuid) AS p(business_unit)`, p.ID).Scan(&facts.BusinessUnit, &facts.Ancestors)
+	 ) SELECT id::text FROM parents) FROM ldv_internal.lock_active_principal($1::uuid) AS p(business_unit)`, id).Scan(&facts.BusinessUnit, &facts.Ancestors)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return security.Record{}, records.ErrForbidden
 	}

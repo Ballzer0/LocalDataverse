@@ -705,6 +705,7 @@ func decodeCustomPatch(w http.ResponseWriter, r *http.Request, updateOnly bool, 
 		problem(w, 400, "Expected a non-empty JSON object of supported properties or lookup bindings.")
 		return records.RecordUpdate{}, false
 	}
+	changes.ConditionalPatch = updateOnly
 	return changes, true
 }
 

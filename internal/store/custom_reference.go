@@ -61,7 +61,8 @@ func resolveNullReferences(ctx context.Context, tx pgx.Tx, source customRoute, c
 	if len(names) == 0 {
 		return changes, nil
 	}
-	out := records.RecordUpdate{Fields: maps.Clone(changes.Fields), References: maps.Clone(changes.References)}
+	out := changes
+	out.Fields, out.References = maps.Clone(changes.Fields), maps.Clone(changes.References)
 	if out.References == nil {
 		out.References = make(map[string]*records.RecordReference, len(names))
 	}

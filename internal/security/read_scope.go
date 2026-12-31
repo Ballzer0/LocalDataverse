@@ -25,6 +25,12 @@ func ScopeForWrite(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "write")
 }
 
+// Assignment needs an independent Assign row scope; a Read share
+// cannot supply it. The mutation separately requires Read and Write.
+func ScopeForAssign(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "assign")
+}
+
 func scopeForOperation(p Principal, entity, operation string) RowScope {
 	var s RowScope
 	if p.ID == "" || entity == "" {
