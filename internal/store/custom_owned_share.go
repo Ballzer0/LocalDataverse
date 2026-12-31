@@ -9,12 +9,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func validGrantUserReadShare(c records.GrantUserReadShare) bool {
+func validGrantReadShare(c records.GrantReadShare) bool {
 	exact := func(r records.RecordReference) bool {
 		return r.EntitySet != "" && validCustomGUID(r.ID) && r.Alternate == nil && r.PriorCreate == 0
 	}
-	if !exact(c.Recipient) || c.Recipient.EntitySet != "systemusers" ||
-		(c.RecipientPrimaryProperty != "" && c.RecipientPrimaryProperty != "systemuserid" && c.RecipientPrimaryProperty != "ownerid") {
+	primary := map[string]string{"systemusers": "systemuserid", "teams": "teamid"}[c.Recipient.EntitySet]
+	if !exact(c.Recipient) || primary == "" ||
+		(c.RecipientPrimaryProperty != "" && c.RecipientPrimaryProperty != primary && c.RecipientPrimaryProperty != "ownerid") {
 		return false
 	}
 	if c.TypedSource == nil {
@@ -26,10 +27,11 @@ func validGrantUserReadShare(c records.GrantUserReadShare) bool {
 }
 
 // Source authorization and locking precede recipient resolution. Only a
-// proven local direct-role user is eligible; no membership inference,
-// field grants, cascading effects, or other access rights are created.
-func grantOwnedUserReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.GrantUserReadShare) error {
-	if !validGrantUserReadShare(c) {
+// proven local user or registered team with underlying Read is eligible.
+// No membership inference, field grants, cascading effects, or other
+// access rights are created.
+func grantOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.GrantReadShare) error {
+	if !validGrantReadShare(c) {
 		return records.ErrInvalidUpdate
 	}
 	if t := c.TypedSource; t != nil {
@@ -59,7 +61,9 @@ func grantOwnedUserReadShare(ctx context.Context, tx pgx.Tx, p security.Principa
 	if err != nil {
 		return err
 	}
-	if !route.ownedRead || !route.ownedLifecycle || !route.registeredTeams || !route.grantUserRead {
+	if !route.ownedRead || !route.ownedLifecycle || !route.registeredTeams ||
+		(c.Recipient.EntitySet == "systemusers" && !route.grantUserRead) ||
+		(c.Recipient.EntitySet == "teams" && !route.grantTeamRead) {
 		return records.ErrNotFound
 	}
 	if !security.HasPrivilege(p, entitySet, "share") {
@@ -91,22 +95,37 @@ func grantOwnedUserReadShare(ctx context.Context, tx pgx.Tx, p security.Principa
 	if !enabled || (c.RecipientPrimaryProperty == "ownerid" && !directory.directory.principalKey) {
 		return records.ErrNotFound
 	}
-	facts, err := lockActivePrincipalOwnership(ctx, tx, c.Recipient.ID)
-	if err != nil {
-		return err
-	}
-	// Checking Read on the proposed recipient's own facts proves an
-	// underlying direct Read privilege even when the actual row is in
-	// a different BU. The existing shared-read policy still decides
-	// every subsequent access, and secured fields stay independent.
-	if err = requireDirectRecipientRead(ctx, tx, entitySet, facts); err != nil {
-		return err
-	}
 	var granted bool
-	err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_user_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid)`,
-		route.tableID, actual, generation, facts.OwnerID).Scan(&granted)
-	if err != nil {
-		return err
+	switch c.Recipient.EntitySet {
+	case "systemusers":
+		facts, err := lockActivePrincipalOwnership(ctx, tx, c.Recipient.ID)
+		if err != nil {
+			return err
+		}
+		// Recipient's own direct Read is independent of sharing the row.
+		if err = requireDirectRecipientRead(ctx, tx, entitySet, facts); err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_user_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid)`,
+			route.tableID, actual, generation, facts.OwnerID).Scan(&granted)
+		if err != nil {
+			return err
+		}
+	case "teams":
+		facts, group, err := lockActiveTeamOwnership(ctx, tx, c.Recipient.ID)
+		if err != nil {
+			return err
+		}
+		if err = requireTeamRecipientRead(ctx, tx, entitySet, group, facts.OwnerTeam); err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_team_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid)`,
+			route.tableID, actual, generation, facts.OwnerTeam).Scan(&granted)
+		if err != nil {
+			return err
+		}
+	default:
+		return records.ErrInvalidUpdate
 	}
 	if !granted {
 		return records.ErrForbidden

@@ -158,12 +158,7 @@ func authorizeAssignmentRecipient(ctx context.Context, tx pgx.Tx, entitySet stri
 		}
 		return facts, nil
 	case "teams":
-		facts := security.Record{OwnerTeam: assignee.ID}
-		var group string
-		err := tx.QueryRow(ctx, `SELECT business_unit::text,entra_group_id::text FROM ldv_internal.lock_active_group_team($1::uuid)`, assignee.ID).Scan(&facts.BusinessUnit, &group)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return security.Record{}, records.ErrForbidden
-		}
+		facts, group, err := lockActiveTeamOwnership(ctx, tx, assignee.ID)
 		if err != nil {
 			return security.Record{}, err
 		}
@@ -177,6 +172,21 @@ func authorizeAssignmentRecipient(ctx context.Context, tx pgx.Tx, entitySet stri
 	default:
 		return security.Record{}, records.ErrInvalidUpdate
 	}
+}
+
+// Resolve only the exact active registry identity. The returned Entra
+// group ID, never the input local UUID, determines recipient role eligibility.
+func lockActiveTeamOwnership(ctx context.Context, tx pgx.Tx, team string) (security.Record, string, error) {
+	facts := security.Record{OwnerTeam: team}
+	var group string
+	err := tx.QueryRow(ctx, `SELECT business_unit::text,entra_group_id::text FROM ldv_internal.lock_active_group_team($1::uuid)`, team).Scan(&facts.BusinessUnit, &group)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return security.Record{}, "", records.ErrForbidden
+	}
+	if err != nil {
+		return security.Record{}, "", err
+	}
+	return facts, group, nil
 }
 
 // Group role assignments are keyed by Entra group ID, NOT by the local

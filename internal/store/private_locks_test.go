@@ -128,6 +128,7 @@ func TestPrivateCatalogLocksUnderRestrictedRole(t *testing.T) {
 	denied(`SELECT * FROM ldv_internal.lock_active_principal($1)`, principal)
 	denied(`SELECT * FROM ldv_internal.lock_active_group_team($1)`, team)
 	denied(`SELECT ldv_internal.grant_owned_user_read_share($1,$1,$1,$1)`, team)
+	denied(`SELECT ldv_internal.grant_owned_team_read_share($1,$1,$1,$1)`, team)
 	exec("GRANT EXECUTE ON FUNCTION ldv_internal.lock_choice_options(uuid,integer[]),ldv_internal.lock_active_principal(uuid),ldv_internal.lock_active_group_team(uuid) TO " + role)
 	denied(`SELECT value FROM public.catalog_choice_options WHERE choice_id=$1 FOR KEY SHARE`, choice)
 	denied(`SELECT id FROM public.principals WHERE id=$1 FOR SHARE`, principal)

@@ -16,6 +16,10 @@ func grantBody(logical, key, row, recipient string) string {
 		`","@odata.type":"#Microsoft.Dynamics.CRM.systemuser"}}}`
 }
 
+func grantTeamBody(logical, key, row, recipient string) string {
+	return strings.Replace(strings.Replace(grantBody(logical, key, row, recipient), "systemuserid", "teamid", 1), "CRM.systemuser", "CRM.team", 1)
+}
+
 func TestGrantAccessStrictPayload(t *testing.T) {
 	good := grantBody("sample_item", "sample_id", rowID, readerID)
 	cases := map[string]string{
@@ -55,6 +59,16 @@ func TestGrantAccessStrictPayload(t *testing.T) {
 			t.Fatalf("incorrect typed mutation %+v %t", c, ok)
 		}
 	}
+	for _, key := range []string{"teamid", "ownerid"} {
+		wire := strings.Replace(grantTeamBody("sample_item", "sample_id", rowID, readerID), "teamid", key, 1)
+		r := httptest.NewRequest("POST", base+grantAccessAction, strings.NewReader(wire))
+		r.Header.Set("Content-Type", "application/json")
+		c, ok := decodeGrantAccess(httptest.NewRecorder(), r)
+		if !ok || c.GrantRead == nil || c.GrantRead.Recipient.EntitySet != "teams" || c.GrantRead.Recipient.ID != readerID || c.GrantRead.RecipientPrimaryProperty != key {
+			t.Fatalf("incorrect team mutation %+v %t", c, ok)
+		}
+	}
+
 }
 
 func TestGrantAccessModel(t *testing.T) {

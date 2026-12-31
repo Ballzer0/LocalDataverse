@@ -115,6 +115,61 @@ func testGrantAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatalf("invalid independent action response %s", response)
 	}
 	request("GET", rowPath(id), "reader-no-groups", "", 200, nil)
+	// Exercise the other recipient kind on the same source, after
+	// removing the direct-user grant so visibility cannot be a false positive.
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, f.childTable, id)
+	teamBody := grantTeamBody(logical, "id", id, mappedFixtureTeamID)
+	teamAlias := strings.Replace(teamBody, "teamid", "ownerid", 1)
+	grant("admin", teamBody, 404) // user flag cannot enable team grants
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=false,allow_owned_grant_team_read=true WHERE table_id=$1`, f.childTable)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_grant_team_read=false WHERE table_id=$1`, f.childTable)
+	grant("admin", body, 404) // and vice versa
+	// The reader owns this separate source and has Share, but still
+	// needs independent directory Read to grant to the team.
+	ownedTeamBody := grantTeamBody(logical, "id", owned, mappedFixtureTeamID)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='teams' AND operation='read'`, f.groupRole)
+	grant("reader", ownedTeamBody, 403)
+	exec(`INSERT INTO role_grants VALUES($1,'teams','read','global')`, f.groupRole)
+	grant("reader", ownedTeamBody, 204) // same source and target with directory access restored
+	grant("admin", teamAlias, 404)
+	exec(`UPDATE catalog_tables SET allow_principal_directory_key=true WHERE entity_set_name='teams'`)
+	defer exec(`UPDATE catalog_tables SET allow_principal_directory_key=false WHERE entity_set_name='teams'`)
+	grant("admin", grantTeamBody(logical, "id", id, testGroup), 403) // not the local mapped ID
+	exec(`UPDATE group_teams SET active=false WHERE id=$1`, mappedFixtureTeamID)
+	grant("admin", teamBody, 403)
+	exec(`UPDATE group_teams SET active=true WHERE id=$1`, mappedFixtureTeamID)
+	// The colliding local-ID role is administrator in this fixture; it
+	// must not be consulted when checking the actual mapped Entra group.
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, f.groupRole, f.childSet)
+	grant("admin", teamBody, 403)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, f.groupRole, f.childSet)
+	request("GET", rowPath(id), "reader", "", 404, nil)
+	batch("admin", false, 404, changePost(path, teamBody), changePost(path, grantTeamBody(logical, "id", f.id(99), mappedFixtureTeamID)))
+	request("GET", rowPath(id), "reader", "", 404, nil)
+	batch("admin", true, 204, changePost(path, teamAlias), changePost(path, teamBody))
+	grant("admin", teamBody, 204)
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation='read' AND grantee_is_team AND lifecycle`, f.childTable, id, mappedFixtureTeamID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("wrong team share count %d %v", count, err)
+	}
+	request("GET", rowPath(id), "reader", "", 200, nil)
+	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
+	request("GET", rowPath(id), "reader-team-id-only", "", 404, nil)
+	grant("reader", teamBody, 404) // shared source alone cannot re-share
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, f.directRole, f.childSet)
+	request("GET", rowPath(id), "reader", "", 404, nil) // team-only Basic cannot use a share
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, f.directRole, f.childSet)
+	exec(`UPDATE group_teams SET active=false WHERE id=$1`, mappedFixtureTeamID)
+	request("GET", rowPath(id), "reader", "", 404, nil)
+	exec(`UPDATE group_teams SET active=true WHERE id=$1`, mappedFixtureTeamID)
+	request("GET", rowPath(id), "reader", "", 200, nil)
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, f.childTable, id)
+	request("GET", rowPath(id), "reader", "", 404, nil)
+	media, wire = mixedBatchBody(t, mixedTestGroup{operations: []string{changePost(path, teamBody)}})
+	_, response = request("POST", base+"$batch", "admin", wire, 200, http.Header{"Content-Type": {media}})
+	if !strings.Contains(response, "204 No Content") {
+		t.Fatalf("invalid independent team action response %s", response)
+	}
+	request("GET", rowPath(id), "reader", "", 200, nil)
 	// A schema collision must be rejected by the migration-managed catalog.
 	if _, err := db.Exec(ctx, `UPDATE catalog_tables SET logical_name='crmbaseentity' WHERE id=$1`, f.childTable); err == nil {
 		t.Fatal("reserved entity type accepted")

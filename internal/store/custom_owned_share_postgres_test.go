@@ -47,7 +47,7 @@ func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime
 	}
 	source := records.RecordReference{EntitySet: lifecycleSet, ID: row}
 	to := records.RecordReference{EntitySet: "systemusers", ID: recipient}
-	m := records.CustomMutation{GrantRead: &records.GrantUserReadShare{Source: source, Recipient: to}}
+	m := records.CustomMutation{GrantRead: &records.GrantReadShare{Source: source, Recipient: to}}
 	apply := func(p security.Principal, ch ...records.CustomMutation) error {
 		t.Helper()
 		_, _, err := runtime.ApplyCustomMutations(ctx, p, ch)
@@ -104,8 +104,8 @@ func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic'),($1,$2,'write','basic'),($1,$2,'share','basic'),($1,'systemusers','read','global')`, recRole, lifecycleSet)
 	rec := principal(recipient)
 	expect(apply(noDirectory, m), records.ErrForbidden)
-	wrongKind := records.CustomMutation{GrantRead: &records.GrantUserReadShare{Source: source, Recipient: records.RecordReference{EntitySet: "teams", ID: recipient}}}
-	expect(apply(p, wrongKind), records.ErrInvalidUpdate)
+	wrongKind := records.CustomMutation{GrantRead: &records.GrantReadShare{Source: source, Recipient: records.RecordReference{EntitySet: "teams", ID: recipient}}}
+	expect(apply(p, wrongKind), records.ErrNotFound) // team route opt-in is independent
 	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
 	exec(`UPDATE record_data.runtime_lifecycle_rows SET note='private share fixture' WHERE id=$1`, row)
 	if _, err := runtime.CustomRecord(ctx, rec, lifecycleSet, row, nil); !errors.Is(err, records.ErrNotFound) {
@@ -118,7 +118,7 @@ func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime
 	expect(apply(p, m), records.ErrForbidden)
 	probeHelper(lifecycleTableID, row, generation, recipient)
 	exec(`UPDATE principals SET active=true WHERE id=$1`, recipient)
-	bad := records.CustomMutation{GrantRead: &records.GrantUserReadShare{Source: records.RecordReference{EntitySet: lifecycleSet, ID: absent}, Recipient: to}}
+	bad := records.CustomMutation{GrantRead: &records.GrantReadShare{Source: records.RecordReference{EntitySet: lifecycleSet, ID: absent}, Recipient: to}}
 	expect(apply(p, m, bad), records.ErrNotFound)
 	count(0)
 	// Strong source rights are independent; actual recipient Read does
@@ -175,4 +175,123 @@ func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime
 		t.Fatalf("reused GUID inherited share %v", err)
 	}
 	count(0)
+}
+
+func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime *Store, bu, row, team, group, sourceGroup string) {
+	t.Helper()
+	const member = "7a0a4321-cb72-42c8-9c03-dbafa4123040"
+	const role = "lifecycle-team-share-member"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := operator.pool.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO principals(id,business_unit) VALUES($1,$2),($3,$2)`, member, bu, team)
+	exec(`INSERT INTO roles(id) VALUES($1)`, role)
+	exec(`INSERT INTO principal_roles VALUES($1,$2),($3,$2)`, member, role, team)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic'),($1,$2,'write','basic')`, role, lifecycleSet)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'share','basic')`, lifecycleRole, lifecycleSet)
+	defer func() {
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3`, lifecycleTableID, row, team)
+		exec(`UPDATE catalog_record_routes SET allow_owned_grant_team_read=false WHERE table_id=$1`, lifecycleTableID)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='share'`, lifecycleRole, lifecycleSet)
+		exec(`DELETE FROM role_grants WHERE role_id=$1`, role)
+		exec(`DELETE FROM principal_roles WHERE role_id=$1`, role)
+		exec(`DELETE FROM roles WHERE id=$1`, role)
+		exec(`DELETE FROM principals WHERE id IN ($1,$2)`, member, team)
+		exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
+	}()
+	source, err := runtime.Principal(ctx, lifecycleReaderID, []string{sourceGroup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := records.CustomMutation{GrantRead: &records.GrantReadShare{Source: records.RecordReference{EntitySet: lifecycleSet, ID: row}, Recipient: records.RecordReference{EntitySet: "teams", ID: team}}}
+	apply := func(want error) {
+		t.Helper()
+		_, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{m})
+		if !errors.Is(err, want) {
+			t.Fatalf("team share %v want %v", err, want)
+		}
+	}
+	apply(records.ErrNotFound)
+	var generation string
+	if err := operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row).Scan(&generation); err != nil {
+		t.Fatal(err)
+	}
+	// Actual restricted service cannot create a share for a stale generation,
+	// nonexistent local team (including the raw Entra ID) or disabled route.
+	probe := func(gen, recipient string) {
+		t.Helper()
+		var granted bool
+		if err := runtime.pool.QueryRow(ctx, `SELECT ldv_internal.grant_owned_team_read_share($1,$2,$3,$4)`, lifecycleTableID, row, gen, recipient).Scan(&granted); err != nil || granted {
+			t.Fatalf("invalid helper share %t %v", granted, err)
+		}
+	}
+	probe(generation, team) // disabled route despite otherwise valid tuple
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_team_read=true WHERE table_id=$1`, lifecycleTableID)
+	probe(member, team)
+	probe(generation, group)
+	exec(`UPDATE group_teams SET active=false WHERE id=$1`, team)
+	probe(generation, team)
+	exec(`UPDATE group_teams SET active=true WHERE id=$1`, team)
+	// Source is owned by the caller. Group-only Basic does not grant
+	// personal ownership scope, so enable validated direct-Basic inheritance.
+	exec(`UPDATE group_roles SET direct_basic=true WHERE group_id=$1 AND role_id=$2`, sourceGroup, lifecycleRole)
+	defer exec(`UPDATE group_roles SET direct_basic=false WHERE group_id=$1 AND role_id=$2`, sourceGroup, lifecycleRole)
+	source, err = runtime.Principal(ctx, lifecycleReaderID, []string{sourceGroup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(groups []string, want error) {
+		t.Helper()
+		p, err := runtime.Principal(ctx, member, groups)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = runtime.CustomRecord(ctx, p, lifecycleSet, row, nil)
+		if !errors.Is(err, want) {
+			t.Fatalf("member share read %v want %v", err, want)
+		}
+	}
+	read([]string{group}, records.ErrNotFound)
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET note='team share private fixture' WHERE id=$1`, row)
+	bad := m
+	bad.GrantRead = &records.GrantReadShare{Source: records.RecordReference{EntitySet: lifecycleSet, ID: member}, Recipient: m.GrantRead.Recipient}
+	if _, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{m, bad}); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("failed team share changeset %v", err)
+	}
+	read([]string{group}, records.ErrNotFound)
+	apply(nil)
+	apply(nil)
+	read([]string{group}, nil)
+	read(nil, records.ErrNotFound)
+	read([]string{team}, records.ErrNotFound)
+	var count int
+	if err := operator.pool.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND grantee_is_team AND operation='read' AND lifecycle_generation=$4`, lifecycleTableID, row, team, generation).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("team share count %d %v", count, err)
+	}
+	// A systemuser with the exact same GUID is not the team grantee.
+	collision, err := runtime.Principal(ctx, team, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtime.CustomRecord(ctx, collision, lifecycleSet, row, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("same-GUID user inherited team share %v", err)
+	}
+	p, err := runtime.Principal(ctx, member, []string{group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := runtime.CustomRecord(ctx, p, lifecycleSet, row, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, present := shared.Values["note"]; present {
+		t.Fatal("team share exposed independently secured field")
+	}
+	if err = runtime.UpdateCustomRecord(ctx, p, lifecycleSet, row, records.RecordUpdate{ConditionalPatch: true, Fields: map[string]records.Scalar{"title": records.TextValue("denied")}}, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("team share write %v", err)
+	}
 }

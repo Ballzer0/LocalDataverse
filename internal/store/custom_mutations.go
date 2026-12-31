@@ -40,7 +40,7 @@ func validCustomMutation(m records.CustomMutation) bool {
 	case m.Upsert != nil:
 		return sourceIdentity(m.Upsert.Source)
 	case m.GrantRead != nil:
-		return validGrantUserReadShare(*m.GrantRead)
+		return validGrantReadShare(*m.GrantRead)
 	default:
 		return false
 	}
@@ -97,7 +97,7 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 		}
 		switch {
 		case m.GrantRead != nil:
-			err = grantOwnedUserReadShare(ctx, tx, p, *m.GrantRead)
+			err = grantOwnedReadShare(ctx, tx, p, *m.GrantRead)
 		case m.Collection != nil:
 			c := m.Collection
 			err = changeCustomCollectionReference(ctx, tx, p, c.Source, c.Navigation, c.Target, c.Remove)

@@ -118,9 +118,9 @@ type RecordUpsert struct {
 	Changes RecordUpdate
 }
 
-// GrantUserReadShare is a typed internal operation. Only exact GUIDs
-// and a systemusers recipient are accepted; no other rights are modeled.
-type GrantUserReadShare struct {
+// GrantReadShare is a typed internal operation. Only exact GUIDs
+// and an exact systemusers or teams recipient are accepted; no other rights are modeled.
+type GrantReadShare struct {
 	// Exactly one source form is allowed. TypedSource addresses the
 	// action's entity type and primary property, not a guessed plural.
 	Source, Recipient        RecordReference
@@ -140,7 +140,7 @@ type CustomMutation struct {
 	Delete     *RecordDelete
 	Create     *RecordCreate
 	Upsert     *RecordUpsert
-	GrantRead  *GrantUserReadShare
+	GrantRead  *GrantReadShare
 }
 
 // MutationResult identifies the canonical record created or changed by a record mutation.

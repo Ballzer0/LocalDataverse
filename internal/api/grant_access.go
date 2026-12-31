@@ -140,11 +140,23 @@ func decodeGrantAccess(w http.ResponseWriter, r *http.Request) (records.CustomMu
 		return records.CustomMutation{}, false
 	}
 	recipient, ok := typedActionTarget(access["Principal"])
-	if !ok || recipient.LogicalName != "systemuser" || (recipient.PrimaryProperty != "systemuserid" && recipient.PrimaryProperty != "ownerid") {
+	if !ok {
 		return records.CustomMutation{}, false
 	}
-	return records.CustomMutation{GrantRead: &records.GrantUserReadShare{
+	var entitySet, primary string
+	switch recipient.LogicalName {
+	case "systemuser":
+		entitySet, primary = "systemusers", "systemuserid"
+	case "team":
+		entitySet, primary = "teams", "teamid"
+	default:
+		return records.CustomMutation{}, false
+	}
+	if recipient.PrimaryProperty != primary && recipient.PrimaryProperty != "ownerid" {
+		return records.CustomMutation{}, false
+	}
+	return records.CustomMutation{GrantRead: &records.GrantReadShare{
 		TypedSource: &target, RecipientPrimaryProperty: recipient.PrimaryProperty,
-		Recipient: records.RecordReference{EntitySet: "systemusers", ID: recipient.ID},
+		Recipient: records.RecordReference{EntitySet: entitySet, ID: recipient.ID},
 	}}, true
 }
