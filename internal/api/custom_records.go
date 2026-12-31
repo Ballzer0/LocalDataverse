@@ -166,7 +166,7 @@ func (s *server) serveCustomRecord(w http.ResponseWriter, r *http.Request, p sec
 					if related.Record == nil {
 						result[expand.name] = nil
 					} else {
-						result[expand.name] = customRecordPayload(*related.Record, annotationOptions)
+						result[expand.name] = customRelatedPayload(related, annotationOptions)
 					}
 					continue
 				}
@@ -279,6 +279,17 @@ func customRecordPayload(row records.Record, annotationOptions records.Annotatio
 		out["@odata.etag"] = &tag
 	}
 	return out
+}
+
+// A polymorphic navigation declares the principal base type in CSDL.
+// Its actual authorized directory type is part of the representation,
+// not an optional lookup-preference annotation.
+func customRelatedPayload(related records.RelatedRecord, options records.AnnotationOptions) map[string]any {
+	data := customRecordPayload(*related.Record, options)
+	if related.DerivedLogicalName != "" {
+		data["@odata.type"] = "#" + crmTypeNamespace + related.DerivedLogicalName
+	}
+	return data
 }
 
 func customRecordList(rows []records.Record, annotationOptions records.AnnotationOptions) []map[string]any {

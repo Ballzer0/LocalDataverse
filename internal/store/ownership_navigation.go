@@ -23,20 +23,34 @@ func owningNavigationTarget(name string) string {
 	}
 }
 
-// Exact single-valued ownership navigation is not a generic FK mapping.
-// The source is a private tracked ownership fact; the target is the
-// separately enabled fixed directory. This same query controls execution,
-// CSDL and associated-navigation annotations. Polymorphic ownerid needs
-// the inherited principal model and remains out of this slice.
-const ownershipNavigationMappings = `SELECT s.entity_set_name,a.logical_name,t.entity_set_name,t.logical_name,t.primary_id
+func isOwnershipNavigation(name string) bool {
+	return name == "ownerid" || owningNavigationTarget(name) != ""
+}
+
+// One logical navigation per attribute. The polymorphic case has two
+// exact Targets but one base type and no fixed target entity set. Both
+// directories must expose the inherited key before the route is enabled.
+// The same predicates control execution, CSDL and identity annotations.
+const ownershipNavigationMappings = `SELECT s.entity_set_name,a.logical_name,n.target_set,n.logical_name,n.primary_id
     FROM catalog_attributes a JOIN catalog_tables s ON s.id=a.table_id
-    JOIN catalog_lookup_targets l ON l.attribute_id=a.id JOIN catalog_tables t ON t.id=l.target_table_id
+    JOIN LATERAL (
+        SELECT t.entity_set_name AS target_set,t.logical_name,t.primary_id
+        FROM catalog_lookup_targets l JOIN catalog_tables t ON t.id=l.target_table_id
+        WHERE l.attribute_id=a.id
+          AND ((a.logical_name='owninguser' AND t.allow_user_directory_read)
+            OR (a.logical_name='owningteam' AND t.allow_team_directory_read)
+            OR (a.logical_name='owningbusinessunit' AND t.allow_bu_directory_read))
+          AND ` + directoryValidSQL + `
+        UNION ALL
+        SELECT '','principal','ownerid'
+        WHERE a.logical_name='ownerid' AND (
+            SELECT count(*) FROM catalog_lookup_targets l JOIN catalog_tables t ON t.id=l.target_table_id
+            WHERE l.attribute_id=a.id AND t.allow_principal_directory_key
+              AND (t.allow_user_directory_read OR t.allow_team_directory_read)
+              AND ` + directoryValidSQL + `)=2
+    ) n ON true
     WHERE a.allow_ownership_navigation_read AND a.allow_ownership_property_read
-      AND ` + ownershipPropertyValidSQL + `
-      AND ((a.logical_name='owninguser' AND t.allow_user_directory_read)
-        OR (a.logical_name='owningteam' AND t.allow_team_directory_read)
-        OR (a.logical_name='owningbusinessunit' AND t.allow_bu_directory_read))
-      AND ` + directoryValidSQL
+      AND ` + ownershipPropertyValidSQL
 
 type ownershipNavigation struct {
 	source, name, target, logical, primary string
@@ -45,6 +59,12 @@ type ownershipNavigation struct {
 func scanOwnershipNavigation(row pgx.CollectableRow) (n ownershipNavigation, err error) {
 	err = row.Scan(&n.source, &n.name, &n.target, &n.logical, &n.primary)
 	if err == nil {
+		if n.name == "ownerid" {
+			if n.target != "" || n.logical != "principal" || n.primary != "ownerid" {
+				err = fmt.Errorf("invalid polymorphic owner mapping")
+			}
+			return
+		}
 		spec := directoryFor(n.target)
 		if !spec.enabled() || owningNavigationTarget(n.name) != n.target || spec.logical != n.logical || spec.primary != n.primary {
 			err = fmt.Errorf("invalid ownership navigation mapping")
@@ -59,7 +79,7 @@ func scanOwnershipNavigation(row pgx.CollectableRow) (n ownershipNavigation, err
 // projection. No owner identity is inferred from a request or directory.
 func readOwnershipNavigation(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, address records.RecordReference, name string, selected map[string]bool, collectionOnly bool) (records.RelatedRecord, bool, error) {
 	var out records.RelatedRecord
-	if !source.ownedRead || owningNavigationTarget(name) == "" {
+	if !source.ownedRead || !isOwnershipNavigation(name) {
 		return out, false, nil
 	}
 	matches, err := tx.Query(ctx, ownershipNavigationMappings+` AND a.table_id=$1::uuid AND a.logical_name=$2`, source.tableID, name)
@@ -94,7 +114,10 @@ func readOwnershipNavigation(ctx context.Context, tx pgx.Tx, p security.Principa
 	wire := "_" + n.name + "_value"
 	// A navigation request authorizes a specific source lookup, not
 	// incidental source formatted labels or other annotation queries.
-	sourceCtx := records.WithAnnotations(ctx, records.AnnotationOptions{})
+	// For ownerid only, retain the source's authorized logical type
+	// from the private ownership discriminator. It is not an independent
+	// directory lookup and is never guessed from the GUID.
+	sourceCtx := records.WithAnnotations(ctx, records.AnnotationOptions{LookupLogicalName: n.name == "ownerid"})
 	page, err := readCustomRouteByKey(sourceCtx, tx, p, source, address.EntitySet, address.ID, alternate, map[string]bool{wire: true}, records.PageRequest{}, nil)
 	if err != nil {
 		return out, true, err
@@ -109,12 +132,24 @@ func readOwnershipNavigation(ctx context.Context, tx pgx.Tx, p security.Principa
 		return out, true, fmt.Errorf("invalid ownership navigation source identity")
 	}
 	out.SourceID = id
-	out.EntitySet = n.target
-	target, enabled, err := loadDirectory(ctx, tx, p, n.target)
+	targetSet := n.target
+	if n.name == "ownerid" {
+		switch row.LookupIdentities[wire].LogicalName {
+		case "systemuser":
+			targetSet = "systemusers"
+		case "team":
+			targetSet = "teams"
+		default:
+			return records.RelatedRecord{}, true, fmt.Errorf("invalid polymorphic owner identity")
+		}
+		out.DerivedLogicalName = row.LookupIdentities[wire].LogicalName
+	}
+	out.EntitySet = targetSet
+	target, enabled, err := loadDirectory(ctx, tx, p, targetSet)
 	if err != nil {
 		return records.RelatedRecord{}, true, err
 	}
-	if !enabled {
+	if !enabled || (n.name == "ownerid" && !target.directory.principalKey) {
 		return records.RelatedRecord{}, true, records.ErrNotFound
 	}
 	if value.IsNull() {
@@ -122,7 +157,7 @@ func readOwnershipNavigation(ctx context.Context, tx pgx.Tx, p security.Principa
 		if err != nil {
 			return records.RelatedRecord{}, true, err
 		}
-		if _, _, err = customProjection(p, n.target, target.primary, columns, selected); err != nil {
+		if _, _, err = customProjection(p, targetSet, target.primary, columns, selected); err != nil {
 			return records.RelatedRecord{}, true, err
 		}
 		return out, true, nil
@@ -131,7 +166,7 @@ func readOwnershipNavigation(ctx context.Context, tx pgx.Tx, p security.Principa
 	if !ok || !validCustomGUID(targetID) {
 		return records.RelatedRecord{}, true, fmt.Errorf("invalid ownership navigation target")
 	}
-	targetPage, err := readCustomRoute(ctx, tx, p, target, n.target, targetID, selected, records.PageRequest{}, nil)
+	targetPage, err := readCustomRoute(ctx, tx, p, target, targetSet, targetID, selected, records.PageRequest{}, nil)
 	if err != nil {
 		return records.RelatedRecord{}, true, err
 	}
@@ -153,14 +188,27 @@ func addOwnershipNavigationBindings(ctx context.Context, tx pgx.Tx, sets []recor
 		return err
 	}
 	for _, n := range mappings {
-		src, dst := bySet[n.source], bySet[n.target]
-		if src == nil || dst == nil {
+		src := bySet[n.source]
+		if src == nil {
 			continue
+		}
+		key := n.primary
+		if n.name == "ownerid" {
+			user, team := bySet["systemusers"], bySet["teams"]
+			if user == nil || team == nil || !user.InheritedPrincipalKey || !team.InheritedPrincipalKey {
+				continue
+			}
+		} else {
+			dst := bySet[n.target]
+			if dst == nil {
+				continue
+			}
+			key = dst.PrimaryKey
 		}
 		wire := "_" + n.name + "_value"
 		for _, prop := range src.Properties {
 			if prop.Name == wire && prop.Kind == ownershipPropertyKind && prop.ReadOnly {
-				src.Navigation = append(src.Navigation, records.ReadNavigation{Name: n.name, TargetSet: n.target, TargetLogicalName: n.logical, LookupProperty: wire, TargetPrimaryKey: dst.PrimaryKey})
+				src.Navigation = append(src.Navigation, records.ReadNavigation{Name: n.name, TargetSet: n.target, TargetLogicalName: n.logical, LookupProperty: wire, TargetPrimaryKey: key})
 				break
 			}
 		}
@@ -177,7 +225,7 @@ func addOwnershipNavigationAnnotations(ctx context.Context, tx pgx.Tx, source cu
 	}
 	var names []string
 	for _, c := range projected {
-		if c.isOwnershipProperty() && owningNavigationTarget(c.name) != "" {
+		if c.isOwnershipProperty() && isOwnershipNavigation(c.name) {
 			names = append(names, c.name)
 		}
 	}

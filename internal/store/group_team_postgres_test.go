@@ -283,6 +283,12 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if err != nil || row.Values["ownerid"].Value() != team {
 		t.Fatalf("restricted inherited team UUID %+v %v", row, err)
 	}
+	exec(`UPDATE catalog_attributes SET allow_ownership_navigation_read=true WHERE table_id=$1 AND logical_name='ownerid'`, lifecycleTableID)
+	member, err = runtime.CustomRecordMember(annCtx, dirPrincipal, address, "ownerid", map[string]bool{"ownerid": true}, records.PageRequest{Top: -1, PageSize: 1}, false)
+	if err != nil || member.Related == nil || member.Related.Record == nil || member.Related.DerivedLogicalName != "systemuser" || member.Related.Record.Values["ownerid"].Value() != lifecycleReaderID {
+		t.Fatalf("restricted polymorphic owner %+v %v", member, err)
+	}
+	exec(`UPDATE catalog_attributes SET allow_ownership_navigation_read=false WHERE table_id=$1 AND logical_name='ownerid'`, lifecycleTableID)
 	exec(`UPDATE catalog_tables SET allow_principal_directory_key=false WHERE id IN ($1,$2)`, userCatalog, teamCatalog)
 	// The real runtime role reads the registry but cannot change it or
 	// disable the identity guard, even before the trigger could fire.

@@ -148,6 +148,8 @@ type ReadProperty struct {
 }
 
 type ReadNavigation struct {
+	// TargetSet is empty only for a navigation whose declared type may
+	// resolve to more than one entity set.
 	Name, TargetSet, TargetLogicalName string
 	Collection                         bool
 	LookupProperty, TargetPrimaryKey   string

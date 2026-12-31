@@ -180,7 +180,11 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 				entry.Constraint = &csdlReferentialConstraint{Property: nav.LookupProperty, ReferencedProperty: nav.TargetPrimaryKey}
 			}
 			typ.Navigation = append(typ.Navigation, entry)
-			bindingSet.Bindings = append(bindingSet.Bindings, csdlNavigationBinding{Path: nav.Name, Target: nav.TargetSet})
+			// A polymorphic navigation can resolve to multiple entity sets.
+			// CSDL 4.0 permits omitting the binding in that case.
+			if nav.TargetSet != "" {
+				bindingSet.Bindings = append(bindingSet.Bindings, csdlNavigationBinding{Path: nav.Name, Target: nav.TargetSet})
+			}
 		}
 		if err := typeEncoder.Encode(typ); err != nil {
 			return "", err

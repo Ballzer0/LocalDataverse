@@ -15,7 +15,10 @@ type RelatedRecord struct {
 	SourceID   string
 	Collection *RecordPage
 	EntitySet  string
-	Record     *Record // nil for an authorized null lookup
+	// DerivedLogicalName is set only when the declared navigation type
+	// differs from the actual, independently authorized target type.
+	DerivedLogicalName string
+	Record             *Record // nil for an authorized null lookup
 }
 
 // A direct member is either a scalar property or a relationship. The

@@ -193,7 +193,7 @@ func (s *server) serveCustomMember(w http.ResponseWriter, r *http.Request, p sec
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		contextURL := "$metadata#" + related.EntitySet + "/$entity"
-		data := customRecordPayload(*related.Record, annotationOptions)
+		data := customRelatedPayload(*related, annotationOptions)
 		data["@odata.context"] = &contextURL
 		applyAnnotationPreference(w, annotationOptions)
 		jsonReply(w, 200, data)

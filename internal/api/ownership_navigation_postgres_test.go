@@ -68,9 +68,10 @@ func testOwnershipNavigation(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	// Directory/lookup reads alone never enable a navigation.
 	get(key(1)+"/owninguser", "admin", 404)
 	get(key(1)+"?$expand=owninguser", "admin", 404)
-	if _, err := db.Exec(ctx, `UPDATE catalog_attributes SET allow_ownership_navigation_read=true WHERE table_id=$1 AND logical_name='ownerid'`, f.childTable); err == nil {
-		t.Fatal("polymorphic owner navigation enabled")
-	}
+	exec(`UPDATE catalog_attributes SET allow_ownership_navigation_read=true WHERE table_id=$1 AND logical_name='ownerid'`, f.childTable)
+	// The owner route requires both inherited directory keys.
+	get(key(1)+"/ownerid", "admin", 404)
+	exec(`UPDATE catalog_attributes SET allow_ownership_navigation_read=false WHERE table_id=$1 AND logical_name='ownerid'`, f.childTable)
 	exec(`UPDATE catalog_attributes SET allow_ownership_navigation_read=true WHERE table_id=$1 AND logical_name IN ('owninguser','owningteam','owningbusinessunit')`, f.childTable)
 	model := get(base+"$metadata", "admin", 200)
 	var edm struct {
@@ -149,6 +150,7 @@ func testOwnershipNavigation(t *testing.T, ctx context.Context, db *pgxpool.Pool
 		t.Fatalf("expanded team %+v", row)
 	}
 	testInheritedPrincipalKey(t, ctx, db, request, base, userTable, teamTable, buTable, f)
+	testPolymorphicOwnerNavigation(t, ctx, db, request, base, userTable, teamTable, f)
 	// A denied source field cannot be recovered via direct or
 	// expanded navigation despite independent directory grants.
 	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='owninguser'`, f.childTable)
