@@ -195,7 +195,7 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, funcName := range []string{"ldv_internal.grant_owned_user_read_share(uuid,uuid,uuid,uuid)", "ldv_internal.grant_owned_team_read_share(uuid,uuid,uuid,uuid)"} {
+	for _, funcName := range []string{"ldv_internal.grant_owned_user_read_share(uuid,uuid,uuid,uuid)", "ldv_internal.grant_owned_team_read_share(uuid,uuid,uuid,uuid)", "ldv_internal.revoke_owned_read_share(uuid,uuid,uuid,uuid,boolean)"} {
 		exec("REVOKE EXECUTE ON FUNCTION " + funcName + " FROM " + ident)
 		if err = restricted.ValidateRuntime(ctx); err == nil {
 			t.Fatal("missing read-share helper grant accepted")

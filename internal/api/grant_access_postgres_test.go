@@ -170,6 +170,75 @@ func testGrantAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatalf("invalid independent team action response %s", response)
 	}
 	request("GET", rowPath(id), "reader", "", 200, nil)
+	// Revocation is a separate opt-in and can remove existing shares
+	// without enabling grants. Neither user nor team grants imply revoke.
+	revokePath := base + revokeAccessAction
+	revoke := func(who, payload string, status int) {
+		t.Helper()
+		h, raw := request("POST", revokePath, who, payload, status, http.Header{"If-None-Match": {"null"}})
+		if status == 204 && (raw != "" || h.Get("OData-EntityId") != "" || h.Get("OData-Version") != "4.0") {
+			t.Fatalf("invalid RevokeAccess response %s %v", raw, h)
+		}
+	}
+	userRev := revokeBody(logical, "id", id, readerID, "systemuser", "systemuserid")
+	teamRev := revokeBody(logical, "id", id, mappedFixtureTeamID, "team", "ownerid")
+	revoke("admin", teamRev, 404)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=true WHERE table_id=$1`, f.childTable)
+	grant("admin", body, 204)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=false,allow_owned_grant_team_read=false,allow_owned_revoke_read=true WHERE table_id=$1`, f.childTable)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_revoke_read=false WHERE table_id=$1`, f.childTable)
+	revoke("reader", teamRev, 404) // share does not supply source Share scope
+	request("GET", rowPath(id), "reader-no-groups", "", 200, nil)
+	request("POST", revokePath, "admin", teamBody, 400, nil)
+	request("POST", revokePath, "admin", teamRev, 501, http.Header{"If-Match": {"*"}})
+	request("POST", revokePath+"?$select=id", "admin", teamRev, 400, nil)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='share'`, f.directRole, f.childSet)
+	revoke("reader", revokeBody(logical, "id", owned, mappedFixtureTeamID, "team", "teamid"), 403)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'share','basic')`, f.directRole, f.childSet)
+	// A denied directory gate on an otherwise authorized source.
+	ownedRev := revokeBody(logical, "id", owned, mappedFixtureTeamID, "team", "teamid")
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='teams' AND operation='read'`, f.groupRole)
+	revoke("reader", ownedRev, 403)
+	exec(`INSERT INTO role_grants VALUES($1,'teams','read','global')`, f.groupRole)
+	// First revoke succeeds only if the later operation also commits.
+	batch("admin", false, 404, changePost(revokePath, userRev), changePost(revokePath, revokeBody(logical, "id", f.id(99), readerID, "systemuser", "systemuserid")))
+	request("GET", rowPath(id), "reader-no-groups", "", 200, nil)
+	// Revoke a dormant user share without re-enabling its read privilege.
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, f.directRole, f.childSet)
+	exec(`UPDATE principals SET active=false WHERE id=$1`, readerID)
+	revoke("admin", userRev, 204)
+	revoke("admin", userRev, 204) // idempotent
+	exec(`UPDATE principals SET active=true WHERE id=$1`, readerID)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, f.directRole, f.childSet)
+	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
+	request("GET", rowPath(id), "reader", "", 200, nil) // team share survives
+	// A raw group ID is not remapped to the local team share.
+	revoke("admin", revokeBody(logical, "id", id, testGroup, "team", "teamid"), 204)
+	request("GET", rowPath(id), "reader", "", 200, nil)
+	exec(`UPDATE group_teams SET active=false WHERE id=$1`, mappedFixtureTeamID)
+	media, wire = mixedBatchBody(t, mixedTestGroup{operations: []string{changePost(revokePath, teamRev)}})
+	_, response = request("POST", base+"$batch", "admin", wire, 200, http.Header{"Content-Type": {media}})
+	if !strings.Contains(response, "204 No Content") {
+		t.Fatalf("independent revoke response %s", response)
+	}
+	exec(`UPDATE group_teams SET active=true WHERE id=$1`, mappedFixtureTeamID)
+	request("GET", rowPath(id), "reader", "", 404, nil)
+	revoke("admin", teamRev, 204)
+	// Other record share and ownership remain unchanged.
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND grantee_is_team`, f.childTable, owned, mappedFixtureTeamID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("unrelated share %d %v", count, err)
+	}
+	batch("reader", true, 204, changePost(revokePath, ownedRev))
+	request("GET", rowPath(owned), "reader", "", 200, nil)
+	// Both operations share one executor and snapshot; the later
+	// operation must see the earlier mutation within the same group.
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=true WHERE table_id=$1`, f.childTable)
+	batch("admin", true, 204, changePost(path, body), changePost(revokePath, userRev))
+	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
+	batch("admin", true, 204, changePost(revokePath, userRev), changePost(path, body))
+	request("GET", rowPath(id), "reader-no-groups", "", 200, nil)
+	revoke("admin", userRev, 204)
+	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
 	// A schema collision must be rejected by the migration-managed catalog.
 	if _, err := db.Exec(ctx, `UPDATE catalog_tables SET logical_name='crmbaseentity' WHERE id=$1`, f.childTable); err == nil {
 		t.Fatal("reserved entity type accepted")

@@ -118,9 +118,9 @@ type RecordUpsert struct {
 	Changes RecordUpdate
 }
 
-// GrantReadShare is a typed internal operation. Only exact GUIDs
+// ReadShareTarget is the address shared by grant/revoke operations. Only exact GUIDs
 // and an exact systemusers or teams recipient are accepted; no other rights are modeled.
-type GrantReadShare struct {
+type ReadShareTarget struct {
 	// Exactly one source form is allowed. TypedSource addresses the
 	// action's entity type and primary property, not a guessed plural.
 	Source, Recipient        RecordReference
@@ -140,7 +140,8 @@ type CustomMutation struct {
 	Delete     *RecordDelete
 	Create     *RecordCreate
 	Upsert     *RecordUpsert
-	GrantRead  *GrantReadShare
+	GrantRead  *ReadShareTarget
+	RevokeRead *ReadShareTarget
 }
 
 // MutationResult identifies the canonical record created or changed by a record mutation.

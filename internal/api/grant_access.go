@@ -13,28 +13,35 @@ import (
 	"github.com/Ballzer0/LocalDataverse/internal/security"
 )
 
-const grantAccessAction = "GrantAccess"
+const (
+	grantAccessAction  = "GrantAccess"
+	revokeAccessAction = "RevokeAccess"
+)
+
+func isShareAction(path string) bool {
+	return path == grantAccessAction || path == revokeAccessAction
+}
 
 // Microsoft's sample sends If-None-Match: null. It has no record-version
 // meaning on this unbound action. Other preconditions remain unsupported.
-func isGrantAccessCondition(r *http.Request, name string) bool {
+func isShareActionCondition(r *http.Request, name string) bool {
 	return r.Method == http.MethodPost && name == "If-None-Match" && nullCondition(r) &&
 		len(r.Header.Values("If-Match")) == 0
 }
 
-func (s *server) serveGrantAccess(w http.ResponseWriter, r *http.Request, p security.Principal) {
+func (s *server) serveShareAction(w http.ResponseWriter, r *http.Request, p security.Principal, action string) {
 	if r.Method != http.MethodPost {
 		unsupported(w, "POST")
 		return
 	}
-	change, ok := decodeGrantAccess(w, r)
+	change, ok := decodeShareAction(w, r, action)
 	if !ok {
-		problem(w, 400, "Invalid or unsupported GrantAccess payload.")
+		problem(w, 400, "Invalid or unsupported "+action+" payload.")
 		return
 	}
 	writer, ok := s.records.(records.CustomMutationChangesetWriter)
 	if !ok {
-		problem(w, 501, "GrantAccess is not enabled.")
+		problem(w, 501, action+" is not enabled.")
 		return
 	}
 	if _, _, err := writer.ApplyCustomMutations(r.Context(), p, []records.CustomMutation{change}); err != nil {
@@ -111,7 +118,10 @@ func typedActionTarget(raw json.RawMessage) (records.TypedRecordTarget, bool) {
 	return records.TypedRecordTarget{}, false
 }
 
-func decodeGrantAccess(w http.ResponseWriter, r *http.Request) (records.CustomMutation, bool) {
+func decodeShareAction(w http.ResponseWriter, r *http.Request, action string) (records.CustomMutation, bool) {
+	if !isShareAction(action) {
+		return records.CustomMutation{}, false
+	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values("Prefer")) != 0 || len(r.Header.Values("Content-Type")) != 1 {
 		return records.CustomMutation{}, false
 	}
@@ -131,15 +141,19 @@ func decodeGrantAccess(w http.ResponseWriter, r *http.Request) (records.CustomMu
 	if !ok {
 		return records.CustomMutation{}, false
 	}
-	access, ok := actionObject(obj["PrincipalAccess"], 2)
-	if !ok {
-		return records.CustomMutation{}, false
+	recipientRaw := obj["Revokee"]
+	if action == grantAccessAction {
+		access, ok := actionObject(obj["PrincipalAccess"], 2)
+		if !ok {
+			return records.CustomMutation{}, false
+		}
+		mask, ok := actionString(access["AccessMask"])
+		if !ok || mask != "ReadAccess" {
+			return records.CustomMutation{}, false
+		}
+		recipientRaw = access["Principal"]
 	}
-	mask, ok := actionString(access["AccessMask"])
-	if !ok || mask != "ReadAccess" {
-		return records.CustomMutation{}, false
-	}
-	recipient, ok := typedActionTarget(access["Principal"])
+	recipient, ok := typedActionTarget(recipientRaw)
 	if !ok {
 		return records.CustomMutation{}, false
 	}
@@ -155,8 +169,12 @@ func decodeGrantAccess(w http.ResponseWriter, r *http.Request) (records.CustomMu
 	if recipient.PrimaryProperty != primary && recipient.PrimaryProperty != "ownerid" {
 		return records.CustomMutation{}, false
 	}
-	return records.CustomMutation{GrantRead: &records.GrantReadShare{
+	share := &records.ReadShareTarget{
 		TypedSource: &target, RecipientPrimaryProperty: recipient.PrimaryProperty,
 		Recipient: records.RecordReference{EntitySet: entitySet, ID: recipient.ID},
-	}}, true
+	}
+	if action == revokeAccessAction {
+		return records.CustomMutation{RevokeRead: share}, true
+	}
+	return records.CustomMutation{GrantRead: share}, true
 }

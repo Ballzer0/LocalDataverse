@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func validGrantReadShare(c records.GrantReadShare) bool {
+func validReadShareTarget(c records.ReadShareTarget) bool {
 	exact := func(r records.RecordReference) bool {
 		return r.EntitySet != "" && validCustomGUID(r.ID) && r.Alternate == nil && r.PriorCreate == 0
 	}
@@ -27,11 +27,12 @@ func validGrantReadShare(c records.GrantReadShare) bool {
 }
 
 // Source authorization and locking precede recipient resolution. Only a
-// proven local user or registered team with underlying Read is eligible.
+// proven local user or registered team with underlying Read is eligible
+// to receive a grant; revocation intentionally has no recipient eligibility gate.
 // No membership inference, field grants, cascading effects, or other
 // access rights are created.
-func grantOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.GrantReadShare) error {
-	if !validGrantReadShare(c) {
+func changeOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.ReadShareTarget, revoke bool) error {
+	if !validReadShareTarget(c) {
 		return records.ErrInvalidUpdate
 	}
 	if t := c.TypedSource; t != nil {
@@ -61,9 +62,14 @@ func grantOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, c
 	if err != nil {
 		return err
 	}
-	if !route.ownedRead || !route.ownedLifecycle || !route.registeredTeams ||
-		(c.Recipient.EntitySet == "systemusers" && !route.grantUserRead) ||
-		(c.Recipient.EntitySet == "teams" && !route.grantTeamRead) {
+	enabledForOperation := route.grantUserRead
+	if c.Recipient.EntitySet == "teams" {
+		enabledForOperation = route.grantTeamRead
+	}
+	if revoke {
+		enabledForOperation = route.revokeRead
+	}
+	if !route.ownedRead || !route.ownedLifecycle || !route.registeredTeams || !enabledForOperation {
 		return records.ErrNotFound
 	}
 	if !security.HasPrivilege(p, entitySet, "share") {
@@ -94,6 +100,21 @@ func grantOwnedReadShare(ctx context.Context, tx pgx.Tx, p security.Principal, c
 	}
 	if !enabled || (c.RecipientPrimaryProperty == "ownerid" && !directory.directory.principalKey) {
 		return records.ErrNotFound
+	}
+	// Revocation removes an exact typed share fact, not the recipient's
+	// effective privileges. Do not require an active identity or role:
+	// otherwise revoked/disabled principals could retain dormant shares.
+	// Absent exact facts are indistinguishable from successful deletion.
+	if revoke {
+		var revoked bool
+		if err := tx.QueryRow(ctx, `SELECT ldv_internal.revoke_owned_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean)`,
+			route.tableID, actual, generation, c.Recipient.ID, c.Recipient.EntitySet == "teams").Scan(&revoked); err != nil {
+			return err
+		}
+		if !revoked {
+			return records.ErrForbidden
+		}
+		return nil
 	}
 	var granted bool
 	switch c.Recipient.EntitySet {

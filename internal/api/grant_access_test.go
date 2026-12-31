@@ -44,7 +44,7 @@ func TestGrantAccessStrictPayload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := httptest.NewRequest("POST", base+grantAccessAction, strings.NewReader(body))
 			r.Header.Set("Content-Type", "application/json")
-			if _, ok := decodeGrantAccess(httptest.NewRecorder(), r); ok {
+			if _, ok := decodeShareAction(httptest.NewRecorder(), r, grantAccessAction); ok {
 				t.Fatal("invalid payload accepted")
 			}
 		})
@@ -52,7 +52,7 @@ func TestGrantAccessStrictPayload(t *testing.T) {
 	for _, wire := range []string{good, strings.Replace(good, "Microsoft.Dynamics.CRM.sample_item", "#Microsoft.Dynamics.CRM.sample_item", 1)} {
 		r := httptest.NewRequest("POST", base+grantAccessAction, strings.NewReader(wire))
 		r.Header.Set("Content-Type", "application/json; charset=utf-8")
-		c, ok := decodeGrantAccess(httptest.NewRecorder(), r)
+		c, ok := decodeShareAction(httptest.NewRecorder(), r, grantAccessAction)
 		if !ok || c.GrantRead == nil || c.GrantRead.TypedSource == nil ||
 			*c.GrantRead.TypedSource != (records.TypedRecordTarget{LogicalName: "sample_item", PrimaryProperty: "sample_id", ID: rowID}) ||
 			c.GrantRead.RecipientPrimaryProperty != "systemuserid" || c.GrantRead.Recipient.EntitySet != "systemusers" || c.GrantRead.Recipient.ID != readerID || c.GrantRead.Recipient.Alternate != nil || c.GrantRead.Recipient.PriorCreate != 0 {
@@ -63,7 +63,7 @@ func TestGrantAccessStrictPayload(t *testing.T) {
 		wire := strings.Replace(grantTeamBody("sample_item", "sample_id", rowID, readerID), "teamid", key, 1)
 		r := httptest.NewRequest("POST", base+grantAccessAction, strings.NewReader(wire))
 		r.Header.Set("Content-Type", "application/json")
-		c, ok := decodeGrantAccess(httptest.NewRecorder(), r)
+		c, ok := decodeShareAction(httptest.NewRecorder(), r, grantAccessAction)
 		if !ok || c.GrantRead == nil || c.GrantRead.Recipient.EntitySet != "teams" || c.GrantRead.Recipient.ID != readerID || c.GrantRead.RecipientPrimaryProperty != key {
 			t.Fatalf("incorrect team mutation %+v %t", c, ok)
 		}
@@ -163,7 +163,7 @@ func TestGrantAccessModel(t *testing.T) {
 				len(typ.Navs) == 1 && typ.Navs[0] == (named{"Principal", crmTypeNamespace + "crmbaseentity", "false"})
 		}
 	}
-	if !checked || len(doc.Schema.Actions) != 1 || len(doc.Schema.Imports) != 1 {
+	if !checked || len(doc.Schema.Actions) != 2 || len(doc.Schema.Imports) != 2 {
 		t.Fatal("missing action model")
 	}
 	a, imp := doc.Schema.Actions[0], doc.Schema.Imports[0]
@@ -172,6 +172,13 @@ func TestGrantAccessModel(t *testing.T) {
 		a.Params[1].Name != "PrincipalAccess" || a.Params[1].Type != crmTypeNamespace+"PrincipalAccess" ||
 		imp.Name != grantAccessAction || imp.Action != crmTypeNamespace+grantAccessAction {
 		t.Fatalf("invalid action model %+v %+v", a, imp)
+	}
+	rev, revImp := doc.Schema.Actions[1], doc.Schema.Imports[1]
+	if rev.Name != revokeAccessAction || rev.Bound == "true" || rev.Return != nil || len(rev.Params) != 2 ||
+		rev.Params[0] != (named{"Target", crmTypeNamespace + "crmbaseentity", "false"}) ||
+		rev.Params[1] != (named{"Revokee", crmTypeNamespace + "crmbaseentity", "false"}) ||
+		revImp.Name != revokeAccessAction || revImp.Action != crmTypeNamespace+revokeAccessAction {
+		t.Fatalf("invalid RevokeAccess CSDL %+v %+v", rev, revImp)
 	}
 	sets[0].LogicalName = "crmbaseentity"
 	if _, err = serviceCSDL(sets); err == nil {
@@ -185,6 +192,58 @@ func TestGrantAccessModel(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	if w := request(t, h, http.MethodPost, grantAccessAction, "admin", grantBody("sample", "id", rowID, readerID)); w.Code != 501 {
+		t.Fatal(w.Code)
+	}
+}
+
+func revokeBody(logical, key, row, recipient, typ, recipientKey string) string {
+	return `{"Target":{"@odata.type":"Microsoft.Dynamics.CRM.` + logical + `","` + key + `":"` + row +
+		`"},"Revokee":{"` + recipientKey + `":"` + recipient + `","@odata.type":"#Microsoft.Dynamics.CRM.` + typ + `"}}`
+}
+
+func TestRevokeAccessStrictPayload(t *testing.T) {
+	good := revokeBody("sample_item", "sample_id", rowID, readerID, "systemuser", "systemuserid")
+	for name, wire := range map[string]string{
+		"grant envelope":    grantBody("sample_item", "sample_id", rowID, readerID),
+		"mask":              strings.Replace(good, `"Revokee":`, `"AccessMask":"ReadAccess","Revokee":`, 1),
+		"duplicate target":  strings.Replace(good, `"Target":`, `"Target":null,"Target":`, 1),
+		"duplicate revokee": strings.Replace(good, `"Revokee":`, `"Revokee":null,"Revokee":`, 1),
+		"duplicate key":     strings.Replace(good, `"systemuserid":`, `"systemuserid":null,"systemuserid":`, 1),
+		"wrong kind":        strings.Replace(good, "CRM.systemuser", "CRM.team", 1),
+		"wrong key":         strings.Replace(good, "systemuserid", "teamid", 1),
+		"wrong case":        strings.Replace(good, "Revokee", "revokee", 1),
+		"non-guid":          strings.Replace(good, readerID, "$1", 1),
+		"organization":      strings.Replace(good, "CRM.systemuser", "CRM.organization", 1),
+		"null":              strings.Replace(good, `"Revokee":{`, `"Revokee":null,"extra":{`, 1),
+		"oversized":         good + strings.Repeat(" ", 8192),
+		"trailing":          good + "{}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", base+revokeAccessAction, strings.NewReader(wire))
+			r.Header.Set("Content-Type", "application/json")
+			if _, ok := decodeShareAction(httptest.NewRecorder(), r, revokeAccessAction); ok {
+				t.Fatal("invalid revoke payload accepted")
+			}
+		})
+	}
+	for _, tc := range []struct{ typ, key, set string }{{"systemuser", "systemuserid", "systemusers"}, {"team", "teamid", "teams"}, {"team", "ownerid", "teams"}} {
+		r := httptest.NewRequest("POST", base+revokeAccessAction, strings.NewReader(revokeBody("sample_item", "sample_id", rowID, readerID, tc.typ, tc.key)))
+		r.Header.Set("Content-Type", "application/json")
+		c, ok := decodeShareAction(httptest.NewRecorder(), r, revokeAccessAction)
+		if !ok || c.GrantRead != nil || c.RevokeRead == nil || c.RevokeRead.TypedSource == nil ||
+			*c.RevokeRead.TypedSource != (records.TypedRecordTarget{LogicalName: "sample_item", PrimaryProperty: "sample_id", ID: rowID}) ||
+			c.RevokeRead.RecipientPrimaryProperty != tc.key || c.RevokeRead.Recipient.EntitySet != tc.set || c.RevokeRead.Recipient.ID != readerID {
+			t.Fatalf("incorrect revoke change %+v", c)
+		}
+	}
+	h := New(testVerifier{}, &testStore{}, nil)
+	if w := request(t, h, http.MethodPost, revokeAccessAction, "", good); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	if w := request(t, h, http.MethodGet, revokeAccessAction, "admin", ""); w.Code != 405 {
+		t.Fatal(w.Code)
+	}
+	if w := request(t, h, http.MethodPost, revokeAccessAction, "admin", good); w.Code != 501 {
 		t.Fatal(w.Code)
 	}
 }
