@@ -113,17 +113,61 @@ func runMigration(ctx context.Context, dsn string) error {
 	defer db.Close()
 	log.Printf("migrate phase=inspect elapsed=%s", elapsed())
 	step, reason := "inspect", "could not inspect migration state"
-	err = db.MigrateWithProgress(func(p store.MigrationProgress) {
-		log.Printf("migrate phase=%s current=%s target=%d dirty=%t elapsed=%s", p.Phase, p.Current, p.Target, p.Dirty, elapsed())
+	stopHeartbeat := func() {}
+	defer func() { stopHeartbeat() }()
+	err = db.MigrateWithProgressContext(ctx, func(p store.MigrationProgress) {
+		stopHeartbeat()
+		stopHeartbeat = func() {}
+		if p.Phase == "waiting-lock" {
+			log.Printf("migrate phase=waiting-lock current=unknown target=%d dirty=unknown elapsed=%s", p.Target, elapsed())
+		} else {
+			log.Printf("migrate phase=%s current=%s target=%d dirty=%t elapsed=%s", p.Phase, p.Current, p.Target, p.Dirty, elapsed())
+		}
 		step, reason = p.Phase, "verify the migration and database state before retrying"
-		if p.Dirty {
+		switch {
+		case p.Phase == "waiting-lock":
+			reason = "migration advisory lock is held by another session; check the other migration before retrying"
+		case p.Dirty:
 			reason = "database is dirty; inspect and recover manually before retrying"
+		case p.Phase == "applying":
+			stopHeartbeat = migrationHeartbeat(10*time.Second, func() {
+				log.Printf("migrate phase=applying status=in-progress starting_version=%s target=%d elapsed=%s", p.Current, p.Target, elapsed())
+			})
 		}
 	})
 	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrMigrationLockTimeout):
+			reason = "migration advisory lock wait expired; check the other migration before retrying"
+		case errors.Is(err, store.ErrMigrationLockCanceled):
+			reason = "migration advisory lock wait canceled; no migration was applied"
+		}
 		return fmt.Errorf("migrate phase=failed step=%s elapsed=%s: %s", step, elapsed(), reason)
 	}
 	return nil
+}
+
+// The heartbeat reports elapsed time, never an estimated percentage or
+// current migration file. Stop and join before the terminal diagnostic.
+func migrationHeartbeat(interval time.Duration, pulse func()) func() {
+	stop, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				pulse()
+			case <-stop:
+				return
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-finished
+	}
 }
 
 func main() {
