@@ -274,9 +274,19 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if _, err = runtime.CustomRecordMember(annCtx, dirPrincipal, address, "owningbusinessunit", nil, records.PageRequest{Top: -1, PageSize: 1}, false); !errors.Is(err, records.ErrForbidden) {
 		t.Fatalf("revoked target navigation %v", err)
 	}
+	exec(`UPDATE catalog_tables SET allow_principal_directory_key=true WHERE id IN ($1,$2)`, userCatalog, teamCatalog)
+	row, err = runtime.CustomRecord(ctx, dirPrincipal, "systemusers", lifecycleReaderID, map[string]bool{"fullname": true})
+	if err != nil || row.Values["ownerid"].Value() != lifecycleReaderID || row.Values["fullname"].Value() != "Runtime reader" {
+		t.Fatalf("restricted inherited UUID %+v %v", row, err)
+	}
+	row, err = runtime.CustomRecord(ctx, dirPrincipal, "teams", team, map[string]bool{"ownerid": true})
+	if err != nil || row.Values["ownerid"].Value() != team {
+		t.Fatalf("restricted inherited team UUID %+v %v", row, err)
+	}
+	exec(`UPDATE catalog_tables SET allow_principal_directory_key=false WHERE id IN ($1,$2)`, userCatalog, teamCatalog)
 	// The real runtime role reads the registry but cannot change it or
 	// disable the identity guard, even before the trigger could fire.
-	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`, `UPDATE catalog_tables SET allow_bu_directory_read=false`, `UPDATE business_units SET directory_name='unauthorized'`, `UPDATE catalog_attributes SET allow_ownership_navigation_read=false`} {
+	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_principal_directory_key=true`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`, `UPDATE catalog_tables SET allow_bu_directory_read=false`, `UPDATE business_units SET directory_name='unauthorized'`, `UPDATE catalog_attributes SET allow_ownership_navigation_read=false`} {
 		_, err = runtime.pool.Exec(ctx, q)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {

@@ -12,17 +12,18 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const teamDirectorySource = " FROM (SELECT id AS teamid,name FROM ONLY public.group_teams) AS " + customRecordSource
+const teamDirectorySource = " FROM (SELECT id AS teamid,id AS ownerid,name FROM ONLY public.group_teams) AS " + customRecordSource
 
 const buDirectorySource = " FROM (SELECT id AS businessunitid,directory_name AS name FROM ONLY public.business_units) AS " + customRecordSource
 
-const userDirectorySource = " FROM (SELECT id AS systemuserid,directory_fullname AS fullname FROM ONLY public.principals) AS " + customRecordSource
+const userDirectorySource = " FROM (SELECT id AS systemuserid,id AS ownerid,directory_fullname AS fullname FROM ONLY public.principals) AS " + customRecordSource
 
 // Only this closed set of code-defined projections may read identity
 // storage. No physical relation, SQL expression or flag is taken from
 // a request or editable catalog column.
 type directorySpec struct {
 	entitySet, logical, primary, name, flag, source string
+	principalKey                                    bool
 }
 
 func directoryFor(set string) directorySpec {
@@ -42,7 +43,9 @@ func (d directorySpec) enabled() bool { return d.entitySet != "" }
 
 // Both service model and execution validate the same fixed migration
 // metadata. Each directory opt-in constrains the exact table identity.
-const directoryValidSQL = `NOT EXISTS(SELECT 1 FROM catalog_record_routes r WHERE r.table_id=t.id)
+const directoryValidSQL = `(NOT t.allow_principal_directory_key OR NOT EXISTS(
+        SELECT 1 FROM catalog_tables b JOIN catalog_record_routes r ON r.table_id=b.id WHERE b.logical_name='principal'))
+    AND NOT EXISTS(SELECT 1 FROM catalog_record_routes r WHERE r.table_id=t.id)
     AND (SELECT count(*) FROM catalog_attributes a WHERE a.table_id=t.id)=2
     AND EXISTS(SELECT 1 FROM catalog_attributes a WHERE a.table_id=t.id
         AND a.logical_name=t.primary_id AND a.attribute_type='Uniqueidentifier'
@@ -61,9 +64,9 @@ func loadDirectory(ctx context.Context, tx pgx.Tx, p security.Principal, entityS
 		return customRoute{}, false, nil
 	}
 	var route customRoute
-	var valid bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,`+directoryValidSQL+`
-        FROM catalog_tables t WHERE t.`+spec.flag).Scan(&route.tableID, &valid)
+	var valid, principalKey bool
+	err := tx.QueryRow(ctx, `SELECT t.id::text,t.allow_principal_directory_key,`+directoryValidSQL+`
+        FROM catalog_tables t WHERE t.`+spec.flag).Scan(&route.tableID, &principalKey, &valid)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, false, nil
 	}
@@ -77,6 +80,10 @@ func loadDirectory(ctx context.Context, tx pgx.Tx, p security.Principal, entityS
 		return customRoute{}, true, fmt.Errorf("invalid identity directory catalog")
 	}
 	route.primary = spec.primary
+	spec.principalKey = principalKey
+	if principalKey {
+		route.primary = "ownerid"
+	}
 	route.directory = spec
 	return route, true, nil
 }
@@ -84,24 +91,43 @@ func loadDirectory(ctx context.Context, tx pgx.Tx, p security.Principal, entityS
 func appendDirectoryReadSets(ctx context.Context, tx pgx.Tx, sets []records.ReadSet) ([]records.ReadSet, error) {
 	for _, entitySet := range []string{"teams", "systemusers", "businessunits"} {
 		spec := directoryFor(entitySet)
-		var enabled bool
-		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_tables t
-            WHERE t.`+spec.flag+` AND `+directoryValidSQL+`)`).Scan(&enabled)
+		var principalKey bool
+		err := tx.QueryRow(ctx, `SELECT t.allow_principal_directory_key FROM catalog_tables t
+            WHERE t.`+spec.flag+` AND `+directoryValidSQL).Scan(&principalKey)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		if !enabled {
-			continue
-		}
-		sets = append(sets, records.ReadSet{
+		set := records.ReadSet{
 			EntitySet: spec.entitySet, LogicalName: spec.logical, PrimaryKey: spec.primary,
 			Properties: []records.ReadProperty{
 				{Name: spec.primary, Kind: "Uniqueidentifier", ReadOnly: true},
 				{Name: spec.name, Kind: "String", ReadOnly: true},
 			},
-		})
+		}
+		if principalKey {
+			set.InheritedPrincipalKey = true
+			set.PrimaryKey = "ownerid"
+			set.Properties = append(set.Properties, records.ReadProperty{Name: "ownerid", Kind: "Uniqueidentifier", ReadOnly: true})
+		}
+		sets = append(sets, set)
 	}
 	return sets, nil
+}
+
+// Extend only the validated fixed directory projection. The inherited
+// key is not a catalog attribute or a second stored identity.
+func readRouteColumns(ctx context.Context, tx pgx.Tx, route customRoute) ([]customColumn, error) {
+	columns, err := loadCustomColumns(ctx, tx, route.tableID)
+	if err != nil {
+		return nil, err
+	}
+	if route.directory.principalKey {
+		columns = append(columns, customColumn{name: "ownerid", kind: "Uniqueidentifier", primary: true})
+	}
+	return columns, nil
 }
 
 // Resolve names using only the fixed directory descriptors and the same

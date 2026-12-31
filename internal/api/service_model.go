@@ -63,18 +63,26 @@ type csdlNavigationBinding struct {
 	Target string `xml:"Target,attr"`
 }
 
-type csdlRecordType struct {
-	XMLName xml.Name `xml:"EntityType"`
-	Name    string   `xml:"Name,attr"`
-	Key     struct {
-		PropertyRef struct {
-			Name string `xml:"Name,attr"`
-		}
+type csdlRecordKey struct {
+	PropertyRef struct {
+		Name string `xml:"Name,attr"`
 	}
+}
+
+func csdlKey(name string) *csdlRecordKey {
+	k := &csdlRecordKey{}
+	k.PropertyRef.Name = name
+	return k
+}
+
+type csdlRecordType struct {
+	XMLName    xml.Name                 `xml:"EntityType"`
+	Name       string                   `xml:"Name,attr"`
+	BaseType   string                   `xml:"BaseType,attr,omitempty"`
+	Key        *csdlRecordKey           `xml:"Key,omitempty"`
 	Properties []csdlRecordProperty     `xml:"Property"`
 	Navigation []csdlNavigationProperty `xml:"NavigationProperty"`
 }
-
 type csdlRecordSet struct {
 	XMLName      xml.Name                `xml:"EntitySet"`
 	Name         string                  `xml:"Name,attr"`
@@ -106,10 +114,28 @@ func deleteRestriction(deletable bool) string {
 func serviceCSDL(sets []records.ReadSet) (string, error) {
 	var types, entitySets strings.Builder
 	typeEncoder, setEncoder := xml.NewEncoder(&types), xml.NewEncoder(&entitySets)
+	// The inherited identity type is emitted once, not as a new entity set.
 	for _, set := range sets {
-		typ := csdlRecordType{Name: set.LogicalName}
-		typ.Key.PropertyRef.Name = set.PrimaryKey
+		if set.InheritedPrincipalKey {
+			base := csdlRecordType{Name: "principal", Key: csdlKey("ownerid"),
+				Properties: []csdlRecordProperty{{Name: "ownerid", Type: "Edm.Guid", Nullable: "false",
+					Annotations: []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}}}}
+			if err := typeEncoder.Encode(base); err != nil {
+				return "", err
+			}
+			break
+		}
+	}
+	for _, set := range sets {
+		typ := csdlRecordType{Name: set.LogicalName, Key: csdlKey(set.PrimaryKey)}
+		if set.InheritedPrincipalKey {
+			typ.BaseType = crmTypeNamespace + "principal"
+			typ.Key = nil
+		}
 		for _, prop := range set.Properties {
+			if set.InheritedPrincipalKey && prop.Name == "ownerid" {
+				continue
+			}
 			d := csdlRecordProperty{Name: prop.Name}
 			switch prop.Kind {
 			case "String", "Memo", "MultiSelect":

@@ -154,7 +154,7 @@ func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, ad
 	if err == nil && !directory {
 		source, err = loadCustomRouteMode(ctx, tx, p, address.EntitySet, "read", true)
 	}
-	if err == nil && directory && (address.Alternate != nil || (name != source.directory.primary && name != source.directory.name)) {
+	if err == nil && directory && (address.Alternate != nil || (name != source.directory.primary && name != source.directory.name && !(source.directory.principalKey && name == "ownerid"))) {
 		return out, records.ErrNotFound
 	}
 	if err != nil {
@@ -179,7 +179,7 @@ func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, ad
 	if err != nil {
 		return out, err
 	}
-	if (structural && recordIdentifier.MatchString(name)) || lookupWireName.MatchString(name) {
+	if (structural && recordIdentifier.MatchString(name)) || lookupWireName.MatchString(name) || (source.directory.principalKey && name == "ownerid") {
 		if collectionOnly || selected != nil || pageRequest.Top >= 0 || pageRequest.Filter != nil || len(pageRequest.Order) > 0 || pageRequest.Count || pageRequest.After != "" {
 			return out, records.ErrInvalidNavigationQuery
 		}

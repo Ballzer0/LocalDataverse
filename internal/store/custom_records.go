@@ -151,7 +151,7 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 		return records.RecordPage{}, records.ErrNotFound
 	}
 	relation, primary := route.relation, route.primary
-	columns, err := loadCustomColumns(ctx, tx, route.tableID)
+	columns, err := readRouteColumns(ctx, tx, route)
 	if err != nil {
 		return records.RecordPage{}, err
 	}

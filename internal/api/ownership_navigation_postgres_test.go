@@ -148,6 +148,7 @@ func testOwnershipNavigation(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	if row["owninguser"] != nil || row["owningteam"].(map[string]any)["name"] != teamName || row["owningbusinessunit"].(map[string]any)["name"] != buName {
 		t.Fatalf("expanded team %+v", row)
 	}
+	testInheritedPrincipalKey(t, ctx, db, request, base, userTable, teamTable, buTable, f)
 	// A denied source field cannot be recovered via direct or
 	// expanded navigation despite independent directory grants.
 	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='owninguser'`, f.childTable)

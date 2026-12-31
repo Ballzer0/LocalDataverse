@@ -118,7 +118,7 @@ func readOwnershipNavigation(ctx context.Context, tx pgx.Tx, p security.Principa
 		return records.RelatedRecord{}, true, records.ErrNotFound
 	}
 	if value.IsNull() {
-		columns, err := loadCustomColumns(ctx, tx, target.tableID)
+		columns, err := readRouteColumns(ctx, tx, target)
 		if err != nil {
 			return records.RelatedRecord{}, true, err
 		}
@@ -160,7 +160,7 @@ func addOwnershipNavigationBindings(ctx context.Context, tx pgx.Tx, sets []recor
 		wire := "_" + n.name + "_value"
 		for _, prop := range src.Properties {
 			if prop.Name == wire && prop.Kind == ownershipPropertyKind && prop.ReadOnly {
-				src.Navigation = append(src.Navigation, records.ReadNavigation{Name: n.name, TargetSet: n.target, TargetLogicalName: n.logical, LookupProperty: wire, TargetPrimaryKey: n.primary})
+				src.Navigation = append(src.Navigation, records.ReadNavigation{Name: n.name, TargetSet: n.target, TargetLogicalName: n.logical, LookupProperty: wire, TargetPrimaryKey: dst.PrimaryKey})
 				break
 			}
 		}
