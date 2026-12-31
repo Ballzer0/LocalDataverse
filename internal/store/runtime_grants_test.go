@@ -195,6 +195,23 @@ func TestRuntimeGrantsDedicatedLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	funcName := "ldv_internal.grant_owned_user_read_share(uuid,uuid,uuid,uuid)"
+	exec("REVOKE EXECUTE ON FUNCTION " + funcName + " FROM " + ident)
+	if err = restricted.ValidateRuntime(ctx); err == nil {
+		t.Fatal("missing read-share helper grant accepted")
+	}
+	if err = s.GrantRuntime(ctx, role); err != nil {
+		t.Fatal(err)
+	}
+	exec("GRANT EXECUTE ON FUNCTION " + funcName + " TO " + ident + " WITH GRANT OPTION")
+	if err = restricted.ValidateRuntime(ctx); err == nil {
+		t.Fatal("share-helper delegation accepted")
+	}
+	exec("REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION " + funcName + " FROM " + ident)
+	if err = restricted.ValidateRuntime(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	p, err := restricted.Principal(ctx, principal, nil)
 	if err != nil || !p.Admin {
 		t.Fatalf("runtime principal: %v", err)

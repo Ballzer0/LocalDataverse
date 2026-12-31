@@ -1,0 +1,178 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/security"
+)
+
+func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime *Store, bu, row string) {
+	t.Helper()
+	const recipient = "7a0a4321-cb72-42c8-9c03-dbafa4123039"
+	const recRole = "lifecycle-share-recipient"
+	const absent = "7a0a4321-cb72-42c8-9c03-dbafa4123099"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := operator.pool.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO principals(id,business_unit) VALUES($1,$2)`, recipient, bu)
+	exec(`INSERT INTO roles(id) VALUES($1)`, recRole)
+	exec(`INSERT INTO principal_roles VALUES($1,$2)`, recipient, recRole)
+	defer func() {
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3`, lifecycleTableID, row, recipient)
+		exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
+		exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=false WHERE table_id=$1`, lifecycleTableID)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='share'`, lifecycleRole, lifecycleSet)
+		exec(`DELETE FROM role_grants WHERE role_id=$1`, recRole)
+		exec(`DELETE FROM principal_roles WHERE role_id=$1`, recRole)
+		exec(`DELETE FROM roles WHERE id=$1`, recRole)
+		exec(`DELETE FROM principals WHERE id=$1`, recipient)
+	}()
+	principal := func(id string) security.Principal {
+		t.Helper()
+		var groups []string
+		if id == lifecycleReaderID {
+			groups = []string{"7a0a4321-cb72-42c8-9c03-dbafa4123033"}
+		}
+		p, err := runtime.Principal(ctx, id, groups)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	source := records.RecordReference{EntitySet: lifecycleSet, ID: row}
+	to := records.RecordReference{EntitySet: "systemusers", ID: recipient}
+	m := records.CustomMutation{GrantRead: &records.GrantUserReadShare{Source: source, Recipient: to}}
+	apply := func(p security.Principal, ch ...records.CustomMutation) error {
+		t.Helper()
+		_, _, err := runtime.ApplyCustomMutations(ctx, p, ch)
+		return err
+	}
+	expect := func(got, want error) {
+		t.Helper()
+		if !errors.Is(got, want) {
+			t.Fatalf("share error %v, want %v", got, want)
+		}
+	}
+	count := func(want int) {
+		t.Helper()
+		var actual int
+		err := operator.pool.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3`, lifecycleTableID, row, recipient).Scan(&actual)
+		if err != nil || actual != want {
+			t.Fatalf("shares %d, want %d: %v", actual, want, err)
+		}
+	}
+	var generation string
+	if err := operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row).Scan(&generation); err != nil {
+		t.Fatal(err)
+	}
+	probeHelper := func(table, id, gen, user string) {
+		t.Helper()
+		var granted bool
+		err := runtime.pool.QueryRow(ctx, `SELECT ldv_internal.grant_owned_user_read_share($1,$2,$3,$4)`, table, id, gen, user).Scan(&granted)
+		if err != nil || granted {
+			t.Fatalf("narrow helper accepted mismatched identity %t %v", granted, err)
+		}
+	}
+	expect(apply(principal(lifecycleReaderID), m), records.ErrNotFound)
+	probeHelper(lifecycleTableID, row, generation, recipient)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=true WHERE table_id=$1`, lifecycleTableID)
+	expect(apply(principal(lifecycleReaderID), m), records.ErrForbidden)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'share','basic')`, lifecycleRole, lifecycleSet)
+	p := principal(lifecycleReaderID)
+	noRead := p
+	noRead.Grants = nil
+	for _, grant := range p.Grants {
+		if grant.Entity != lifecycleSet || grant.Operation != "read" {
+			noRead.Grants = append(noRead.Grants, grant)
+		}
+	}
+	expect(apply(noRead, m), records.ErrForbidden)
+	noDirectory := p
+	noDirectory.Grants = nil
+	for _, grant := range p.Grants {
+		if grant.Entity != "systemusers" || grant.Operation != "read" {
+			noDirectory.Grants = append(noDirectory.Grants, grant)
+		}
+	}
+	expect(apply(p, m), records.ErrForbidden) // no recipient Read
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic'),($1,$2,'write','basic'),($1,$2,'share','basic'),($1,'systemusers','read','global')`, recRole, lifecycleSet)
+	rec := principal(recipient)
+	expect(apply(noDirectory, m), records.ErrForbidden)
+	wrongKind := records.CustomMutation{GrantRead: &records.GrantUserReadShare{Source: source, Recipient: records.RecordReference{EntitySet: "teams", ID: recipient}}}
+	expect(apply(p, wrongKind), records.ErrInvalidUpdate)
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET note='private share fixture' WHERE id=$1`, row)
+	if _, err := runtime.CustomRecord(ctx, rec, lifecycleSet, row, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("unshared row visible: %v", err)
+	}
+	probeHelper(lifecycleTableID, row, absent, recipient)
+	probeHelper(absent, row, generation, recipient)
+	probeHelper(lifecycleTableID, row, generation, absent)
+	exec(`UPDATE principals SET active=false WHERE id=$1`, recipient)
+	expect(apply(p, m), records.ErrForbidden)
+	probeHelper(lifecycleTableID, row, generation, recipient)
+	exec(`UPDATE principals SET active=true WHERE id=$1`, recipient)
+	bad := records.CustomMutation{GrantRead: &records.GrantUserReadShare{Source: records.RecordReference{EntitySet: lifecycleSet, ID: absent}, Recipient: to}}
+	expect(apply(p, m, bad), records.ErrNotFound)
+	count(0)
+	// Strong source rights are independent; actual recipient Read does
+	// not permit sharing the row back under a Basic.Share grant.
+	expect(apply(rec, m), records.ErrNotFound)
+	// Union validation rejects attempts to hide a second operation.
+	combined := m
+	combined.Delete = &records.RecordDelete{Source: source}
+	expect(apply(p, combined), records.ErrInvalidUpdate)
+	// Concurrent exact same grants must converge on a single share.
+	start := make(chan struct{})
+	out := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			_, _, err := runtime.ApplyCustomMutations(ctx, p, []records.CustomMutation{m})
+			out <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < 2; i++ {
+		expect(<-out, nil)
+	}
+	count(1)
+	shared, err := runtime.CustomRecord(ctx, rec, lifecycleSet, row, nil)
+	if err != nil {
+		t.Fatalf("recipient could not read shared row %v", err)
+	}
+	if _, present := shared.Values["note"]; present {
+		t.Fatal("read share disclosed independently secured field")
+	}
+	expect(apply(rec, m), records.ErrNotFound)
+	expect(runtime.UpdateCustomRecord(ctx, rec, lifecycleSet, row, records.RecordUpdate{Fields: map[string]records.Scalar{"title": records.TextValue("not authorized")}, ConditionalPatch: true}, nil), records.ErrNotFound)
+	// No direct read entitlement is manufactured when roles are revoked.
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, recRole, lifecycleSet)
+	if _, err := runtime.CustomRecord(ctx, principal(recipient), lifecycleSet, row, nil); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("revoked read privilege retained via share %v", err)
+	}
+	count(1)
+	// The record and its generation are still unchanged.
+	var actual string
+	if err := operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row).Scan(&actual); err != nil || actual != generation {
+		t.Fatalf("share changed incarnation %s %v", actual, err)
+	}
+	// Delete/recreate the exact GUID. The former generation cannot be
+	// resurrected by a delayed privileged helper call, even after the
+	// recipient gets its ordinary table privilege back.
+	exec(`DELETE FROM record_data.runtime_lifecycle_rows WHERE id=$1`, row)
+	count(0)
+	exec(`INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) VALUES($1,'legacy',$2,$3)`, row, lifecycleReaderID, bu)
+	probeHelper(lifecycleTableID, row, generation, recipient)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, recRole, lifecycleSet)
+	if _, err := runtime.CustomRecord(ctx, principal(recipient), lifecycleSet, row, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("reused GUID inherited share %v", err)
+	}
+	count(0)
+}

@@ -118,6 +118,12 @@ type RecordUpsert struct {
 	Changes RecordUpdate
 }
 
+// GrantUserReadShare is a typed internal operation. Only exact GUIDs
+// and a systemusers recipient are accepted; no other rights are modeled.
+type GrantUserReadShare struct {
+	Source, Recipient RecordReference
+}
+
 // CustomMutation is a closed union at the transaction boundary. Exactly
 // one member must be supplied. No raw request or SQL crosses this port.
 type CustomMutation struct {
@@ -126,6 +132,7 @@ type CustomMutation struct {
 	Delete     *RecordDelete
 	Create     *RecordCreate
 	Upsert     *RecordUpsert
+	GrantRead  *GrantUserReadShare
 }
 
 // MutationResult identifies the canonical record created or changed by a record mutation.

@@ -17,20 +17,30 @@ func validCustomMutation(m records.CustomMutation) bool {
 	sourceIdentity := func(ref records.RecordReference) bool {
 		return ref.EntitySet != "" && (validReferenceIdentity(ref) || ref.PriorCreate != 0)
 	}
+	count := 0
+	for _, present := range []bool{m.Collection != nil, m.Patch != nil, m.Delete != nil, m.Create != nil, m.Upsert != nil, m.GrantRead != nil} {
+		if present {
+			count++
+		}
+	}
+	if count != 1 {
+		return false
+	}
 	switch {
-	case m.Collection != nil && m.Patch == nil && m.Delete == nil && m.Create == nil && m.Upsert == nil:
+	case m.Collection != nil:
 		c := m.Collection
 		return sourceIdentity(c.Source) && (validReferenceIdentity(c.Target) || (!c.Remove && c.Target.PriorCreate != 0)) && (c.Remove || c.Target.EntitySet != "")
-	case m.Patch != nil && m.Collection == nil && m.Delete == nil && m.Create == nil && m.Upsert == nil:
+	case m.Patch != nil:
 		return sourceIdentity(m.Patch.Source)
-	case m.Delete != nil && m.Collection == nil && m.Patch == nil && m.Create == nil && m.Upsert == nil:
+	case m.Delete != nil:
 		return sourceIdentity(m.Delete.Source)
-	case m.Create != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil && m.Upsert == nil:
+	case m.Create != nil:
 		source := m.Create.Source
 		return source.EntitySet != "" && ((source.ID == "" && source.Alternate == nil && source.PriorCreate == 0) || validReferenceIdentity(source))
-	case m.Upsert != nil && m.Collection == nil && m.Patch == nil && m.Delete == nil && m.Create == nil:
-		source := m.Upsert.Source
-		return sourceIdentity(source)
+	case m.Upsert != nil:
+		return sourceIdentity(m.Upsert.Source)
+	case m.GrantRead != nil:
+		return validGrantUserReadShare(*m.GrantRead)
 	default:
 		return false
 	}
@@ -86,6 +96,8 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 			return nil, i, err
 		}
 		switch {
+		case m.GrantRead != nil:
+			err = grantOwnedUserReadShare(ctx, tx, p, *m.GrantRead)
 		case m.Collection != nil:
 			c := m.Collection
 			err = changeCustomCollectionReference(ctx, tx, p, c.Source, c.Navigation, c.Target, c.Remove)

@@ -399,6 +399,7 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 		t.Fatalf("raw local ID gained team owner scope %v", err)
 	}
 	exec(`UPDATE record_data.runtime_lifecycle_rows SET _ldv_owner_id=$1,_ldv_owner_team=NULL WHERE id=$2`, lifecycleReaderID, legacyRow)
+	testOwnedUserReadShare(t, ctx, operator, runtime, bu, legacyRow)
 	exec(`UPDATE group_teams SET active=false WHERE id=$1`, team)
 	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='teams' AND operation='appendto'`, lifecycleRole)
 	exec(`UPDATE catalog_record_routes SET allow_owned_assign_team=false WHERE table_id=$1`, lifecycleTableID)

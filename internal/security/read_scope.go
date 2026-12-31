@@ -31,6 +31,12 @@ func ScopeForAssign(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "assign")
 }
 
+// Sharing needs an independent Share scope, never a read-share-derived
+// Share entitlement. The mutation separately checks source Read.
+func ScopeForShare(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "share")
+}
+
 func scopeForOperation(p Principal, entity, operation string) RowScope {
 	var s RowScope
 	if p.ID == "" || entity == "" {
