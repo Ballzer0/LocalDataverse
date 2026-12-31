@@ -98,6 +98,21 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 	}
 	path := strings.TrimPrefix(req.URL.Path, base)
 	check := &batchResponseWriter{header: make(http.Header), body: boundedBatchBuffer{limit: batchPartResponseLimit}}
+	if path == grantAccessAction {
+		if req.Method != http.MethodPost {
+			return changesetOperation{}, errBatchUnsupported
+		}
+		for _, name := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
+			if len(req.Header.Values(name)) > 0 && !isGrantAccessCondition(req, name) {
+				return changesetOperation{}, errBatchUnsupported
+			}
+		}
+		change, ok := decodeGrantAccess(check, req)
+		if !ok {
+			return changesetOperation{}, errBatchInvalid
+		}
+		return changesetOperation{contentID: id, change: change}, nil
+	}
 	// Resolve the literal relative Content-ID segment to a typed ordinal,
 	// never a fabricated GUID or a substituted URI. Normal path parsing
 	// remains unchanged for actual record addresses.

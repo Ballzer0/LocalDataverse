@@ -5,7 +5,8 @@
   <edmx:Include Namespace="Org.OData.Core.V1" Alias="Core"/>
 </edmx:Reference><edmx:DataServices>
 <Schema Namespace="Microsoft.Dynamics.CRM" xmlns="http://docs.oasis-open.org/odata/ns/edm">
-<EntityType Name="account"><Key><PropertyRef Name="accountid"/></Key><Property Name="accountid" Type="Edm.Guid" Nullable="false"/><Property Name="name" Type="Edm.String" Nullable="false"/><Property Name="secret" Type="Edm.String"/></EntityType>
+<EntityType Name="crmbaseentity" Abstract="true"/>
+<EntityType Name="account" BaseType="Microsoft.Dynamics.CRM.crmbaseentity"><Key><PropertyRef Name="accountid"/></Key><Property Name="accountid" Type="Edm.Guid" Nullable="false"/><Property Name="name" Type="Edm.String" Nullable="false"/><Property Name="secret" Type="Edm.String"/></EntityType>
 <EntityType Name="MetadataBase" Abstract="true">
   <Key><PropertyRef Name="MetadataId"/></Key>
   <Property Name="MetadataId" Type="Edm.Guid" Nullable="false"/>
@@ -234,12 +235,26 @@
 </ComplexType>
 <ComplexType Name="WhoAmIResponse"><Property Name="UserId" Type="Edm.Guid" Nullable="false"/></ComplexType>
 <Function Name="WhoAmI"><ReturnType Type="Microsoft.Dynamics.CRM.WhoAmIResponse"/></Function>
+<EnumType Name="AccessRights" IsFlags="true">
+  <Member Name="None" Value="0"/><Member Name="ReadAccess" Value="1"/><Member Name="WriteAccess" Value="2"/>
+  <Member Name="AppendAccess" Value="4"/><Member Name="AppendToAccess" Value="16"/><Member Name="CreateAccess" Value="32"/>
+  <Member Name="DeleteAccess" Value="65536"/><Member Name="ShareAccess" Value="262144"/><Member Name="AssignAccess" Value="524288"/>
+</EnumType>
+<ComplexType Name="PrincipalAccess">
+  <Property Name="AccessMask" Type="Microsoft.Dynamics.CRM.AccessRights" Nullable="false"/>
+  <NavigationProperty Name="Principal" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
+</ComplexType>
+<Action Name="GrantAccess">
+  <Parameter Name="Target" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
+  <Parameter Name="PrincipalAccess" Type="Microsoft.Dynamics.CRM.PrincipalAccess"/>
+</Action>
 <!-- custom record types -->
 <EntityContainer Name="Default"><EntitySet Name="accounts" EntityType="Microsoft.Dynamics.CRM.account"/>
 <EntitySet Name="EntityDefinitions" EntityType="Microsoft.Dynamics.CRM.EntityMetadata"/>
 <EntitySet Name="RelationshipDefinitions" EntityType="Microsoft.Dynamics.CRM.RelationshipMetadataBase"/>
 <EntitySet Name="GlobalOptionSetDefinitions" EntityType="Microsoft.Dynamics.CRM.OptionSetMetadataBase"/>
 <FunctionImport Name="WhoAmI" Function="Microsoft.Dynamics.CRM.WhoAmI"/>
+<ActionImport Name="GrantAccess" Action="Microsoft.Dynamics.CRM.GrantAccess"/>
 <!-- custom record sets -->
 </EntityContainer>
 </Schema></edmx:DataServices></edmx:Edmx>

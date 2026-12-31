@@ -153,6 +153,7 @@ func testOwnershipNavigation(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	testPolymorphicOwnerNavigation(t, ctx, db, request, base, userTable, teamTable, f)
 	testOwnedUserAssignment(t, ctx, db, request, base, userTable, teamTable, f)
 	testOwnedTeamAssignment(t, ctx, db, request, base, userTable, teamTable, f)
+	testGrantAccessHTTP(t, ctx, db, request, base, f)
 	// A denied source field cannot be recovered via direct or
 	// expanded navigation despite independent directory grants.
 	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='owninguser'`, f.childTable)

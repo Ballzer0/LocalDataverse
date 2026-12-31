@@ -1,0 +1,122 @@
+package api
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func testGrantAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
+	request func(string, string, string, string, int, http.Header, ...string) (http.Header, string), base string, f ownedReverseFixture) {
+	t.Helper()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, owned := f.id(95), f.id(96)
+	const logical = "owned_read_row"
+	path := base + grantAccessAction
+	rowPath := func(id string) string { return base + f.childSet + "(" + id + ")" }
+	exec(`INSERT INTO record_data.owned_read_rows(id,title,private_note,_ldv_owner_id,_ldv_business_unit)
+		SELECT $1::uuid,'http-grant-share','grant private',$2::uuid,business_unit FROM principals WHERE id=$2
+		UNION ALL SELECT $3::uuid,'http-grant-owned','owned private',$4::uuid,business_unit FROM principals WHERE id=$4`, id, adminID, owned, readerID)
+	defer func() {
+		exec(`UPDATE catalog_tables SET entity_set_name=$2 WHERE id=$1`, f.childTable, f.childSet)
+		exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='id'`, f.childTable)
+		exec(`DELETE FROM record_data.owned_read_rows WHERE id IN ($1,$2)`, id, owned)
+		exec(`UPDATE catalog_tables SET allow_principal_directory_key=false WHERE entity_set_name='systemusers'`)
+		exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=false WHERE table_id=$1`, f.childTable)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='share'`, f.directRole, f.childSet)
+	}()
+	grant := func(who, body string, status int) {
+		t.Helper()
+		h, raw := request("POST", path, who, body, status, http.Header{"If-None-Match": {"null"}})
+		if status == 204 && (raw != "" || h.Get("OData-EntityId") != "" || h.Get("OData-Version") != "4.0") {
+			t.Fatalf("invalid GrantAccess response %s %v", raw, h)
+		}
+	}
+	body := grantBody(logical, "id", id, readerID)
+	grant("admin", body, 404) // independent opt-in
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_user_read=true WHERE table_id=$1`, f.childTable)
+	grant("admin", grantBody(f.childSet, "id", id, readerID), 404) // set is not logical name
+	grant("admin", grantBody(logical, "title", id, readerID), 404) // not catalog primary
+	exec(`UPDATE catalog_tables SET entity_set_name='Invalid Set' WHERE id=$1`, f.childTable)
+	grant("admin", body, 404)
+	exec(`UPDATE catalog_tables SET entity_set_name=$2 WHERE id=$1`, f.childTable, f.childSet)
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE table_id=$1 AND logical_name='id'`, f.childTable)
+	grant("admin", body, 404)
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='id'`, f.childTable)
+	grant("admin", strings.Replace(body, "ReadAccess", "WriteAccess", 1), 400)
+	aliasBody := strings.Replace(body, "systemuserid", "ownerid", 1)
+	grant("admin", aliasBody, 404)
+	exec(`UPDATE catalog_tables SET allow_principal_directory_key=true WHERE entity_set_name='systemusers'`)
+	grant("reader", body, 403) // no Share
+	exec(`INSERT INTO role_grants VALUES($1,$2,'share','basic')`, f.directRole, f.childSet)
+	grant("reader", body, 404) // source outside scope
+	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
+	request("POST", path, "admin", body, 501, http.Header{"If-Match": {"*"}})
+	request("POST", path+"?$select=id", "admin", body, 400, nil)
+	// An independently scoped non-admin may grant to an eligible user.
+	grant("reader", grantBody(logical, "id", owned, adminID), 204)
+	// A valid grant followed by an unresolvable target must leave nothing.
+	batch := func(who string, success bool, expected int, ops ...string) {
+		t.Helper()
+		media, wire := changesetBody(t, ops...)
+		h, raw := request("POST", base+"$batch", who, wire, 200, http.Header{"Content-Type": {media}})
+		ok, results := readChangesetResults(t, &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(raw))})
+		if ok != success || (!success && (len(results) != 1 || results[0].status != expected || results[0].id != "2")) {
+			t.Fatalf("GrantAccess changeset %+v", results)
+		}
+		if success {
+			if len(results) != len(ops) {
+				t.Fatalf("results %+v", results)
+			}
+			for _, r := range results {
+				if r.status != 204 || r.body != "" || r.header.Get("OData-EntityId") != "" {
+					t.Fatalf("grant result %+v", r)
+				}
+			}
+		}
+	}
+	first := changePost(path, body)
+	second := changePost(path, grantBody(logical, "id", f.id(99), readerID))
+	batch("admin", false, 404, first, second)
+	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
+	// Preflight is checked against the still-unshared row, not a
+	// previously idempotent grant.
+	media, wire := changesetBody(t, first, changePost(path, strings.Replace(body, "ReadAccess", "WriteAccess", 1)))
+	request("POST", base+"$batch", "admin", wire, 400, http.Header{"Content-Type": {media}})
+	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
+	batch("admin", true, 204, changePost(path, aliasBody), first)
+	grant("admin", body, 204) // same exact share idempotent
+	_, raw := request("GET", rowPath(id), "reader-no-groups", "", 200, nil)
+	if !strings.Contains(raw, "http-grant-share") || strings.Contains(raw, "grant private") {
+		t.Fatalf("incorrect shared projection %s", raw)
+	}
+	grant("reader", body, 404) // Read share + Basic.Share still cannot re-share
+	var count int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation='read' AND NOT grantee_is_team AND lifecycle`, f.childTable, id, readerID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("wrong share count %d %v", count, err)
+	}
+	// Remove the fixture's share, proving the independent multipart
+	// action actually changes visibility rather than replaying a no-op.
+	exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3`, f.childTable, id, readerID)
+	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
+	// Independent multipart operation uses the identical typed executor.
+	media, wire = mixedBatchBody(t, mixedTestGroup{operations: []string{first}})
+	h, response := request("POST", base+"$batch", "admin", wire, 200, http.Header{"Content-Type": {media}})
+	if !strings.Contains(response, "204 No Content") || strings.Contains(response, "OData-EntityId") || h.Get("Content-Type") == "" {
+		t.Fatalf("invalid independent action response %s", response)
+	}
+	request("GET", rowPath(id), "reader-no-groups", "", 200, nil)
+	// A schema collision must be rejected by the migration-managed catalog.
+	if _, err := db.Exec(ctx, `UPDATE catalog_tables SET logical_name='crmbaseentity' WHERE id=$1`, f.childTable); err == nil {
+		t.Fatal("reserved entity type accepted")
+	}
+}

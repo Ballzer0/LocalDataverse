@@ -121,7 +121,15 @@ type RecordUpsert struct {
 // GrantUserReadShare is a typed internal operation. Only exact GUIDs
 // and a systemusers recipient are accepted; no other rights are modeled.
 type GrantUserReadShare struct {
-	Source, Recipient RecordReference
+	// Exactly one source form is allowed. TypedSource addresses the
+	// action's entity type and primary property, not a guessed plural.
+	Source, Recipient        RecordReference
+	TypedSource              *TypedRecordTarget
+	RecipientPrimaryProperty string
+}
+
+type TypedRecordTarget struct {
+	LogicalName, PrimaryProperty, ID string
 }
 
 // CustomMutation is a closed union at the transaction boundary. Exactly

@@ -117,7 +117,7 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 	// The inherited identity type is emitted once, not as a new entity set.
 	for _, set := range sets {
 		if set.InheritedPrincipalKey {
-			base := csdlRecordType{Name: "principal", Key: csdlKey("ownerid"),
+			base := csdlRecordType{Name: "principal", BaseType: crmTypeNamespace + "crmbaseentity", Key: csdlKey("ownerid"),
 				Properties: []csdlRecordProperty{{Name: "ownerid", Type: "Edm.Guid", Nullable: "false",
 					Annotations: []csdlPropertyAnnotation{{Term: "Org.OData.Core.V1.Permissions", EnumMember: "Org.OData.Core.V1.Permission/Read"}}}}}
 			if err := typeEncoder.Encode(base); err != nil {
@@ -127,7 +127,10 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 		}
 	}
 	for _, set := range sets {
-		typ := csdlRecordType{Name: set.LogicalName, Key: csdlKey(set.PrimaryKey)}
+		if set.LogicalName == "crmbaseentity" {
+			return "", fmt.Errorf("record model collides with abstract platform type")
+		}
+		typ := csdlRecordType{Name: set.LogicalName, BaseType: crmTypeNamespace + "crmbaseentity", Key: csdlKey(set.PrimaryKey)}
 		if set.InheritedPrincipalKey {
 			typ.BaseType = crmTypeNamespace + "principal"
 			typ.Key = nil

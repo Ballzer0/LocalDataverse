@@ -13,7 +13,16 @@ func validGrantUserReadShare(c records.GrantUserReadShare) bool {
 	exact := func(r records.RecordReference) bool {
 		return r.EntitySet != "" && validCustomGUID(r.ID) && r.Alternate == nil && r.PriorCreate == 0
 	}
-	return exact(c.Source) && exact(c.Recipient) && c.Recipient.EntitySet == "systemusers"
+	if !exact(c.Recipient) || c.Recipient.EntitySet != "systemusers" ||
+		(c.RecipientPrimaryProperty != "" && c.RecipientPrimaryProperty != "systemuserid" && c.RecipientPrimaryProperty != "ownerid") {
+		return false
+	}
+	if c.TypedSource == nil {
+		return exact(c.Source)
+	}
+	t := c.TypedSource
+	return c.RecipientPrimaryProperty != "" && c.Source.EntitySet == "" && c.Source.ID == "" && c.Source.Alternate == nil && c.Source.PriorCreate == 0 &&
+		recordIdentifier.MatchString(t.LogicalName) && recordIdentifier.MatchString(t.PrimaryProperty) && validCustomGUID(t.ID)
 }
 
 // Source authorization and locking precede recipient resolution. Only a
@@ -23,7 +32,29 @@ func grantOwnedUserReadShare(ctx context.Context, tx pgx.Tx, p security.Principa
 	if !validGrantUserReadShare(c) {
 		return records.ErrInvalidUpdate
 	}
+	if t := c.TypedSource; t != nil {
+		// The key name is checked against the catalog in this same
+		// transaction; logical name and EntitySetName need not match.
+		err := tx.QueryRow(ctx, `SELECT t.entity_set_name FROM public.catalog_tables t
+			JOIN public.catalog_record_routes r ON r.table_id=t.id
+			JOIN public.catalog_attributes a ON a.table_id=t.id AND a.logical_name=t.primary_id
+			WHERE t.logical_name=$1 AND t.primary_id=$2 AND a.is_primary_id
+			  AND a.attribute_type='Uniqueidentifier' AND NOT a.is_secured`, t.LogicalName, t.PrimaryProperty).Scan(&c.Source.EntitySet)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return records.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		c.Source.ID = t.ID
+	}
 	entitySet := c.Source.EntitySet
+	// Only routable custom record sets are supported. A typed action
+	// cannot expose a migration row whose set cannot be addressed by
+	// the ordinary read API, or shadow the dedicated Accounts backend.
+	if !recordIdentifier.MatchString(entitySet) || entitySet == "accounts" {
+		return records.ErrNotFound
+	}
 	route, err := loadCustomRouteMode(ctx, tx, p, entitySet, "read", true)
 	if err != nil {
 		return err
@@ -53,11 +84,11 @@ func grantOwnedUserReadShare(ctx context.Context, tx pgx.Tx, p security.Principa
 	if err != nil {
 		return err
 	}
-	_, enabled, err := loadDirectory(ctx, tx, p, c.Recipient.EntitySet)
+	directory, enabled, err := loadDirectory(ctx, tx, p, c.Recipient.EntitySet)
 	if err != nil {
 		return err
 	}
-	if !enabled {
+	if !enabled || (c.RecipientPrimaryProperty == "ownerid" && !directory.directory.principalKey) {
 		return records.ErrNotFound
 	}
 	facts, err := lockActivePrincipalOwnership(ctx, tx, c.Recipient.ID)
