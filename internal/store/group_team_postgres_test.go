@@ -26,7 +26,7 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	}
 	exec(`DELETE FROM principal_roles WHERE principal_id=$1 AND role_id=$2`, lifecycleReaderID, lifecycleRole)
 	defer func() {
-		exec(`UPDATE catalog_record_routes SET require_registered_teams=false WHERE table_id=$1`, lifecycleTableID)
+		exec(`UPDATE catalog_record_routes SET require_registered_teams=false,allow_owned_assign_user=false,allow_owned_assign_team=false WHERE table_id=$1`, lifecycleTableID)
 		exec(`DELETE FROM record_data.runtime_lifecycle_rows WHERE id IN ($1,$2)`, lifecycleRowID, legacyRow)
 		exec(`DELETE FROM group_roles WHERE group_id IN ($1,$2)`, group, legacy)
 		exec(`INSERT INTO principal_roles VALUES($1,$2)`, lifecycleReaderID, lifecycleRole)

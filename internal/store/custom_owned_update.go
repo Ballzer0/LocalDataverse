@@ -105,7 +105,7 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 // Write scope is always applied here, including in upserts.
 func updateOwnedFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, where string, args []any, fields []customWriteField, version *string) (string, error) {
 	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
-	where += " AND " + ownedWritePredicate(p, entitySet, route, &args)
+	where += " AND " + ownedScalarWritePredicate(p, entitySet, route, &args)
 	if err := requireOwnedVersion(ctx, tx, route, where, args, version); err != nil {
 		return "", err
 	}

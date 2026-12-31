@@ -42,7 +42,7 @@ func TestRowScopesMatchPerRecordPolicy(t *testing.T) {
 		if r.OrganizationOwned {
 			return false
 		}
-		if s.Shared && r.Shared || s.Own && r.OwnerID == p.ID || slices.Contains(s.OwnerTeams, r.OwnerTeam) || slices.Contains(s.LocalUnits, r.BusinessUnit) || slices.Contains(s.DeepUnits, r.BusinessUnit) {
+		if s.ShareOperation != "" && r.Shared || s.Own && r.OwnerID == p.ID || slices.Contains(s.OwnerTeams, r.OwnerTeam) || slices.Contains(s.LocalUnits, r.BusinessUnit) || slices.Contains(s.DeepUnits, r.BusinessUnit) {
 			return true
 		}
 		for _, bu := range r.Ancestors {
@@ -93,4 +93,24 @@ func TestRowScopesMatchPerRecordPolicy(t *testing.T) {
 	matrix(Principal{ID: "u", Admin: true})
 	matrix(Principal{Admin: true})
 	matrix(Principal{ID: "u"})
+}
+
+// The scalar-only scope can consume a matching Write fact, never one
+// for Read. Team-only Basic retains its existing conservative semantics.
+func TestScalarWriteShareScope(t *testing.T) {
+	for _, tc := range []struct {
+		team                 string
+		direct, member, want bool
+	}{
+		{"", false, false, true}, {"t", false, true, false}, {"t", true, true, true}, {"t", true, false, false},
+	} {
+		p := Principal{ID: "u", Grants: []Grant{{Entity: "rows", Operation: "write", Depth: "basic", Team: tc.team, DirectBasic: tc.direct}}}
+		if tc.member {
+			p.Teams = []string{"t"}
+		}
+		got := ScopeForScalarWrite(p, "rows")
+		if (got.ShareOperation == "write") != tc.want || got.ShareOperation == "read" || ScopeForWrite(p, "rows").ShareOperation != "" || ScopeForRead(p, "rows").ShareOperation != "" {
+			t.Fatalf("invalid share scope %+v %+v", tc, got)
+		}
+	}
 }

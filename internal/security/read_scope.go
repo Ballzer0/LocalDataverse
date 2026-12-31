@@ -3,41 +3,49 @@ package security
 // RowScope is the union of independent, applicable operation grants. SQL callers
 // can use it to restrict rows before counts, ordering and pagination. An
 // owner-team-only grant must never lend its scope to another team or record
-// owned by the caller. Shared permits matching operation-specific sharing
+// owned by the caller. ShareOperation identifies the exact operation-specific sharing
 // facts, but never by itself supplies a table privilege.
 type RowScope struct {
-	Granted, Global, Own, Shared      bool
+	Granted, Global, Own              bool
+	ShareOperation                    string
 	LocalUnits, DeepUnits, OwnerTeams []string
 }
 
 func ScopeForRead(p Principal, entity string) RowScope {
-	return scopeForOperation(p, entity, "read")
+	return scopeForOperation(p, entity, "read", true)
 }
 
 // Delete has no share facts yet. A read share must never become a delete
 // grant, even when the caller separately holds table-level Delete.
 func ScopeForDelete(p Principal, entity string) RowScope {
-	return scopeForOperation(p, entity, "delete")
+	return scopeForOperation(p, entity, "delete", false)
 }
 
-// Write shares are not modeled yet. Read shares cannot authorize changes.
+// Assignment and other non-scalar write dependencies remain scoped
+// to ordinary Write grants. A scalar share cannot authorize them.
 func ScopeForWrite(p Principal, entity string) RowScope {
-	return scopeForOperation(p, entity, "write")
+	return scopeForOperation(p, entity, "write", false)
+}
+
+// ScopeForScalarWrite permits exact Write shares only on opted-in scalar
+// update paths. The ordinary table-level Write grant is still required.
+func ScopeForScalarWrite(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "write", true)
 }
 
 // Assignment needs an independent Assign row scope; a Read share
 // cannot supply it. The mutation separately requires Read and Write.
 func ScopeForAssign(p Principal, entity string) RowScope {
-	return scopeForOperation(p, entity, "assign")
+	return scopeForOperation(p, entity, "assign", false)
 }
 
 // Sharing needs an independent Share scope, never a read-share-derived
 // Share entitlement. The mutation separately checks source Read.
 func ScopeForShare(p Principal, entity string) RowScope {
-	return scopeForOperation(p, entity, "share")
+	return scopeForOperation(p, entity, "share", false)
 }
 
-func scopeForOperation(p Principal, entity, operation string) RowScope {
+func scopeForOperation(p Principal, entity, operation string, allowShares bool) RowScope {
 	var s RowScope
 	if p.ID == "" || entity == "" {
 		return s
@@ -64,7 +72,9 @@ func scopeForOperation(p Principal, entity, operation string) RowScope {
 		}
 		if g.Team == "" || g.DirectBasic {
 			s.Own = true
-			s.Shared = operation == "read"
+			if allowShares {
+				s.ShareOperation = operation
+			}
 		}
 		for _, team := range p.Teams {
 			if team != "" && (g.Team == "" || g.Team == team) && !teams[team] {

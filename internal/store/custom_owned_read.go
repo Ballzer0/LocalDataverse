@@ -58,6 +58,17 @@ func ownedWritePredicate(p security.Principal, entity string, route customRoute,
 	return ownedRowPredicate(p, route, security.ScopeForWrite(p, entity), args)
 }
 
+// Scalar updates are the only route that may consume a Write share
+// in this slice. Assignment and future relationship effects keep
+// their existing independent ordinary Write dependencies.
+func ownedScalarWritePredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
+	scope := security.ScopeForWrite(p, entity)
+	if route.writeShares && route.ownedLifecycle && route.registeredTeams {
+		scope = security.ScopeForScalarWrite(p, entity)
+	}
+	return ownedRowPredicate(p, route, scope, args)
+}
+
 func ownedRowPredicate(p security.Principal, route customRoute, scope security.RowScope, args *[]any) string {
 	const owner = customRecordSource + `._ldv_owner_id`
 	const team = customRecordSource + `._ldv_owner_team`
@@ -98,7 +109,7 @@ func ownedRowPredicate(p security.Principal, route customRoute, scope security.R
 	if len(scope.DeepUnits) > 0 {
 		classes = append(classes, bu+" IN (WITH RECURSIVE descendants(id) AS (SELECT id FROM public.business_units WHERE id::text=ANY("+bind(scope.DeepUnits)+"::text[]) UNION SELECT child.id FROM public.business_units child JOIN descendants parent ON child.parent_id=parent.id) SELECT id FROM descendants)")
 	}
-	if scope.Shared {
+	if scope.ShareOperation == "read" || (scope.ShareOperation == "write" && route.writeShares && route.ownedLifecycle && route.registeredTeams) {
 		// A share is scoped to the immutable catalog table ID and native
 		// record key, never just the GUID or a caller-controlled alias.
 		grantee := "(NOT sh.grantee_is_team AND sh.grantee_id::text=" + bind(p.ID) + "::text)"
@@ -110,7 +121,11 @@ func ownedRowPredicate(p security.Principal, route customRoute, scope security.R
 			grantee += " OR (" + teamShare + ")"
 		}
 		key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
-		classes = append(classes, "EXISTS(SELECT 1 FROM public.custom_record_shares sh WHERE sh.table_id="+bind(route.tableID)+"::uuid AND sh.record_id="+key+" AND sh.operation='read' AND ("+grantee+"))")
+		share := "EXISTS(SELECT 1 FROM public.custom_record_shares sh WHERE sh.table_id=" + bind(route.tableID) + "::uuid AND sh.record_id=" + key + " AND sh.operation=" + bind(scope.ShareOperation) + "::text AND (" + grantee + ")"
+		if route.ownedLifecycle {
+			share += " AND sh.lifecycle AND EXISTS(SELECT 1 FROM ldv_internal.custom_record_identities ri WHERE ri.table_id=sh.table_id AND ri.record_id=sh.record_id AND ri.generation_id=sh.lifecycle_generation)"
+		}
+		classes = append(classes, share+")")
 	}
 	if len(classes) == 0 {
 		return "(" + valid + " AND FALSE)"

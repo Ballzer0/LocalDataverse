@@ -362,4 +362,63 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	if err := operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row).Scan(&after); err != nil || after != generation {
 		t.Fatalf("revoke changed source identity %s %v", after, err)
 	}
+
+	// Write shares are migration-controlled facts, not generic runtime
+	// DML. Verify authorization under the actual restricted service.
+	exec(`UPDATE catalog_record_routes SET allow_owned_write_shares=true WHERE table_id=$1`, lifecycleTableID)
+	defer func() {
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id IN ($3,$4) AND operation='write'`, lifecycleTableID, row, member, team)
+		exec(`UPDATE catalog_record_routes SET allow_owned_write_shares=false WHERE table_id=$1`, lifecycleTableID)
+	}()
+	writeShare := func(recipient string, asTeam bool) {
+		t.Helper()
+		exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,$4,'write',true,$5)`, lifecycleTableID, row, recipient, asTeam, generation)
+	}
+	update := func(who security.Principal, title string, want error) {
+		t.Helper()
+		err := runtime.UpdateCustomRecord(ctx, who, lifecycleSet, row, records.RecordUpdate{ConditionalPatch: true, Fields: map[string]records.Scalar{"title": records.TextValue(title)}}, nil)
+		if !errors.Is(err, want) {
+			t.Fatalf("write share update %v want %v", err, want)
+		}
+	}
+	writeShare(member, false)
+	direct, err := runtime.Principal(ctx, member, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update(direct, "direct-write-without-read", nil)
+	read(nil, records.ErrNotFound)
+	// The fixture's composite alternate key includes the secured note,
+	// so the valid alternate-key Read-intersection case lives in the
+	// HTTP replay. Here verify the actual restricted service field gate.
+	if err := runtime.UpdateCustomRecord(ctx, direct, lifecycleSet, row, records.RecordUpdate{Fields: map[string]records.Scalar{"note": records.TextValue("denied")}}, nil); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("secured field via Write share %v", err)
+	}
+	// Revoke exact direct Write even without a Read fact; the team's
+	// user twin Read share on the same record remains untouched.
+	directRev := records.CustomMutation{RevokeRead: &records.ReadShareTarget{Source: m.GrantRead.Source, Recipient: records.RecordReference{EntitySet: "systemusers", ID: member}}}
+	if err := revoke(directRev); err != nil {
+		t.Fatal(err)
+	}
+	update(direct, "must-not-write", records.ErrNotFound)
+	writeShare(team, true)
+	p, err = runtime.Principal(ctx, member, []string{group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	update(p, "mapped-write", nil)
+	update(direct, "must-not-write", records.ErrNotFound)
+	// A systemuser with the same GUID as the grantee team still lacks Write.
+	update(collision, "must-not-write", records.ErrNotFound)
+	if err := revoke(rev); err != nil {
+		t.Fatal(err)
+	}
+	update(p, "must-not-write", records.ErrNotFound)
+	var title string
+	if err := operator.pool.QueryRow(ctx, `SELECT title FROM record_data.runtime_lifecycle_rows WHERE id=$1`, row).Scan(&title); err != nil || title != "mapped-write" {
+		t.Fatalf("wrong final write share row %s %v", title, err)
+	}
+	if _, err := runtime.CustomRecord(ctx, collision, lifecycleSet, row, nil); err != nil {
+		t.Fatalf("user twin Read lost %v", err)
+	}
 }

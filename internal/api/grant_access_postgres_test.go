@@ -239,6 +239,7 @@ func testGrantAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	request("GET", rowPath(id), "reader-no-groups", "", 200, nil)
 	revoke("admin", userRev, 204)
 	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
+	testScalarWriteSharesHTTP(t, ctx, db, request, base, f, id)
 	// A schema collision must be rejected by the migration-managed catalog.
 	if _, err := db.Exec(ctx, `UPDATE catalog_tables SET logical_name='crmbaseentity' WHERE id=$1`, f.childTable); err == nil {
 		t.Fatal("reserved entity type accepted")
