@@ -349,6 +349,11 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 			return records.RecordPage{}, err
 		}
 	}
+	if options.AssociatedNavigation {
+		if err := addOwnershipNavigationAnnotations(ctx, tx, route, projected, page.Rows); err != nil {
+			return records.RecordPage{}, err
+		}
+	}
 	if !route.directory.enabled() && (options.Formatted || options.LookupRequested()) {
 		if err := addLookupAnnotations(ctx, tx, p, route, projected, page.Rows, options); err != nil {
 			return records.RecordPage{}, err
@@ -720,6 +725,9 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 	}
 	out, err = appendDirectoryReadSets(ctx, tx, out)
 	if err != nil {
+		return nil, err
+	}
+	if err := addOwnershipNavigationBindings(ctx, tx, out); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

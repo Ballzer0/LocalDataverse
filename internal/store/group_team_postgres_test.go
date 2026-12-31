@@ -255,9 +255,28 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if err != nil || len(row.Values) != 2 || row.Values["name"].Value() != "Runtime BU" {
 		t.Fatalf("restricted BU directory %+v %v", row, err)
 	}
+	exec(`UPDATE catalog_attributes SET allow_ownership_navigation_read=true WHERE table_id=$1 AND logical_name='owningbusinessunit'`, lifecycleTableID)
+	address := records.RecordReference{EntitySet: lifecycleSet, ID: legacyRow}
+	member, err := runtime.CustomRecordMember(annCtx, dirPrincipal, address, "owningbusinessunit", map[string]bool{"name": true}, records.PageRequest{Top: -1, PageSize: 1}, false)
+	if err != nil || member.Related == nil || member.Related.Record == nil || member.Related.Record.Values["businessunitid"].Value() != bu || member.Related.Record.Values["name"].Value() != "Runtime BU" {
+		t.Fatalf("restricted BU navigation %+v %v", member, err)
+	}
+	expanded, err := runtime.CustomExpandedRecord(annCtx, dirPrincipal, address, map[string]bool{"_owningbusinessunit_value": true}, []records.RecordExpansion{{Name: "owningbusinessunit", Selected: map[string]bool{"name": true}, Top: -1}}, 1)
+	if err != nil || expanded.Related["owningbusinessunit"].Record == nil || expanded.Related["owningbusinessunit"].Record.Values["name"].Value() != "Runtime BU" ||
+		expanded.Record.LookupIdentities["_owningbusinessunit_value"].Navigation != "owningbusinessunit" {
+		t.Fatalf("restricted expanded ownership %+v %v", expanded, err)
+	}
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='businessunits'`, lifecycleRole)
+	dirPrincipal, err = runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtime.CustomRecordMember(annCtx, dirPrincipal, address, "owningbusinessunit", nil, records.PageRequest{Top: -1, PageSize: 1}, false); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("revoked target navigation %v", err)
+	}
 	// The real runtime role reads the registry but cannot change it or
 	// disable the identity guard, even before the trigger could fire.
-	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`, `UPDATE catalog_tables SET allow_bu_directory_read=false`, `UPDATE business_units SET directory_name='unauthorized'`} {
+	for _, q := range []string{`UPDATE group_teams SET active=true`, `ALTER TABLE group_teams DISABLE TRIGGER ldv_group_team_identity`, `UPDATE catalog_tables SET allow_team_directory_read=false`, `UPDATE catalog_tables SET allow_user_directory_read=false`, `UPDATE principals SET directory_fullname='unauthorized'`, `UPDATE catalog_tables SET allow_bu_directory_read=false`, `UPDATE business_units SET directory_name='unauthorized'`, `UPDATE catalog_attributes SET allow_ownership_navigation_read=false`} {
 		_, err = runtime.pool.Exec(ctx, q)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {

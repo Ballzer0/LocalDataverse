@@ -203,6 +203,7 @@ func testOwnershipProperties(t *testing.T, ctx context.Context, db *pgxpool.Pool
 	testTeamOwnershipFormatted(t, ctx, db, request, base, teamTable, f)
 	testUserOwnershipFormatted(t, ctx, db, request, base, userTable, teamTable, f)
 	testBusinessUnitDirectory(t, ctx, db, request, base, buTable, userBU, f)
+	testOwnershipNavigation(t, ctx, db, request, base, userTable, teamTable, buTable, userBU, f)
 	get(key(91)+"/ownerid", "admin", 404)
 	request("PATCH", key(91), "admin", `{"ownerid":"`+readerID+`"}`, 400, http.Header{"If-Match": {"*"}})
 	request("PATCH", key(91), "admin", `{"ownerid@odata.bind":"/teams(`+mappedFixtureTeamID+`)"}`, 400, http.Header{"If-Match": {"*"}})

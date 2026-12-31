@@ -160,6 +160,16 @@ func (s *Store) CustomRecordMember(ctx context.Context, p security.Principal, ad
 	if err != nil {
 		return out, err
 	}
+	if related, handled, err := readOwnershipNavigation(ctx, tx, p, source, address, name, selected, collectionOnly); handled {
+		if err != nil {
+			return out, err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return out, err
+		}
+		out.Related = &related
+		return out, nil
+	}
 	// Resolve by migration-owned metadata first, not by the success or
 	// failure of a field projection. This also reserves denied and null
 	// scalar properties against colliding navigation names.
@@ -284,6 +294,9 @@ func (s *Store) CustomExpandedRecord(ctx context.Context, p security.Principal, 
 // neither member of the response can come from a different record snapshot.
 func readRelatedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, address records.RecordReference, navigation string, selected map[string]bool, pageRequest records.PageRequest, collectionOnly bool) (records.RelatedRecord, error) {
 	var out records.RelatedRecord
+	if related, handled, err := readOwnershipNavigation(ctx, tx, p, source, address, navigation, selected, collectionOnly); handled {
+		return related, err
+	}
 	lookup, err := loadLookupRoute(ctx, tx, source.tableID, navigation)
 	if err != nil {
 		return out, err

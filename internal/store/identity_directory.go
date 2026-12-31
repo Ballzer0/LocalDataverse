@@ -41,14 +41,14 @@ func directoryFor(set string) directorySpec {
 func (d directorySpec) enabled() bool { return d.entitySet != "" }
 
 // Both service model and execution validate the same fixed migration
-// metadata. Values $1 and $2 are the descriptor's primary and name.
+// metadata. Each directory opt-in constrains the exact table identity.
 const directoryValidSQL = `NOT EXISTS(SELECT 1 FROM catalog_record_routes r WHERE r.table_id=t.id)
     AND (SELECT count(*) FROM catalog_attributes a WHERE a.table_id=t.id)=2
     AND EXISTS(SELECT 1 FROM catalog_attributes a WHERE a.table_id=t.id
-        AND a.logical_name=$1 AND a.attribute_type='Uniqueidentifier'
+        AND a.logical_name=t.primary_id AND a.attribute_type='Uniqueidentifier'
         AND a.is_primary_id AND NOT a.is_secured)
     AND EXISTS(SELECT 1 FROM catalog_attributes a WHERE a.table_id=t.id
-        AND a.logical_name=$2 AND a.attribute_type='String' AND NOT a.is_primary_id)
+        AND a.logical_name=t.primary_name AND a.attribute_type='String' AND NOT a.is_primary_id)
     AND NOT EXISTS(SELECT 1 FROM catalog_attributes a WHERE a.table_id=t.id
         AND (a.allow_custom_create OR a.allow_custom_update OR a.allow_lookup_property_read
              OR a.allow_multiselect_read OR a.allow_ownership_property_read))`
@@ -63,7 +63,7 @@ func loadDirectory(ctx context.Context, tx pgx.Tx, p security.Principal, entityS
 	var route customRoute
 	var valid bool
 	err := tx.QueryRow(ctx, `SELECT t.id::text,`+directoryValidSQL+`
-        FROM catalog_tables t WHERE t.`+spec.flag, spec.primary, spec.name).Scan(&route.tableID, &valid)
+        FROM catalog_tables t WHERE t.`+spec.flag).Scan(&route.tableID, &valid)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, false, nil
 	}
@@ -86,7 +86,7 @@ func appendDirectoryReadSets(ctx context.Context, tx pgx.Tx, sets []records.Read
 		spec := directoryFor(entitySet)
 		var enabled bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_tables t
-            WHERE t.`+spec.flag+` AND `+directoryValidSQL+`)`, spec.primary, spec.name).Scan(&enabled)
+            WHERE t.`+spec.flag+` AND `+directoryValidSQL+`)`).Scan(&enabled)
 		if err != nil {
 			return nil, err
 		}

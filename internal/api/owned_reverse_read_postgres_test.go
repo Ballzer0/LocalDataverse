@@ -14,8 +14,8 @@ import (
 )
 
 type ownedReverseFixture struct {
-	childTable, parentTable, lookup, relationship, directRole, childSet, groupRole string
-	id                                                                             func(int) string
+	childTable, parentTable, lookup, relationship, directRole, childSet, groupRole, origin string
+	id                                                                                     func(int) string
 }
 
 // Exercise the reverse of the previously validated forward fixture while

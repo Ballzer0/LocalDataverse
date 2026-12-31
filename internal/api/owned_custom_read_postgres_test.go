@@ -499,7 +499,7 @@ func testOwnedCustomReads(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	testOwnedReverseCollections(t, ctx, db, request, base, ownedReverseFixture{childTable: table, parentTable: otherTable, lookup: lookupID, relationship: relationshipID, directRole: directRole, childSet: setName, groupRole: groupRole, id: id})
 	testOwnedManyToMany(t, ctx, db, request, base, origin, ownedReverseFixture{childTable: table, parentTable: otherTable, lookup: lookupID, relationship: relationshipID, directRole: directRole, childSet: setName, groupRole: groupRole, id: id})
 	testOwnedLookupProperties(t, ctx, db, request, base, ownedReverseFixture{childTable: table, parentTable: otherTable, lookup: lookupID, relationship: relationshipID, directRole: directRole, childSet: setName, groupRole: groupRole, id: id})
-	testOwnedLifecycleReads(t, ctx, db, request, base, ownedReverseFixture{childTable: table, parentTable: otherTable, lookup: lookupID, relationship: relationshipID, directRole: directRole, childSet: setName, groupRole: groupRole, id: id})
+	testOwnedLifecycleReads(t, ctx, db, request, base, ownedReverseFixture{childTable: table, parentTable: otherTable, lookup: lookupID, relationship: relationshipID, directRole: directRole, childSet: setName, groupRole: groupRole, origin: origin, id: id})
 	_, _ = get(key(1)+"/parent", "admin", 404)
 	request("PATCH", key(1), "admin", `{"title":"no"}`, 404, nil)
 	request("POST", path, "admin", `{"title":"no"}`, 404, nil)
