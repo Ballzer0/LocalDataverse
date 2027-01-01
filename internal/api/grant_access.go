@@ -15,11 +15,12 @@ import (
 
 const (
 	grantAccessAction  = "GrantAccess"
+	modifyAccessAction = "ModifyAccess"
 	revokeAccessAction = "RevokeAccess"
 )
 
 func isShareAction(path string) bool {
-	return path == grantAccessAction || path == revokeAccessAction
+	return path == grantAccessAction || path == modifyAccessAction || path == revokeAccessAction
 }
 
 // Microsoft's sample sends If-None-Match: null. It has no record-version
@@ -143,7 +144,7 @@ func decodeShareAction(w http.ResponseWriter, r *http.Request, action string) (r
 	}
 	var rights records.ShareRights
 	recipientRaw := obj["Revokee"]
-	if action == grantAccessAction {
+	if action != revokeAccessAction {
 		access, ok := actionObject(obj["PrincipalAccess"], 2)
 		if !ok {
 			return records.CustomMutation{}, false
@@ -181,7 +182,11 @@ func decodeShareAction(w http.ResponseWriter, r *http.Request, action string) (r
 	if action == revokeAccessAction {
 		return records.CustomMutation{RevokeShare: share}, true
 	}
-	return records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: *share, Rights: rights}}, true
+	grant := &records.ShareGrant{ShareTarget: *share, Rights: rights}
+	if action == modifyAccessAction {
+		return records.CustomMutation{ModifyShare: grant}, true
+	}
+	return records.CustomMutation{GrantShare: grant}, true
 }
 
 // Only the explicitly implemented rights are accepted, in either order.

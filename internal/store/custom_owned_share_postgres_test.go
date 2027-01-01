@@ -7,6 +7,7 @@ import (
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
 	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/jackc/pgx/v5"
 )
 
 func testOwnedUserReadShare(t *testing.T, ctx context.Context, operator, runtime *Store, bu, row string) {
@@ -463,4 +464,85 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	if _, err := runtime.CustomRecord(ctx, collision, lifecycleSet, row, nil); err != nil {
 		t.Fatalf("user twin Read lost %v", err)
 	}
+	// Restricted runtime ModifyAccess should replace only the target kind,
+	// not a same-GUID user's unrelated Read fact.
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_team_read=true WHERE table_id=$1`, lifecycleTableID)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_grant_team_read=false WHERE table_id=$1`, lifecycleTableID)
+	modify := records.CustomMutation{ModifyShare: &records.ShareGrant{ShareTarget: m.GrantShare.ShareTarget, Rights: records.ShareRead}}
+	applyModify := func(want error) {
+		t.Helper()
+		_, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{modify})
+		if !errors.Is(err, want) {
+			t.Fatalf("restricted ModifyAccess: %v want %v", err, want)
+		}
+	}
+	writeShare(team, true)
+	applyModify(records.ErrNotFound)
+	exec(`UPDATE catalog_record_routes SET allow_owned_modify_share=true WHERE table_id=$1`, lifecycleTableID)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_modify_share=false WHERE table_id=$1`, lifecycleTableID)
+	probePrune := func(gen, recipient string, isTeam, keepRead, keepWrite bool) {
+		t.Helper()
+		var got bool
+		if err := runtime.pool.QueryRow(ctx, `SELECT ldv_internal.prune_owned_share($1,$2,$3,$4,$5,$6,$7)`, lifecycleTableID, row, gen, recipient, isTeam, keepRead, keepWrite).Scan(&got); err != nil || got {
+			t.Fatalf("invalid prune %t %v", got, err)
+		}
+	}
+	probePrune(member, team, true, true, false)      // stale generation
+	probePrune(generation, group, true, true, false) // wrong local identity
+	probePrune(generation, team, true, false, false) // zero mask
+	exec(`UPDATE group_teams SET active=false WHERE id=$1`, team)
+	probePrune(generation, team, true, true, false)
+	exec(`UPDATE group_teams SET active=true WHERE id=$1`, team)
+	update(p, "before-replacement", nil)
+	// Two concurrent identical replacements must leave precisely Read.
+	startModify := make(chan struct{})
+	finishModify := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-startModify
+			_, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{modify})
+			finishModify <- err
+		}()
+	}
+	close(startModify)
+	for i := 0; i < 2; i++ {
+		if err := <-finishModify; err != nil {
+			t.Fatalf("concurrent modify %v", err)
+		}
+	}
+	read([]string{group}, nil)
+	update(p, "must-not-write", records.ErrNotFound)
+	// Establish an old RR snapshot while this exact recipient has Read
+	// only, then grant Write in another transaction. Replacing with Read
+	// in the stale snapshot must not silently retain the new Write fact.
+	stale, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stale.Rollback(ctx)
+	var oldCount int
+	if err = stale.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND grantee_is_team`, lifecycleTableID, row, team).Scan(&oldCount); err != nil || oldCount != 1 {
+		t.Fatalf("stale snapshot %d %v", oldCount, err)
+	}
+	teamWrite := records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: m.GrantShare.ShareTarget, Rights: records.ShareWrite}}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{teamWrite}); err != nil {
+		t.Fatalf("concurrent grant %v", err)
+	}
+	if err = changeOwnedShare(ctx, stale, source, modify.ModifyShare.ShareTarget, records.ShareRead, shareModify); !customSerializationFailure(err) {
+		t.Fatalf("stale replacement must serialize: %v", err)
+	}
+	if err = stale.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	applyModify(nil)
+	update(p, "must-not-write", records.ErrNotFound)
+	read(nil, records.ErrNotFound)
+	if _, err := runtime.CustomRecord(ctx, collision, lifecycleSet, row, nil); err != nil {
+		t.Fatalf("modify affected user twin %v", err)
+	}
+	if err := revoke(rev); err != nil {
+		t.Fatal(err)
+	}
+	applyModify(records.ErrNotFound)
+
 }

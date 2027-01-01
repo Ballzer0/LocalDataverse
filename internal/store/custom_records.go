@@ -363,11 +363,11 @@ func readCustomRouteByKey(ctx context.Context, tx pgx.Tx, p security.Principal, 
 }
 
 type customRoute struct {
-	tableID, relation, primary                                                                string
-	versioned                                                                                 bool
-	directory                                                                                 directorySpec
-	ownedRead, ownedLifecycle, registeredTeams                                                bool
-	assignUser, assignTeam, grantUserRead, grantTeamRead, revokeRead, writeShares, grantWrite bool
+	tableID, relation, primary                                                                             string
+	versioned                                                                                              bool
+	directory                                                                                              directorySpec
+	ownedRead, ownedLifecycle, registeredTeams                                                             bool
+	assignUser, assignTeam, grantUserRead, grantTeamRead, revokeRead, writeShares, grantWrite, modifyShare bool
 }
 
 func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string) (customRoute, error) {
@@ -381,9 +381,9 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	var route customRoute
 	var ownership string
 	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate, allowOwnedCreate, allowOwnedVersion bool
-	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create,r.allow_owned_version,r.require_registered_teams,r.allow_owned_assign_user,r.allow_owned_assign_team,r.allow_owned_grant_user_read,r.allow_owned_grant_team_read,r.allow_owned_revoke_read,r.allow_owned_write_shares,r.allow_owned_grant_write
+	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create,r.allow_owned_version,r.require_registered_teams,r.allow_owned_assign_user,r.allow_owned_assign_team,r.allow_owned_grant_user_read,r.allow_owned_grant_team_read,r.allow_owned_revoke_read,r.allow_owned_write_shares,r.allow_owned_grant_write,r.allow_owned_modify_share
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE t.entity_set_name=$1 AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams, &route.assignUser, &route.assignTeam, &route.grantUserRead, &route.grantTeamRead, &route.revokeRead, &route.writeShares, &route.grantWrite)
+		WHERE t.entity_set_name=$1 AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams, &route.assignUser, &route.assignTeam, &route.grantUserRead, &route.grantTeamRead, &route.revokeRead, &route.writeShares, &route.grantWrite, &route.modifyShare)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}

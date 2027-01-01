@@ -263,4 +263,5 @@ func testScalarWriteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.Po
 	request("POST", base+revokeAccessAction, "admin", revokeBody("owned_read_row", "id", id, mappedFixtureTeamID, "team", "teamid"), 204, nil)
 	count(0)
 	patch(path, "reader", `{"rank_code":99}`, 404)
+	testModifyAccessHTTP(t, ctx, db, request, base, f, id)
 }

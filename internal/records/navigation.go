@@ -157,6 +157,7 @@ type CustomMutation struct {
 	Create      *RecordCreate
 	Upsert      *RecordUpsert
 	GrantShare  *ShareGrant
+	ModifyShare *ShareGrant
 	RevokeShare *ShareTarget
 }
 

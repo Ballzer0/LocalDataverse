@@ -26,13 +26,21 @@ func validShareTarget(c records.ShareTarget) bool {
 		recordIdentifier.MatchString(t.LogicalName) && recordIdentifier.MatchString(t.PrimaryProperty) && validCustomGUID(t.ID)
 }
 
+type shareChangeKind uint8
+
+const (
+	shareGrant shareChangeKind = iota + 1
+	shareModify
+	shareRevoke
+)
+
 // Source authorization and locking precede recipient resolution. Only a
 // proven local user or registered team with underlying Read and every requested privilege is eligible
 // to receive a grant; revocation intentionally has no recipient eligibility gate.
 // No membership inference, field grants, cascading effects, or other
 // access rights are created.
-func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.ShareTarget, rights records.ShareRights, revoke bool) error {
-	if !validShareTarget(c) || (revoke && rights != 0) || (!revoke && !rights.Valid()) {
+func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.ShareTarget, rights records.ShareRights, kind shareChangeKind) error {
+	if !validShareTarget(c) || (kind != shareGrant && kind != shareModify && kind != shareRevoke) || (kind == shareRevoke && rights != 0) || (kind != shareRevoke && !rights.Valid()) {
 		return records.ErrInvalidUpdate
 	}
 	if t := c.TypedSource; t != nil {
@@ -68,8 +76,10 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	}
 	enabledForOperation := (rights&records.ShareRead == 0 || readEnabled) &&
 		(rights&records.ShareWrite == 0 || (route.writeShares && route.grantWrite))
-	if revoke {
+	if kind == shareRevoke {
 		enabledForOperation = route.revokeRead
+	} else if kind == shareModify {
+		enabledForOperation = enabledForOperation && route.modifyShare && route.revokeRead
 	}
 	if !route.ownedRead || !route.ownedLifecycle || !route.registeredTeams || !enabledForOperation {
 		return records.ErrNotFound
@@ -109,11 +119,24 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	if !enabled || (c.RecipientPrimaryProperty == "ownerid" && !directory.directory.principalKey) {
 		return records.ErrNotFound
 	}
+	// Serializing only on the physical row's lock is insufficient at
+	// repeatable read: sharing changes no record columns. Force an MVCC
+	// conflict on the exact identity so a stale snapshot cannot retain a
+	// recently added omitted right during replacement. This has no logical
+	// data/version effect and rolls back on denial.
+	var serialized bool
+	err = tx.QueryRow(ctx, `SELECT ldv_internal.serialize_owned_share_change($1::uuid,$2::uuid,$3::uuid)`, route.tableID, actual, generation).Scan(&serialized)
+	if err != nil {
+		return err
+	}
+	if !serialized {
+		return records.ErrNotFound
+	}
 	// Revocation removes an exact typed share fact, not the recipient's
 	// effective privileges. Do not require an active identity or role:
 	// otherwise revoked/disabled principals could retain dormant shares.
 	// Absent exact facts are indistinguishable from successful deletion.
-	if revoke {
+	if kind == shareRevoke {
 		var revoked bool
 		if err := tx.QueryRow(ctx, `SELECT ldv_internal.revoke_owned_read_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean)`,
 			route.tableID, actual, generation, c.Recipient.ID, c.Recipient.EntitySet == "teams").Scan(&revoked); err != nil {
@@ -154,6 +177,20 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 		return records.ErrInvalidUpdate
 	}
 	isTeam := c.Recipient.EntitySet == "teams"
+	if kind == shareModify {
+		// Prove an existing exact share and remove only omitted modeled
+		// rights before issuing the requested set. Any later failure rolls
+		// back this prune together with all earlier changeset operations.
+		var modified bool
+		err = tx.QueryRow(ctx, `SELECT ldv_internal.prune_owned_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean,$6::boolean,$7::boolean)`,
+			route.tableID, actual, generation, c.Recipient.ID, isTeam, rights&records.ShareRead != 0, rights&records.ShareWrite != 0).Scan(&modified)
+		if err != nil {
+			return err
+		}
+		if !modified {
+			return records.ErrNotFound
+		}
+	}
 	if rights&records.ShareRead != 0 {
 		var granted bool
 		if isTeam {

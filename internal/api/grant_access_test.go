@@ -165,7 +165,7 @@ func TestGrantAccessModel(t *testing.T) {
 				len(typ.Navs) == 1 && typ.Navs[0] == (named{"Principal", crmTypeNamespace + "crmbaseentity", "false"})
 		}
 	}
-	if !checked || len(doc.Schema.Actions) != 2 || len(doc.Schema.Imports) != 2 {
+	if !checked || len(doc.Schema.Actions) != 3 || len(doc.Schema.Imports) != 3 {
 		t.Fatal("missing action model")
 	}
 	a, imp := doc.Schema.Actions[0], doc.Schema.Imports[0]
@@ -175,7 +175,11 @@ func TestGrantAccessModel(t *testing.T) {
 		imp.Name != grantAccessAction || imp.Action != crmTypeNamespace+grantAccessAction {
 		t.Fatalf("invalid action model %+v %+v", a, imp)
 	}
-	rev, revImp := doc.Schema.Actions[1], doc.Schema.Imports[1]
+	mod, modImp := doc.Schema.Actions[1], doc.Schema.Imports[1]
+	if mod.Name != modifyAccessAction || mod.Bound == "true" || mod.Return != nil || len(mod.Params) != 2 || mod.Params[0] != a.Params[0] || mod.Params[1] != a.Params[1] || modImp.Name != modifyAccessAction || modImp.Action != crmTypeNamespace+modifyAccessAction {
+		t.Fatalf("invalid ModifyAccess model %+v %+v", mod, modImp)
+	}
+	rev, revImp := doc.Schema.Actions[2], doc.Schema.Imports[2]
 	if rev.Name != revokeAccessAction || rev.Bound == "true" || rev.Return != nil || len(rev.Params) != 2 ||
 		rev.Params[0] != (named{"Target", crmTypeNamespace + "crmbaseentity", "false"}) ||
 		rev.Params[1] != (named{"Revokee", crmTypeNamespace + "crmbaseentity", "false"}) ||
@@ -257,6 +261,19 @@ func TestShareRights(t *testing.T) {
 		m, ok := decodeShareAction(httptest.NewRecorder(), r, grantAccessAction)
 		if !ok || m.GrantShare == nil || m.GrantShare.Rights != want {
 			t.Fatalf("invalid decoded mask %s", mask)
+		}
+	}
+}
+
+func TestModifyAccessPayload(t *testing.T) {
+	good := grantBody("sample_item", "sample_id", rowID, readerID)
+	for mask, want := range map[string]records.ShareRights{"ReadAccess": records.ShareRead, "WriteAccess": records.ShareWrite, "ReadAccess, WriteAccess": records.ShareRead | records.ShareWrite, "None": 0, "DeleteAccess": 0, "ReadAccess, ReadAccess": 0} {
+		r := httptest.NewRequest("POST", base+modifyAccessAction, strings.NewReader(strings.Replace(good, "ReadAccess", mask, 1)))
+		r.Header.Set("Content-Type", "application/json")
+		m, ok := decodeShareAction(httptest.NewRecorder(), r, modifyAccessAction)
+		valid := want != 0
+		if ok != valid || (ok && (m.ModifyShare == nil || m.GrantShare != nil || m.RevokeShare != nil || m.ModifyShare.Rights != want)) {
+			t.Fatalf("incorrect modify payload %s %+v %t", mask, m, ok)
 		}
 	}
 }

@@ -248,6 +248,10 @@
   <Parameter Name="Target" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
   <Parameter Name="PrincipalAccess" Type="Microsoft.Dynamics.CRM.PrincipalAccess"/>
 </Action>
+<Action Name="ModifyAccess">
+  <Parameter Name="Target" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
+  <Parameter Name="PrincipalAccess" Type="Microsoft.Dynamics.CRM.PrincipalAccess"/>
+</Action>
 <Action Name="RevokeAccess">
   <Parameter Name="Target" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
   <Parameter Name="Revokee" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
@@ -259,6 +263,7 @@
 <EntitySet Name="GlobalOptionSetDefinitions" EntityType="Microsoft.Dynamics.CRM.OptionSetMetadataBase"/>
 <FunctionImport Name="WhoAmI" Function="Microsoft.Dynamics.CRM.WhoAmI"/>
 <ActionImport Name="GrantAccess" Action="Microsoft.Dynamics.CRM.GrantAccess"/>
+<ActionImport Name="ModifyAccess" Action="Microsoft.Dynamics.CRM.ModifyAccess"/>
 <ActionImport Name="RevokeAccess" Action="Microsoft.Dynamics.CRM.RevokeAccess"/>
 <!-- custom record sets -->
 </EntityContainer>
