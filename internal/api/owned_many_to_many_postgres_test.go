@@ -201,6 +201,10 @@ func testOwnedManyToMany(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatalf("denied edge mutation changed bridge: %d %v", edgeCount, err)
 	}
 	assertTitles(get(collection+query, "reader", 200), "own", "outside", "team")
+	// New owned mutation opt-in cannot make untracked legacy endpoints writable.
+	exec(`UPDATE catalog_many_to_many_relationships SET allow_owned_reference_write=true WHERE id=$1`, relationship)
+	request("POST", collection+"/$ref", "admin", `{"@odata.id":"`+origin+base+f.childSet+"("+f.id(3)+`)"}`, 404, nil)
+	exec(`UPDATE catalog_many_to_many_relationships SET allow_owned_reference_write=false WHERE id=$1`, relationship)
 	// Mixed ownership in both orientations, preserving the scoped
 	// endpoint on a direct or reversed edge.
 	exec(`DELETE FROM custom_record_shares WHERE table_id=$1`, f.parentTable)

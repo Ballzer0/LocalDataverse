@@ -101,6 +101,10 @@ func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Princi
 	} else if err := lockCustomRecordKey(ctx, tx, target, targetID); err != nil {
 		return err
 	}
+	return mutateBridgeEdge(ctx, tx, lookup, sourceID, targetID, remove)
+}
+
+func mutateBridgeEdge(ctx context.Context, tx pgx.Tx, lookup lookupRoute, sourceID, targetID string, remove bool) error {
 	relation := pgx.Identifier{"record_data", lookup.bridge}.Sanitize()
 	left, right := pgx.Identifier{lookup.bridgeSource}.Sanitize(), pgx.Identifier{lookup.bridgeTarget}.Sanitize()
 	if remove {
@@ -109,16 +113,20 @@ func changeManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Princi
 		if err := validateRecordEffectsOnOwnedRoutes(ctx, tx, "record_data", lookup.bridge, true); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, "DELETE FROM "+relation+" WHERE "+left+"=$1::uuid AND "+right+"=$2::uuid", sourceID, targetID)
+		tag, err := tx.Exec(ctx, "DELETE FROM ONLY "+relation+" WHERE "+left+"=$1::uuid AND "+right+"=$2::uuid", sourceID, targetID)
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
+		switch tag.RowsAffected() {
+		case 0:
 			return records.ErrNotFound
+		case 1:
+			return nil
+		default:
+			return fmt.Errorf("edge removal affected multiple rows")
 		}
-		return nil
 	}
-	_, err = tx.Exec(ctx, "INSERT INTO "+relation+" ("+left+","+right+") VALUES ($1::uuid,$2::uuid) ON CONFLICT ("+left+","+right+") DO NOTHING", sourceID, targetID)
+	_, err := tx.Exec(ctx, "INSERT INTO "+relation+" ("+left+","+right+") VALUES ($1::uuid,$2::uuid) ON CONFLICT ("+left+","+right+") DO NOTHING", sourceID, targetID)
 	return err
 }
 
@@ -135,6 +143,11 @@ func validateWritableBridge(ctx context.Context, tx pgx.Tx, lookup lookupRoute) 
         JOIN pg_catalog.pg_constraint k ON k.conrelid=c.oid
         WHERE n.nspname='record_data' AND c.relname=$1 AND c.relkind='r'
         AND a.attnotnull AND b.attnotnull
+        AND NOT c.relrowsecurity
+        AND (SELECT count(*) FROM pg_catalog.pg_constraint fk WHERE fk.conrelid=c.oid AND fk.contype='f')=2
+        AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint other WHERE other.conrelid=c.oid AND other.contype NOT IN ('p','u','f'))
+        AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger tg WHERE tg.tgrelid=c.oid AND NOT tg.tgisinternal)
+        AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_index idx WHERE idx.indrelid=c.oid AND (idx.indexprs IS NOT NULL OR idx.indpred IS NOT NULL))
         AND k.contype IN ('p','u') AND k.convalidated AND NOT k.condeferrable
         AND (k.conkey=ARRAY[a.attnum,b.attnum] OR k.conkey=ARRAY[b.attnum,a.attnum])
         AND (SELECT count(*) FROM pg_catalog.pg_attribute x
@@ -146,7 +159,7 @@ func validateWritableBridge(ctx context.Context, tx pgx.Tx, lookup lookupRoute) 
 		return err
 	}
 	if !valid {
-		return fmt.Errorf("writable many-to-many bridge requires a private two-column table with an immediate unique pair and no incoming foreign keys")
+		return fmt.Errorf("writable many-to-many bridge requires an isolated pure edge table with exactly two endpoint FKs, an immediate unique pair and no unrelated native effects")
 	}
 	return nil
 }

@@ -52,6 +52,16 @@ func ScopeForSharedAssign(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "assign", true)
 }
 
+// Relationship mutation scopes are ordinary operation rights only.
+// A Read or scalar Write share cannot supply Append or AppendTo.
+func ScopeForAppend(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "append", false)
+}
+
+func ScopeForAppendTo(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "appendto", false)
+}
+
 // Sharing needs an independent Share scope, never a read-share-derived
 // Share entitlement. The mutation separately checks source Read.
 func ScopeForShare(p Principal, entity string) RowScope {

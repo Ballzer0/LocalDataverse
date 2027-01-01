@@ -640,5 +640,6 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 
 	testTrackedDeleteShareRuntime(t, ctx, operator, runtime, source, member, team, group, sourceGroup, row)
 	testTrackedAssignShareRuntime(t, ctx, operator, runtime, source, member, team, group, row)
+	testOwnedManyToManyWriteRuntime(t, ctx, operator, runtime, source, member, row)
 
 }

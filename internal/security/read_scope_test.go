@@ -54,7 +54,7 @@ func TestRowScopesMatchPerRecordPolicy(t *testing.T) {
 	}
 	matrix := func(p Principal) {
 		t.Helper()
-		for _, operation := range []string{"read", "delete", "write", "assign"} {
+		for _, operation := range []string{"read", "delete", "write", "assign", "append", "appendto"} {
 			s := ScopeForRead(p, "rows")
 			if operation == "delete" {
 				s = ScopeForDelete(p, "rows")
@@ -62,6 +62,10 @@ func TestRowScopesMatchPerRecordPolicy(t *testing.T) {
 				s = ScopeForWrite(p, "rows")
 			} else if operation == "assign" {
 				s = ScopeForAssign(p, "rows")
+			} else if operation == "append" {
+				s = ScopeForAppend(p, "rows")
+			} else if operation == "appendto" {
+				s = ScopeForAppendTo(p, "rows")
 			}
 			if s.Granted != HasPrivilege(p, "rows", operation) {
 				t.Fatalf("grant mismatch: %+v", p)
@@ -88,6 +92,11 @@ func TestRowScopesMatchPerRecordPolicy(t *testing.T) {
 		a := g
 		a.Operation = "assign"
 		matrix(Principal{ID: "u", Teams: []string{"a", "b"}, Grants: []Grant{a, {Entity: "rows", Operation: "read", Depth: "global"}, {Entity: "rows", Operation: "write", Depth: "global"}}})
+		for _, op := range []string{"append", "appendto"} {
+			d := g
+			d.Operation = op
+			matrix(Principal{ID: "u", Teams: []string{"a", "b"}, Grants: []Grant{d, {Entity: "rows", Operation: "read", Depth: "global"}, {Entity: "rows", Operation: "write", Depth: "global"}}})
+		}
 
 	}
 	matrix(Principal{ID: "u", Admin: true})

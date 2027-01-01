@@ -20,7 +20,7 @@ func (s *Store) ChangeCustomCollectionReference(ctx context.Context, p security.
 }
 
 func changeCustomCollectionReference(ctx context.Context, tx pgx.Tx, p security.Principal, source records.RecordReference, navigation string, target records.RecordReference, remove bool) error {
-	parent, err := loadCustomRoute(ctx, tx, p, source.EntitySet, "read")
+	parent, err := loadCustomRouteMode(ctx, tx, p, source.EntitySet, "read", true)
 	if err != nil {
 		return err
 	}
@@ -35,10 +35,19 @@ func changeCustomCollectionReference(ctx context.Context, tx pgx.Tx, p security.
 		return records.ErrInvalidUpdate
 	}
 	if lookup.many {
+		if lookup.ownedWritable {
+			return changeOwnedManyToManyReference(ctx, tx, p, source, parent, lookup, target, remove)
+		}
+		if parent.ownedRead {
+			return records.ErrNotFound
+		}
 		if err := changeManyToManyReference(ctx, tx, p, source, parent, lookup, target, remove); err != nil {
 			return err
 		}
 		return nil
+	}
+	if parent.ownedRead {
+		return records.ErrNotFound
 	}
 	child, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "write")
 	if err != nil {
