@@ -244,6 +244,13 @@
   <Property Name="AccessMask" Type="Microsoft.Dynamics.CRM.AccessRights" Nullable="false"/>
   <NavigationProperty Name="Principal" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
 </ComplexType>
+<ComplexType Name="RetrieveSharedPrincipalsAndAccessResponse">
+  <Property Name="PrincipalAccesses" Type="Collection(Microsoft.Dynamics.CRM.PrincipalAccess)" Nullable="false"/>
+</ComplexType>
+<Function Name="RetrieveSharedPrincipalsAndAccess">
+  <Parameter Name="Target" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
+  <ReturnType Type="Microsoft.Dynamics.CRM.RetrieveSharedPrincipalsAndAccessResponse" Nullable="false"/>
+</Function>
 <Action Name="GrantAccess">
   <Parameter Name="Target" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
   <Parameter Name="PrincipalAccess" Type="Microsoft.Dynamics.CRM.PrincipalAccess"/>
@@ -262,6 +269,7 @@
 <EntitySet Name="RelationshipDefinitions" EntityType="Microsoft.Dynamics.CRM.RelationshipMetadataBase"/>
 <EntitySet Name="GlobalOptionSetDefinitions" EntityType="Microsoft.Dynamics.CRM.OptionSetMetadataBase"/>
 <FunctionImport Name="WhoAmI" Function="Microsoft.Dynamics.CRM.WhoAmI"/>
+<FunctionImport Name="RetrieveSharedPrincipalsAndAccess" Function="Microsoft.Dynamics.CRM.RetrieveSharedPrincipalsAndAccess"/>
 <ActionImport Name="GrantAccess" Action="Microsoft.Dynamics.CRM.GrantAccess"/>
 <ActionImport Name="ModifyAccess" Action="Microsoft.Dynamics.CRM.ModifyAccess"/>
 <ActionImport Name="RevokeAccess" Action="Microsoft.Dynamics.CRM.RevokeAccess"/>

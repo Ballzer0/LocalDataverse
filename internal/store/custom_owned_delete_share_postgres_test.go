@@ -126,6 +126,26 @@ func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, 
 	probe(generation, team, true)
 	grant.GrantShare.Recipient = records.RecordReference{EntitySet: "teams", ID: team}
 	apply(nil)
+	target := records.RecordReference{EntitySet: lifecycleSet, ID: id}
+	if _, err := runtime.SharedPrincipals(ctx, source, target); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("disabled inspection %v", err)
+	}
+	exec(`UPDATE catalog_record_routes SET allow_owned_inspect_shares=true WHERE table_id=$1`, lifecycleTableID)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_inspect_shares=false WHERE table_id=$1`, lifecycleTableID)
+	inspect := func(want int) {
+		t.Helper()
+		got, err := runtime.SharedPrincipals(ctx, source, target)
+		if err != nil || len(got) != want {
+			t.Fatalf("restricted shared principals %+v %v", got, err)
+		}
+		if want == 1 && (got[0].ID != team || got[0].LogicalName != "team" || got[0].Rights != records.ShareDelete) {
+			t.Fatalf("wrong restricted share %+v", got)
+		}
+	}
+	inspect(1)
+	if _, err := runtime.SharedPrincipals(ctx, recipient, target); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("recipient inspection without Share %v", err)
+	}
 	collision, err := runtime.Principal(ctx, team, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -146,5 +166,10 @@ func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, 
 	if err = operator.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2),(SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2)`, lifecycleTableID, id).Scan(&identities, &shares); err != nil || identities != 0 || shares != 0 {
 		t.Fatalf("team lifecycle not cleared %d %d %v", identities, shares, err)
 	}
+	if _, err := runtime.SharedPrincipals(ctx, source, target); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("deleted share inspection %v", err)
+	}
+	exec(`INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) SELECT $1,'delete-share-ephemeral',_ldv_owner_id,_ldv_business_unit FROM record_data.runtime_lifecycle_rows WHERE id=$2`, id, row)
+	inspect(0)
 
 }
