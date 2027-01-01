@@ -1,0 +1,172 @@
+package api
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func testOwnedLookupWrites(t *testing.T, ctx context.Context, db *pgxpool.Pool, request func(string, string, string, string, int, http.Header, ...string) (http.Header, string), base string, f ownedReverseFixture) {
+	t.Helper()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const attr = "df27e30a-25f0-4cb9-b264-d38aad7e5235"
+	const rel = "df27e30a-25f0-4cb9-b264-d38aad7e5236"
+	left, right := f.id(96), f.id(95)
+	a, b := base+f.childSet+"("+left+")", base+f.childSet+"("+right+")"
+	ref := a + "/ownedLink/$ref"
+	exec(`ALTER TABLE record_data.owned_read_rows ADD COLUMN link_target uuid REFERENCES record_data.owned_read_rows(id)`)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type) VALUES($1,$2,'link_target','LinkTarget','Lookup')`, attr, f.childTable)
+	exec(`INSERT INTO catalog_lookup_targets VALUES($1,'Lookup',$2)`, attr, f.childTable)
+	exec(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reference_write,allow_owned_forward_read) VALUES($1,'OwnedLink',$2,$3,'linkedRows','ownedLink',true,true,true)`, rel, attr, f.childTable)
+	defer func() {
+		exec(`DELETE FROM catalog_one_to_many_relationships WHERE id=$1`, rel)
+		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id=$1`, attr)
+		exec(`DELETE FROM catalog_attributes WHERE id=$1`, attr)
+		exec(`ALTER TABLE record_data.owned_read_rows DROP COLUMN link_target`)
+		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity=$2 AND field='link_target'`, f.directRole, f.childSet)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation IN ('append','appendto')`, f.directRole, f.childSet)
+		exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='write'`, f.directRole, f.childSet)
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND NOT grantee_is_team`, f.childTable, right, readerID)
+	}()
+	body := func(target string) string { return `{"@odata.id":"` + f.origin + target + `"}` }
+	bind := func(target string) string { return `{"ownedLink@odata.bind":"` + f.origin + target + `"}` }
+	put := func(who, target string, status int) { t.Helper(); request("PUT", ref, who, body(target), status, nil) }
+	patch := func(who, target string, status int, version string) {
+		t.Helper()
+		request("PATCH", a, who, bind(target), status, http.Header{"If-Match": {version}})
+	}
+	check := func(want string) {
+		t.Helper()
+		var got *string
+		if err := db.QueryRow(ctx, `SELECT link_target::text FROM record_data.owned_read_rows WHERE id=$1`, left).Scan(&got); err != nil || (want == "" && got != nil) || (want != "" && (got == nil || *got != want)) {
+			t.Fatalf("lookup target %v want %s: %v", got, want, err)
+		}
+	}
+	put("admin", b, 400) // default disabled
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_write=true WHERE id=$1`, rel)
+	if _, err := db.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_owned_forward_read=false WHERE id=$1`, rel); err == nil {
+		t.Fatal("invalid flag accepted")
+	}
+	put("reader-no-groups", b, 403)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'append','basic'),($1,$2,'appendto','global')`, f.directRole, f.childSet)
+	put("reader-no-groups", b, 404)
+	request("POST", base+grantAccessAction, "admin", strings.Replace(grantBody("owned_read_row", "id", right, readerID), "ReadAccess", "ReadAccess, WriteAccess", 1), 204, nil)
+	put("reader-no-groups", b, 404) // shared scalar Write not enough for target
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='write'`, f.directRole, f.childSet)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, f.childSet)
+	put("reader-no-groups", b, 404)
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, f.childSet)
+	exec(`UPDATE catalog_attributes SET is_secured=true WHERE id=$1`, attr)
+	put("reader-no-groups", b, 403)
+	exec(`INSERT INTO role_field_grants VALUES($1,$2,'link_target','read')`, f.directRole, f.childSet)
+	put("reader-no-groups", b, 403)
+	exec(`INSERT INTO role_field_grants VALUES($1,$2,'link_target','write')`, f.directRole, f.childSet)
+	// Extra FK, unique index, and unknown update trigger cannot turn
+	// this lookup into another record-existence or mutation oracle.
+	exec(`ALTER TABLE record_data.owned_read_rows ADD CONSTRAINT link_other_fk FOREIGN KEY(link_target) REFERENCES record_data.other_owned_read_rows(id) NOT VALID`)
+	put("admin", b, 500)
+	exec(`ALTER TABLE record_data.owned_read_rows DROP CONSTRAINT link_other_fk`)
+	exec(`CREATE UNIQUE INDEX link_unique ON record_data.owned_read_rows(link_target)`)
+	put("admin", b, 500)
+	exec(`DROP INDEX record_data.link_unique`)
+	exec(`CREATE TRIGGER unsafe_link BEFORE UPDATE ON record_data.owned_read_rows FOR EACH ROW EXECUTE FUNCTION record_data.refresh_record_version()`)
+	put("admin", b, 500)
+	exec(`DROP TRIGGER unsafe_link ON record_data.owned_read_rows`)
+	check("")
+	h, _ := request("GET", a, "admin", "", 200, nil)
+	targetBefore, _ := request("GET", b, "admin", "", 200, nil)
+	// First member binds; second attempts a different existing parent,
+	// so the first FK assignment and version must roll back.
+	first := "PATCH " + a + " HTTP/1.1\r\nContent-Type: application/json\r\nIf-Match: *\r\n\r\n" + bind(b)
+	second := "PATCH " + a + " HTTP/1.1\r\nContent-Type: application/json\r\nIf-Match: *\r\n\r\n" + bind(a)
+	media, wire := changesetBody(t, first, second)
+	bh, raw := request("POST", base+"$batch", "reader-no-groups", wire, 200, http.Header{"Content-Type": {media}})
+	ok, results := readChangesetResults(t, &http.Response{StatusCode: 200, Header: bh, Body: io.NopCloser(strings.NewReader(raw))})
+	if ok || len(results) != 1 || results[0].status != 404 {
+		t.Fatalf("lookup rollback %+v", results)
+	}
+	check("")
+	h0, _ := request("GET", a, "admin", "", 200, nil)
+	if h.Get("ETag") == "" || h0.Get("ETag") != h.Get("ETag") {
+		t.Fatal("failed bind changed source ETag")
+	}
+	patch("reader-no-groups", b, 204, h.Get("ETag"))
+	check(right)
+	request("GET", a+"/ownedLink", "reader-no-groups", "", 200, nil)
+	patch("reader-no-groups", b, 412, h.Get("ETag"))
+	put("reader-no-groups", b, 204)
+	put("reader-no-groups", a, 404) // replacement not supported
+	request("DELETE", ref, "reader-no-groups", "", 400, nil)
+	request("PATCH", a, "reader-no-groups", `{"ownedLink@odata.bind":null}`, 400, http.Header{"If-Match": {"*"}})
+	request("PATCH", a, "reader-no-groups", bind(b), 400, nil) // no upsert
+	request("PATCH", a, "reader-no-groups", strings.TrimSuffix(bind(b), "}")+`,"rank_code":8}`, 400, http.Header{"If-Match": {"*"}})
+	request("PUT", base+f.childSet+"(title='http-grant-owned')/ownedLink/$ref", "admin", body(b), 400, nil)
+	put("admin", base+f.childSet+"(title='http-grant-share')", 400)
+	check(right)
+	targetAfter, _ := request("GET", b, "admin", "", 200, nil)
+	if targetBefore.Get("ETag") == "" || targetAfter.Get("ETag") != targetBefore.Get("ETag") {
+		t.Fatal("bind modified target version")
+	}
+	request("POST", base+revokeAccessAction, "admin", revokeBody("owned_read_row", "id", right, readerID, "systemuser", "systemuserid"), 204, nil)
+	put("reader-no-groups", b, 404)
+	check(right)
+	testOwnedOrgLookup(t, ctx, db, request, base, f, left)
+}
+
+// The target needs global rights for organization ownership, not basic.
+func testOwnedOrgLookup(t *testing.T, ctx context.Context, db *pgxpool.Pool, request func(string, string, string, string, int, http.Header, ...string) (http.Header, string), base string, f ownedReverseFixture, sourceID string) {
+	t.Helper()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const table = "df27e30a-25f0-4cb9-b264-d38aad7e5237"
+	const attr = "df27e30a-25f0-4cb9-b264-d38aad7e5238"
+	const rel = "df27e30a-25f0-4cb9-b264-d38aad7e5239"
+	const target = "df27e30a-25f0-4cb9-b264-d38aad7e5240"
+	const set = "org_lookup_targets"
+	exec(`CREATE TABLE record_data.org_lookup_targets(id uuid PRIMARY KEY,title text)`)
+	exec(`INSERT INTO record_data.org_lookup_targets VALUES($1,'organization target')`, target)
+	exec(`INSERT INTO catalog_tables(id,logical_name,schema_name,entity_set_name,logical_collection_name,primary_id,primary_name,ownership) VALUES($1,'org_lookup_target','OrgLookupTarget',$2,$2,'id','title','OrganizationOwned')`, table, set)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type,is_primary_id) VALUES(gen_random_uuid(),$1,'id','Id','Uniqueidentifier',true),(gen_random_uuid(),$1,'title','Title','String',false)`, table)
+	exec(`INSERT INTO catalog_record_routes(table_id,relation_name) VALUES($1,$2)`, table, set)
+	exec(`ALTER TABLE record_data.owned_read_rows ADD COLUMN org_link uuid REFERENCES record_data.org_lookup_targets(id)`)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type) VALUES($1,$2,'org_link','OrgLink','Lookup')`, attr, f.childTable)
+	exec(`INSERT INTO catalog_lookup_targets VALUES($1,'Lookup',$2)`, attr, table)
+	exec(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reference_write,allow_owned_forward_read,allow_owned_forward_write) VALUES($1,'OwnedOrgLink',$2,$3,'orgLinkedRows','orgLink',true,true,true,true)`, rel, attr, table)
+	defer func() {
+		exec(`DELETE FROM catalog_one_to_many_relationships WHERE id=$1`, rel)
+		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id=$1`, attr)
+		exec(`DELETE FROM catalog_attributes WHERE id=$1`, attr)
+		exec(`ALTER TABLE record_data.owned_read_rows DROP COLUMN org_link`)
+		exec(`DELETE FROM catalog_record_routes WHERE table_id=$1`, table)
+		exec(`DELETE FROM catalog_attributes WHERE table_id=$1`, table)
+		exec(`DELETE FROM catalog_tables WHERE id=$1`, table)
+		exec(`DROP TABLE record_data.org_lookup_targets`)
+		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2`, f.directRole, set)
+	}()
+	path := base + f.childSet + "(" + sourceID + ")/orgLink"
+	body := `{"@odata.id":"` + f.origin + base + set + "(" + target + ")" + `"}`
+	put := func(status int) { t.Helper(); request("PUT", path+"/$ref", "reader-no-groups", body, status, nil) }
+	put(403)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','global'),($1,$2,'write','global'),($1,$2,'appendto','basic')`, f.directRole, set)
+	put(403)
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, set)
+	put(204)
+	var actual string
+	if err := db.QueryRow(ctx, `SELECT org_link::text FROM record_data.owned_read_rows WHERE id=$1`, sourceID).Scan(&actual); err != nil || actual != target {
+		t.Fatalf("mixed lookup %s %v", actual, err)
+	}
+	request("GET", path, "reader-no-groups", "", 200, nil)
+}

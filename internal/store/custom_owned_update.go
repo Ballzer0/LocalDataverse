@@ -47,6 +47,19 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 			return assignOwnedRecord(ctx, tx, p, route, entitySet, id, alternate, changes, assignee, version)
 		}
 	}
+	// Ordinary owned reference changes are independently opted in and
+	// are never routed through the scalar Write-share path.
+	if len(changes.References) == 1 {
+		for navigation, reference := range changes.References {
+			lookup, err := loadLookupRoute(ctx, tx, route.tableID, navigation)
+			if err == nil && !lookup.many && !lookup.reverse && lookup.ownedWritable {
+				return bindOwnedLookup(ctx, tx, p, route, entitySet, id, alternate, changes, lookup, reference, version)
+			}
+			if err != nil && !errors.Is(err, records.ErrNotFound) {
+				return "", err
+			}
+		}
+	}
 	if !route.ownedRead || !route.ownedLifecycle || len(changes.Fields) == 0 {
 		return "", records.ErrInvalidUpdate
 	}

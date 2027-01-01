@@ -139,4 +139,5 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 	if err = runtime.ChangeCustomCollectionReference(ctx, actor, a, "ownedEdgeOut", b, true); !errors.Is(err, records.ErrNotFound) {
 		t.Fatalf("absent edge removal %v", err)
 	}
+	testOwnedLookupRuntime(t, ctx, operator, runtime, source, actor, a, b)
 }

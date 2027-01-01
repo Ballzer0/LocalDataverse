@@ -1,0 +1,105 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/jackc/pgx/v5"
+)
+
+func testOwnedLookupRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, source, actor security.Principal, a, b records.RecordReference) {
+	t.Helper()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := operator.pool.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const attr = "7a0a4321-cb72-42c8-9c03-dbafa4123054"
+	const rel = "7a0a4321-cb72-42c8-9c03-dbafa4123055"
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ADD COLUMN link_target uuid REFERENCES record_data.runtime_lifecycle_rows(id)`)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type) VALUES($1,$2,'link_target','LinkTarget','Lookup')`, attr, lifecycleTableID)
+	exec(`INSERT INTO catalog_lookup_targets VALUES($1,'Lookup',$2)`, attr, lifecycleTableID)
+	exec(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reference_write,allow_owned_forward_read,allow_owned_forward_write) VALUES($1,'RuntimeOwnedLink',$2,$3,'runtimeLinkedRows','ownedLink',true,true,true,true)`, rel, attr, lifecycleTableID)
+	defer func() {
+		exec(`DELETE FROM catalog_one_to_many_relationships WHERE id=$1`, rel)
+		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id=$1`, attr)
+		exec(`DELETE FROM catalog_attributes WHERE id=$1`, attr)
+		exec(`ALTER TABLE record_data.runtime_lifecycle_rows DROP COLUMN link_target`)
+	}()
+	stale, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stale.Rollback(ctx)
+	var count int
+	if err = stale.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation='read'`, lifecycleTableID, b.ID, actor.ID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("stale lookup share %d: %v", count, err)
+	}
+	revoke := records.CustomMutation{RevokeShare: &records.ShareTarget{Source: b, Recipient: records.RecordReference{EntitySet: "systemusers", ID: actor.ID}}}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{revoke}); err != nil {
+		t.Fatal(err)
+	}
+	changes := records.RecordUpdate{ConditionalPatch: true, References: map[string]*records.RecordReference{"ownedLink": &b}}
+	if _, err = updateCustomRecordInTx(ctx, stale, actor, a.EntitySet, a.ID, nil, changes, nil); !customSerializationFailure(err) {
+		t.Fatalf("stale lookup target Read %v", err)
+	}
+	if err = stale.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		var actual *string
+		if err := operator.pool.QueryRow(ctx, `SELECT link_target::text FROM record_data.runtime_lifecycle_rows WHERE id=$1`, a.ID).Scan(&actual); err != nil || (want == "" && actual != nil) || (want != "" && (actual == nil || *actual != want)) {
+			t.Fatalf("lookup state %v want %s: %v", actual, want, err)
+		}
+	}
+	check("")
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", &b); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("revoked target lookup %v", err)
+	}
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) SELECT table_id,record_id,$3,'read',true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, b.ID, actor.ID)
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", &b); err != nil {
+		t.Fatal(err)
+	}
+	check(b.ID)
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", &a); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("replacement lookup %v", err)
+	}
+	check(b.ID)
+	// Two competing null-to-distinct-target binds may not both claim
+	// success. A retry must recheck the now-non-null current lookup.
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET link_target=NULL WHERE id=$1`, a.ID)
+	type outcome struct {
+		id  string
+		err error
+	}
+	done := make(chan outcome, 2)
+	start := make(chan struct{})
+	for _, target := range []records.RecordReference{a, b} {
+		go func(target records.RecordReference) {
+			<-start
+			done <- outcome{target.ID, runtime.SetCustomReference(ctx, actor, a, "ownedLink", &target)}
+		}(target)
+	}
+	close(start)
+	winner := ""
+	for i := 0; i < 2; i++ {
+		r := <-done
+		if r.err == nil {
+			if winner != "" {
+				t.Fatal("two competing lookup targets both succeeded")
+			}
+			winner = r.id
+		} else if !errors.Is(r.err, records.ErrNotFound) {
+			t.Fatalf("competing lookup bind %v", r.err)
+		}
+	}
+	if winner == "" {
+		t.Fatal("no competing lookup winner")
+	}
+	check(winner)
+}
