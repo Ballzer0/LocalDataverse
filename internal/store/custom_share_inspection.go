@@ -94,7 +94,7 @@ func (s *Store) SharedPrincipals(ctx context.Context, p security.Principal, targ
 		if assign {
 			result.Rights |= records.ShareAssign
 		}
-		if !result.Rights.ValidInspection() {
+		if !result.Rights.Valid() {
 			return nil, fmt.Errorf("invalid tracked share mask")
 		}
 		out = append(out, result)

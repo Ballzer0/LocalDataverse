@@ -76,7 +76,8 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	}
 	enabledForOperation := (rights&records.ShareRead == 0 || readEnabled) &&
 		(rights&records.ShareWrite == 0 || (route.writeShares && route.grantWrite)) &&
-		(rights&records.ShareDelete == 0 || (route.deleteShares && route.grantDelete))
+		(rights&records.ShareDelete == 0 || (route.deleteShares && route.grantDelete)) &&
+		(rights&records.ShareAssign == 0 || (route.assignShares && route.grantAssign))
 	if kind == shareRevoke {
 		enabledForOperation = route.revokeRead
 	} else if kind == shareModify {
@@ -94,16 +95,31 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	if rights&records.ShareDelete != 0 && !security.HasPrivilege(p, entitySet, "delete") {
 		return records.ErrForbidden
 	}
+	if rights&records.ShareAssign != 0 {
+		// Assignment is more than scalar Write. Reuse the actual source
+		// configuration and owner field gates, but never use a shared
+		// Assign or scalar Write fact to authorize its delegation.
+		assignRoute, err := loadCustomRouteMode(ctx, tx, p, entitySet, "write", true)
+		if err != nil {
+			return err
+		}
+		if err = validateAssignmentSource(ctx, tx, p, assignRoute, entitySet); err != nil {
+			return err
+		}
+	}
 	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	args := []any{c.Source.ID}
 	where := key + "=$1::uuid AND " + ownedReadPredicate(p, entitySet, route, &args)
 	where += " AND " + ownedRowPredicate(p, route, security.ScopeForShare(p, entitySet), &args)
-	if rights&records.ShareWrite != 0 {
+	if rights&(records.ShareWrite|records.ShareAssign) != 0 {
 		where += " AND " + ownedWritePredicate(p, entitySet, route, &args)
 	}
 	if rights&records.ShareDelete != 0 {
 		where += " AND " + ownedRowPredicate(p, route, security.ScopeForDelete(p, entitySet), &args)
+	}
+	if rights&records.ShareAssign != 0 {
+		where += " AND " + ownedRowPredicate(p, route, security.ScopeForAssign(p, entitySet), &args)
 	}
 	var actual string
 	err = tx.QueryRow(ctx, "SELECT "+key+"::text FROM ONLY "+relation+" AS "+customRecordSource+" WHERE "+where+" FOR UPDATE", args...).Scan(&actual)
@@ -156,11 +172,14 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	}
 	// Validate each requested recipient privilege before inserting any fact.
 	operations := []string{"read"}
-	if rights&records.ShareWrite != 0 {
+	if rights&(records.ShareWrite|records.ShareAssign) != 0 {
 		operations = append(operations, "write")
 	}
 	if rights&records.ShareDelete != 0 {
 		operations = append(operations, "delete")
+	}
+	if rights&records.ShareAssign != 0 {
+		operations = append(operations, "assign")
 	}
 	switch c.Recipient.EntitySet {
 	case "systemusers":
@@ -192,8 +211,8 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 		// rights before issuing the requested set. Any later failure rolls
 		// back this prune together with all earlier changeset operations.
 		var modified bool
-		err = tx.QueryRow(ctx, `SELECT ldv_internal.prune_owned_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean,$6::boolean,$7::boolean,$8::boolean)`,
-			route.tableID, actual, generation, c.Recipient.ID, isTeam, rights&records.ShareRead != 0, rights&records.ShareWrite != 0, rights&records.ShareDelete != 0).Scan(&modified)
+		err = tx.QueryRow(ctx, `SELECT ldv_internal.prune_owned_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean,$6::boolean,$7::boolean,$8::boolean,$9::boolean)`,
+			route.tableID, actual, generation, c.Recipient.ID, isTeam, rights&records.ShareRead != 0, rights&records.ShareWrite != 0, rights&records.ShareDelete != 0, rights&records.ShareAssign != 0).Scan(&modified)
 		if err != nil {
 			return err
 		}
@@ -228,6 +247,16 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	if rights&records.ShareDelete != 0 {
 		var granted bool
 		err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_delete_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean)`, route.tableID, actual, generation, c.Recipient.ID, isTeam).Scan(&granted)
+		if err != nil {
+			return err
+		}
+		if !granted {
+			return records.ErrForbidden
+		}
+	}
+	if rights&records.ShareAssign != 0 {
+		var granted bool
+		err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_assign_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean)`, route.tableID, actual, generation, c.Recipient.ID, isTeam).Scan(&granted)
 		if err != nil {
 			return err
 		}

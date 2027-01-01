@@ -129,6 +129,8 @@ func TestPrivateCatalogLocksUnderRestrictedRole(t *testing.T) {
 	denied(`SELECT * FROM ldv_internal.lock_active_group_team($1)`, team)
 	denied(`SELECT ldv_internal.grant_owned_user_read_share($1,$1,$1,$1)`, team)
 	denied(`SELECT ldv_internal.grant_owned_delete_share($1,$1,$1,$1,true)`, team)
+	denied(`SELECT ldv_internal.grant_owned_assign_share($1,$1,$1,$1,true)`, team)
+	denied(`SELECT ldv_internal.prune_owned_share($1,$1,$1,$1,true,true,false,true,true)`, team)
 	denied(`SELECT ldv_internal.prune_owned_share($1,$1,$1,$1,true,true,false,true)`, team)
 	denied(`SELECT ldv_internal.grant_owned_write_share($1,$1,$1,$1,true)`, team)
 	denied(`SELECT ldv_internal.prune_owned_share($1,$1,$1,$1,true,true,false)`, team)
