@@ -200,6 +200,8 @@ func decodeShareRights(mask string) (records.ShareRights, bool) {
 			right = records.ShareRead
 		case "WriteAccess":
 			right = records.ShareWrite
+		case "DeleteAccess":
+			right = records.ShareDelete
 		default:
 			return 0, false
 		}

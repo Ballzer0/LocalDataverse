@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Reuse the strict, versioned, registered-team route. Only migrations
-// can seed the Delete fact in this slice; the HTTP mask remains closed.
+// Reuse the strict, versioned, registered-team route. Verify both
+// migration-seeded facts and independently enabled HTTP issuance.
 func testTrackedDeleteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	request func(string, string, string, string, int, http.Header, ...string) (http.Header, string), base string, f ownedReverseFixture, id string) {
 	t.Helper()
@@ -57,7 +57,7 @@ func testTrackedDeleteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.
 	exec(`UPDATE catalog_record_routes SET allow_owned_delete_shares=true WHERE table_id=$1`, f.childTable)
 	defer func() {
 		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, f.childTable, id)
-		exec(`UPDATE catalog_record_routes SET allow_owned_delete_shares=false,allow_owned_modify_share=false WHERE table_id=$1`, f.childTable)
+		exec(`UPDATE catalog_record_routes SET allow_owned_grant_delete=false,allow_owned_delete_shares=false,allow_owned_modify_share=false WHERE table_id=$1`, f.childTable)
 	}()
 	reject(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation) VALUES($1,$2,$3,'delete')`, f.childTable, id, readerID)
 	share(readerID, false, "delete")
@@ -139,6 +139,70 @@ func testTrackedDeleteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.
 	counts(0, 0)
 	recreate()
 	del("reader", path, 404)
-	// HTTP DeleteAccess creation is intentionally not part of this slice.
-	request("POST", base+grantAccessAction, "admin", strings.Replace(grantBody("owned_read_row", "id", id, readerID), "ReadAccess", "DeleteAccess", 1), 400, nil)
+	// Separate issuance from consumption, including combined masks.
+	user := grantBody("owned_read_row", "id", id, readerID)
+	team := grantTeamBody("owned_read_row", "id", id, mappedFixtureTeamID)
+	mask := func(body, rights string) string { return strings.Replace(body, "ReadAccess", rights, 1) }
+	action := func(name, who, body, rights string, status int) {
+		t.Helper()
+		request("POST", base+name, who, mask(body, rights), status, nil)
+	}
+	action(grantAccessAction, "admin", user, "DeleteAccess", 404)
+	reject(`UPDATE catalog_record_routes SET allow_owned_grant_delete=true WHERE table_id=$1`, f.parentTable)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_delete=true WHERE table_id=$1`, f.childTable)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='delete'`, f.directRole, f.childSet)
+	action(grantAccessAction, "admin", user, "ReadAccess, DeleteAccess", 403)
+	counts(0, 1)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'delete','basic')`, f.directRole, f.childSet)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='read'`, f.directRole, f.childSet)
+	action(grantAccessAction, "admin", user, "DeleteAccess", 403)
+	counts(0, 1)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'read','basic')`, f.directRole, f.childSet)
+	action(grantAccessAction, "admin", user, "DeleteAccess", 204)
+	action(grantAccessAction, "admin", user, "DeleteAccess", 204)
+	counts(1, 1)
+	get("reader-no-groups", 404)
+	patch("reader-no-groups", 404)
+	action(grantAccessAction, "admin", user, "ReadAccess", 204)
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='share'`, f.directRole, f.childSet)
+	action(grantAccessAction, "reader-no-groups", team, "DeleteAccess", 404)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='share'`, f.directRole, f.childSet)
+	counts(2, 1)
+	before = get("admin", 200).Get("ETag")
+	action(modifyAccessAction, "admin", user, "DeleteAccess", 204)
+	counts(1, 1)
+	get("reader-no-groups", 404)
+	if get("admin", 200).Get("ETag") != before {
+		t.Fatal("share changed ETag")
+	}
+	combined := mask(user, "WriteAccess, DeleteAccess, ReadAccess")
+	media, wire = changesetBody(t, changePost(base+modifyAccessAction, combined), changePost(base+modifyAccessAction, strings.Replace(combined, id, f.id(99), 1)))
+	h, raw = request("POST", base+"$batch", "admin", wire, 200, http.Header{"Content-Type": {media}})
+	ok, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(raw))})
+	if ok || len(results) != 1 || results[0].status != 404 {
+		t.Fatalf("Delete mask rollback %+v", results)
+	}
+	counts(1, 1)
+	get("reader-no-groups", 404)
+	action(modifyAccessAction, "admin", user, "WriteAccess, DeleteAccess, ReadAccess", 204)
+	counts(3, 1)
+	get("reader-no-groups", 200)
+	patch("reader-no-groups", 204)
+	action(modifyAccessAction, "admin", user, "ReadAccess, WriteAccess", 204)
+	counts(2, 1)
+	del("reader-no-groups", path, 404)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='delete'`, f.groupRole, f.childSet)
+	action(grantAccessAction, "admin", team, "DeleteAccess", 403)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'delete','basic')`, f.groupRole, f.childSet)
+	media, wire = mixedBatchBody(t, mixedTestGroup{operations: []string{changePost(base+grantAccessAction, mask(team, "DeleteAccess"))}})
+	_, raw = request("POST", base+"$batch", "admin", wire, 200, http.Header{"Content-Type": {media}})
+	if !strings.Contains(raw, "204 No Content") {
+		t.Fatalf("independent Delete grant %s", raw)
+	}
+	counts(3, 1)
+	del("reader-team-id-only", path, 404)
+	del("reader", path, 204)
+	counts(0, 0)
+	recreate()
+	del("reader", path, 404)
 }

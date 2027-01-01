@@ -135,9 +135,10 @@ type ShareRights uint8
 const (
 	ShareRead ShareRights = 1 << iota
 	ShareWrite
+	ShareDelete
 )
 
-func (r ShareRights) Valid() bool { return r != 0 && r & ^(ShareRead|ShareWrite) == 0 }
+func (r ShareRights) Valid() bool { return r != 0 && r & ^(ShareRead|ShareWrite|ShareDelete) == 0 }
 
 type ShareGrant struct {
 	ShareTarget

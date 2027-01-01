@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, source security.Principal, member, team, group, row string) {
+func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, source security.Principal, member, team, group, sourceGroup, row string) {
 	t.Helper()
 	const id = "7a0a4321-cb72-42c8-9c03-dbafa4123049"
 	exec := func(q string, args ...any) {
@@ -25,7 +25,7 @@ func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, 
 	exec(`UPDATE catalog_record_routes SET allow_owned_delete=true,allow_owned_delete_shares=true WHERE table_id=$1`, lifecycleTableID)
 	defer func() {
 		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, id)
-		exec(`UPDATE catalog_record_routes SET allow_owned_delete_shares=false WHERE table_id=$1`, lifecycleTableID)
+		exec(`UPDATE catalog_record_routes SET allow_owned_grant_delete=false,allow_owned_delete_shares=false WHERE table_id=$1`, lifecycleTableID)
 	}()
 	exec(`INSERT INTO role_grants VALUES('lifecycle-team-share-member',$1,'delete','basic')`, lifecycleSet)
 	defer exec(`DELETE FROM role_grants WHERE role_id='lifecycle-team-share-member' AND entity=$1 AND operation='delete'`, lifecycleSet)
@@ -69,7 +69,43 @@ func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, 
 	if err = runtime.DeleteCustomRecord(ctx, recipient, lifecycleSet, id, nil); !errors.Is(err, records.ErrNotFound) {
 		t.Fatalf("revoked Delete %v", err)
 	}
-	seed()
+	grant := records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: *rev.RevokeShare, Rights: records.ShareDelete}}
+	apply := func(want error) {
+		t.Helper()
+		_, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{grant})
+		if !errors.Is(err, want) {
+			t.Fatalf("Delete grant %v want %v", err, want)
+		}
+	}
+	apply(records.ErrNotFound)
+	probe := func(gen, who string, isTeam bool) {
+		t.Helper()
+		var result bool
+		if err := runtime.pool.QueryRow(ctx, `SELECT ldv_internal.grant_owned_delete_share($1,$2,$3,$4,$5)`, lifecycleTableID, id, gen, who, isTeam).Scan(&result); err != nil || result {
+			t.Fatalf("invalid Delete helper %v %v", result, err)
+		}
+	}
+	probe(generation, member, false)
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_delete=true WHERE table_id=$1`, lifecycleTableID)
+	apply(records.ErrForbidden)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'delete','basic')`, lifecycleRole, lifecycleSet)
+	defer exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='delete'`, lifecycleRole, lifecycleSet)
+	source, err = runtime.Principal(ctx, source.ID, []string{sourceGroup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe(member, member, false)
+	probe(generation, group, true)
+	exec(`UPDATE principals SET active=false WHERE id=$1`, member)
+	probe(generation, member, false)
+	exec(`UPDATE principals SET active=true WHERE id=$1`, member)
+	apply(nil)
+	apply(nil)
+	// The expanded helper is a narrow exact-set replacement, not general DML.
+	modify := records.CustomMutation{ModifyShare: grant.GrantShare}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{modify}); err != nil {
+		t.Fatalf("restricted Delete replacement %v", err)
+	}
 	if _, err = runtime.pool.Exec(ctx, `DELETE FROM public.custom_record_shares WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, id); err == nil {
 		t.Fatal("runtime has generic share DML")
 	}
@@ -87,7 +123,9 @@ func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, 
 	if err = operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, id).Scan(&fresh); err != nil || fresh == generation {
 		t.Fatalf("new identity %s %v", fresh, err)
 	}
-	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,true,'delete',true,$4)`, lifecycleTableID, id, team, fresh)
+	probe(generation, team, true)
+	grant.GrantShare.Recipient = records.RecordReference{EntitySet: "teams", ID: team}
+	apply(nil)
 	collision, err := runtime.Principal(ctx, team, nil)
 	if err != nil {
 		t.Fatal(err)

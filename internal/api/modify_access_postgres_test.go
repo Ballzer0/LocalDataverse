@@ -91,7 +91,7 @@ func testModifyAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`UPDATE principals SET active=true WHERE id=$1`, readerID)
 	facts(true, false, true, true)
 	action(modifyAccessAction, "admin", user, "None", 400)
-	action(modifyAccessAction, "admin", user, "DeleteAccess", 400)
+	action(modifyAccessAction, "admin", user, "AppendAccess", 400)
 	request("POST", base+modifyAccessAction, "admin", user, 501, http.Header{"If-Match": {"*"}})
 	request("POST", base+modifyAccessAction+"?$select=id", "admin", user, 400, nil)
 	// A successful prune followed by another failed member must leave the

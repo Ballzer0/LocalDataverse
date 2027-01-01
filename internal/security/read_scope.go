@@ -16,7 +16,7 @@ func ScopeForRead(p Principal, entity string) RowScope {
 }
 
 // Ordinary Delete scope cannot derive privileges from a share. It is also
-// the conservative delegation scope for future DeleteAccess grants.
+// the conservative delegation scope for DeleteAccess grants.
 func ScopeForDelete(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "delete", false)
 }

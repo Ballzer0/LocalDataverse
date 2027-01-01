@@ -495,9 +495,9 @@ func (s *Store) retryCustomInsert(ctx context.Context, p security.Principal, ent
 	for attempt := 0; ; attempt++ {
 		id, err := s.insertCustomRecord(ctx, p, entitySet, key, alternate, changes)
 		// An overlapping unique constraint can win the race before the
-		// chosen ON CONFLICT arbiter. Recheck the requested alias from a
+		// chosen ON CONFLICT arbiter. Recheck the requested GUID or alias from a
 		// fresh authorized snapshot; unrelated conflicts still return 409.
-		retry := customSerializationFailure(err) || (alternate != nil && errors.Is(err, records.ErrCreateConflict))
+		retry := customSerializationFailure(err) || ((key != "" || alternate != nil) && errors.Is(err, records.ErrCreateConflict))
 		if attempt == 2 || ctx.Err() != nil || !retry {
 			return id, err
 		}
@@ -526,7 +526,7 @@ func (s *Store) UpsertCustomRecordByAlternateKey(ctx context.Context, p security
 func (s *Store) retryCustomUpsert(ctx context.Context, p security.Principal, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate) (string, error) {
 	for attempt := 0; ; attempt++ {
 		key, err := s.upsertCustomRecord(ctx, p, entitySet, id, alternate, changes)
-		retry, overlapping := customUpsertRetry(err, alternate != nil)
+		retry, overlapping := customUpsertRetry(err)
 		if !retry {
 			return key, err
 		}
@@ -542,8 +542,8 @@ func (s *Store) retryCustomUpsert(ctx context.Context, p security.Principal, ent
 // A concurrent insert can conflict at the primary or alternate-key
 // arbiter, or at an overlapping unique constraint. Both standalone and
 // grouped writes retry only the complete authorized transaction.
-func customUpsertRetry(err error, alternate bool) (retry, overlapping bool) {
-	overlapping = alternate && errors.Is(err, records.ErrCreateConflict)
+func customUpsertRetry(err error) (retry, overlapping bool) {
+	overlapping = errors.Is(err, records.ErrCreateConflict)
 	return customSerializationFailure(err) || errors.Is(err, records.ErrRecordExists) || overlapping, overlapping
 }
 

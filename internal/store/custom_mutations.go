@@ -71,9 +71,9 @@ func (s *Store) ApplyCustomMutations(ctx context.Context, p security.Principal, 
 			switch {
 			case change.Upsert != nil:
 				var overlapping bool
-				retry, overlapping = customUpsertRetry(err, change.Upsert.Source.Alternate != nil)
+				retry, overlapping = customUpsertRetry(err)
 				upsertContention = retry && !overlapping
-			case change.Create != nil && change.Create.Source.Alternate != nil:
+			case change.Create != nil && (change.Create.Source.ID != "" || change.Create.Source.Alternate != nil):
 				retry = retry || errors.Is(err, records.ErrCreateConflict)
 			}
 		}
