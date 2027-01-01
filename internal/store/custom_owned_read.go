@@ -114,7 +114,7 @@ func ownedRowPredicate(p security.Principal, route customRoute, scope security.R
 		classes = append(classes, bu+" IN (WITH RECURSIVE descendants(id) AS (SELECT id FROM public.business_units WHERE id::text=ANY("+bind(scope.DeepUnits)+"::text[]) UNION SELECT child.id FROM public.business_units child JOIN descendants parent ON child.parent_id=parent.id) SELECT id FROM descendants)")
 	}
 	if scope.ShareOperation == "read" || (route.ownedLifecycle && route.registeredTeams &&
-		((scope.ShareOperation == "write" && route.writeShares) || (scope.ShareOperation == "delete" && route.deleteShares))) {
+		((scope.ShareOperation == "write" && route.writeShares) || (scope.ShareOperation == "delete" && route.deleteShares) || (scope.ShareOperation == "assign" && route.assignShares))) {
 		// A share is scoped to the immutable catalog table ID and native
 		// record key, never just the GUID or a caller-controlled alias.
 		grantee := "(NOT sh.grantee_is_team AND sh.grantee_id::text=" + bind(p.ID) + "::text)"

@@ -132,3 +132,21 @@ func TestTrackedDeleteShareScope(t *testing.T) {
 		}
 	}
 }
+
+func TestTrackedAssignShareScope(t *testing.T) {
+	for _, tc := range []struct {
+		team                 string
+		direct, member, want bool
+	}{
+		{"", false, false, true}, {"t", false, true, false}, {"t", true, true, true}, {"t", true, false, false},
+	} {
+		p := Principal{ID: "u", Grants: []Grant{{Entity: "rows", Operation: "assign", Depth: "basic", Team: tc.team, DirectBasic: tc.direct}}}
+		if tc.member {
+			p.Teams = []string{"t"}
+		}
+		got := ScopeForSharedAssign(p, "rows")
+		if (got.ShareOperation == "assign") != tc.want || ScopeForAssign(p, "rows").ShareOperation != "" || ScopeForScalarWrite(p, "rows").ShareOperation != "" || ScopeForRead(p, "rows").ShareOperation != "" || ScopeForShare(p, "rows").ShareOperation != "" {
+			t.Fatalf("invalid Assign share scope %+v %+v", tc, got)
+		}
+	}
+}

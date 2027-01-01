@@ -129,7 +129,7 @@ func TestShareInspectionModel(t *testing.T) {
 	if found != 3 {
 		t.Fatalf("incomplete function model %d", found)
 	}
-	if got := shareMaskText(records.ShareRead | records.ShareWrite | records.ShareDelete); got != "ReadAccess, WriteAccess, DeleteAccess" {
+	if got := shareMaskText(records.ShareRead | records.ShareWrite | records.ShareDelete | records.ShareAssign); got != "ReadAccess, WriteAccess, DeleteAccess, AssignAccess" {
 		t.Fatal(got)
 	}
 }

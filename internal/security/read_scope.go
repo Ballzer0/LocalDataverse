@@ -45,6 +45,13 @@ func ScopeForAssign(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "assign", false)
 }
 
+// ScopeForSharedAssign is used only for the independently opted-in
+// tracked owner assignment path. Ordinary Read and nonshared Write
+// dependencies still apply, and it must never authorize delegation.
+func ScopeForSharedAssign(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "assign", true)
+}
+
 // Sharing needs an independent Share scope, never a read-share-derived
 // Share entitlement. The mutation separately checks source Read.
 func ScopeForShare(p Principal, entity string) RowScope {

@@ -369,7 +369,7 @@ type customRoute struct {
 	ownedRead, ownedLifecycle, registeredTeams                                             bool
 	assignUser, assignTeam                                                                 bool
 	grantUserRead, grantTeamRead, revokeRead, modifyShare, inspectShares, inspectPrincipal bool
-	writeShares, grantWrite, deleteShares, grantDelete                                     bool
+	writeShares, grantWrite, deleteShares, grantDelete, assignShares                       bool
 }
 
 func loadCustomRoute(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet, op string) (customRoute, error) {
@@ -385,11 +385,11 @@ func loadCustomRouteMode(ctx context.Context, tx pgx.Tx, p security.Principal, e
 	var allowDelete, allowUpdate, allowCreate, allowOwnedDelete, allowOwnedUpdate, allowOwnedCreate, allowOwnedVersion bool
 	err := tx.QueryRow(ctx, `SELECT t.id::text,r.relation_name,t.primary_id,t.ownership,r.allow_delete,r.allow_update,r.allow_create,r.emit_version,r.allow_owned_read,r.allow_owned_lifecycle,r.allow_owned_delete,r.allow_owned_update,r.allow_owned_create,r.allow_owned_version,r.require_registered_teams,
 		r.allow_owned_assign_user,r.allow_owned_assign_team,r.allow_owned_grant_user_read,r.allow_owned_grant_team_read,r.allow_owned_revoke_read,
-		r.allow_owned_write_shares,r.allow_owned_grant_write,r.allow_owned_modify_share,r.allow_owned_delete_shares,r.allow_owned_grant_delete,r.allow_owned_inspect_shares,r.allow_owned_inspect_principal
+		r.allow_owned_write_shares,r.allow_owned_grant_write,r.allow_owned_modify_share,r.allow_owned_delete_shares,r.allow_owned_grant_delete,r.allow_owned_inspect_shares,r.allow_owned_inspect_principal,r.allow_owned_assign_shares
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
 		WHERE t.entity_set_name=$1 AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read`, entitySet).Scan(&route.tableID, &route.relation, &route.primary, &ownership, &allowDelete, &allowUpdate, &allowCreate, &route.versioned, &route.ownedRead, &route.ownedLifecycle, &allowOwnedDelete, &allowOwnedUpdate, &allowOwnedCreate, &allowOwnedVersion, &route.registeredTeams,
 		&route.assignUser, &route.assignTeam, &route.grantUserRead, &route.grantTeamRead, &route.revokeRead,
-		&route.writeShares, &route.grantWrite, &route.modifyShare, &route.deleteShares, &route.grantDelete, &route.inspectShares, &route.inspectPrincipal)
+		&route.writeShares, &route.grantWrite, &route.modifyShare, &route.deleteShares, &route.grantDelete, &route.inspectShares, &route.inspectPrincipal, &route.assignShares)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customRoute{}, records.ErrNotFound
 	}

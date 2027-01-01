@@ -142,9 +142,13 @@ func validateAssignmentSource(ctx context.Context, tx pgx.Tx, p security.Princip
 }
 
 func ownedAssignmentPredicate(p security.Principal, entitySet string, route customRoute, args *[]any) string {
+	scope := security.ScopeForAssign(p, entitySet)
+	if route.assignShares && route.ownedLifecycle && route.registeredTeams {
+		scope = security.ScopeForSharedAssign(p, entitySet)
+	}
 	return ownedReadPredicate(p, entitySet, route, args) + " AND " +
 		ownedWritePredicate(p, entitySet, route, args) + " AND " +
-		ownedRowPredicate(p, route, security.ScopeForAssign(p, entitySet), args)
+		ownedRowPredicate(p, route, scope, args)
 }
 
 // This checks only the caller's directory prerequisites. The concrete

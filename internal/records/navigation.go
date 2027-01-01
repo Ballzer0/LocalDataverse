@@ -128,17 +128,22 @@ type ShareTarget struct {
 	RecipientPrimaryProperty string
 }
 
-// ShareRights is a closed set of supported grant rights, not a generic
-// Dataverse mask. No zero or unknown values are accepted for a grant.
+// ShareRights is a closed set of modeled explicit rights, not a generic
+// Dataverse mask. Valid admits only rights the grant executor can issue.
 type ShareRights uint8
 
 const (
 	ShareRead ShareRights = 1 << iota
 	ShareWrite
 	ShareDelete
+	ShareAssign // migration-seeded inspection/consumption only; not issuable by actions
 )
 
 func (r ShareRights) Valid() bool { return r != 0 && r & ^(ShareRead|ShareWrite|ShareDelete) == 0 }
+
+func (r ShareRights) ValidInspection() bool {
+	return r != 0 && r & ^(ShareRead|ShareWrite|ShareDelete|ShareAssign) == 0
+}
 
 type ShareGrant struct {
 	ShareTarget

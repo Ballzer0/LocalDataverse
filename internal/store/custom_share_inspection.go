@@ -58,7 +58,7 @@ func (s *Store) SharedPrincipals(ctx context.Context, p security.Principal, targ
 	// per recipient. Unregistered or removed identities are not exposed.
 	// Known inactive recipients remain visible as revocable explicit facts.
 	rows, err := tx.Query(ctx, `SELECT sh.grantee_id::text,sh.grantee_is_team,
-		bool_or(sh.operation='read'),bool_or(sh.operation='write'),bool_or(sh.operation='delete')
+		bool_or(sh.operation='read'),bool_or(sh.operation='write'),bool_or(sh.operation='delete'),bool_or(sh.operation='assign')
 		FROM ONLY public.custom_record_shares sh
 		WHERE sh.table_id=$1::uuid AND sh.record_id=$2::uuid AND sh.lifecycle AND sh.lifecycle_generation=$3::uuid
 		  AND ((NOT sh.grantee_is_team AND EXISTS(SELECT 1 FROM ONLY public.principals p WHERE p.id=sh.grantee_id))
@@ -73,8 +73,8 @@ func (s *Store) SharedPrincipals(ctx context.Context, p security.Principal, targ
 	out := make([]records.SharedPrincipal, 0)
 	for rows.Next() {
 		var result records.SharedPrincipal
-		var team, read, write, deleteRight bool
-		if err := rows.Scan(&result.ID, &team, &read, &write, &deleteRight); err != nil {
+		var team, read, write, deleteRight, assign bool
+		if err := rows.Scan(&result.ID, &team, &read, &write, &deleteRight, &assign); err != nil {
 			return nil, err
 		}
 		if len(out) == records.MaxSharedPrincipals {
@@ -91,7 +91,10 @@ func (s *Store) SharedPrincipals(ctx context.Context, p security.Principal, targ
 		if deleteRight {
 			result.Rights |= records.ShareDelete
 		}
-		if !result.Rights.Valid() {
+		if assign {
+			result.Rights |= records.ShareAssign
+		}
+		if !result.Rights.ValidInspection() {
 			return nil, fmt.Errorf("invalid tracked share mask")
 		}
 		out = append(out, result)
