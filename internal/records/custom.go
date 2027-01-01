@@ -140,6 +140,7 @@ type ReadModel interface {
 type ReadSet struct {
 	EntitySet, LogicalName, PrimaryKey string
 	InheritedPrincipalKey              bool
+	IdentityDirectory                  bool
 	Properties                         []ReadProperty
 	Navigation                         []ReadNavigation
 	Deletable, Updatable, Insertable   bool

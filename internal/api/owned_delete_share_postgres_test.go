@@ -206,4 +206,5 @@ func testTrackedDeleteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.
 	recreate()
 	del("reader", path, 404)
 	testSharedPrincipalsHTTP(t, ctx, db, request, base, f, id)
+	testPrincipalAccessHTTP(t, ctx, db, request, base, f, id)
 }

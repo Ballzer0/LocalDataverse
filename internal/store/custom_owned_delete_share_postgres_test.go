@@ -160,6 +160,38 @@ func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := runtime.PrincipalAccess(ctx, source, source.ID, target); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("disabled principal inspection %v", err)
+	}
+	exec(`UPDATE catalog_record_routes SET allow_owned_inspect_principal=true WHERE table_id=$1`, lifecycleTableID)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_inspect_principal=false WHERE table_id=$1`, lifecycleTableID)
+	if _, err := runtime.PrincipalAccess(ctx, source, member, target); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("cross-principal read %v", err)
+	}
+	checkAccess := func(p security.Principal, want records.RecordAccessRights, wantErr error) {
+		t.Helper()
+		got, err := runtime.PrincipalAccess(ctx, p, p.ID, target)
+		if !errors.Is(err, wantErr) || got != want {
+			t.Fatalf("restricted principal access %d want %d, %v want %v", got, want, err, wantErr)
+		}
+	}
+	checkAccess(source, records.AccessRead|records.AccessWrite|records.AccessDelete|records.AccessShare, nil)
+	exec(`UPDATE principals SET active=false WHERE id=$1`, source.ID)
+	checkAccess(source, 0, records.ErrForbidden)
+	exec(`UPDATE principals SET active=true WHERE id=$1`, source.ID)
+	exec(`INSERT INTO role_grants VALUES('lifecycle-team-share-member','systemusers','read','global')`)
+	defer exec(`DELETE FROM role_grants WHERE role_id='lifecycle-team-share-member' AND entity='systemusers' AND operation='read'`)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, id, member, fresh)
+	recipient, err = runtime.Principal(ctx, member, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapped, err = runtime.Principal(ctx, member, []string{group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAccess(recipient, records.AccessRead, nil)
+	checkAccess(mapped, records.AccessRead|records.AccessDelete, nil)
 	if err = runtime.DeleteCustomRecord(ctx, mapped, lifecycleSet, id, nil); err != nil {
 		t.Fatalf("mapped member Delete %v", err)
 	}

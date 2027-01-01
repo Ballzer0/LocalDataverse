@@ -33,14 +33,22 @@ func isShareInspectionCondition(r *http.Request, name string) bool {
 func decodeSharedPrincipals(r *http.Request, path string) (records.RecordReference, bool) {
 	var target records.RecordReference
 	match := sharedPrincipalsPath.FindStringSubmatch(path)
-	if match == nil || len(r.URL.RawQuery) > 4096 || len(r.Header.Values("Prefer")) != 0 || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+	if match == nil {
+		return target, false
+	}
+	return decodeInspectionTarget(r, match[1])
+}
+
+func decodeInspectionTarget(r *http.Request, alias string) (records.RecordReference, bool) {
+	var target records.RecordReference
+	if len(r.URL.RawQuery) > 4096 || len(r.Header.Values("Prefer")) != 0 || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
 		return target, false
 	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(q) != 1 || len(q[match[1]]) != 1 {
+	if err != nil || len(q) != 1 || len(q[alias]) != 1 {
 		return target, false
 	}
-	raw := q[match[1]][0]
+	raw := q[alias][0]
 	if !utf8.ValidString(raw) {
 		return target, false
 	}

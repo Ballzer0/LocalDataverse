@@ -50,34 +50,7 @@ func (s *Store) SharedPrincipals(ctx context.Context, p security.Principal, targ
 		}
 		dirs[entitySet == "teams"] = dir
 	}
-	// The primary property must be a readable native key, as with ordinary
-	// record reads. No protected fields or owner names are projected.
-	var keyValid bool
-	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_attributes a
-		WHERE a.table_id=$1::uuid AND a.logical_name=$2 AND a.is_primary_id
-		  AND a.attribute_type='Uniqueidentifier' AND NOT a.is_secured
-		  AND NOT a.allow_ownership_property_read AND NOT a.allow_lookup_property_read AND NOT a.allow_multiselect_read)`,
-		route.tableID, route.primary).Scan(&keyValid)
-	if err != nil {
-		return nil, err
-	}
-	if !keyValid {
-		return nil, records.ErrNotFound
-	}
-	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
-	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
-	args := []any{target.ID, route.tableID, route.relation, route.primary}
-	where := key + "=$1::uuid AND " + ownedReadPredicate(p, set, route, &args) +
-		" AND " + ownedRowPredicate(p, route, security.ScopeForShare(p, set), &args)
-	var generation string
-	// Resolve the exact physical incarnation with the authorized source,
-	// not just any catalog identity that happens to share its GUID.
-	err = tx.QueryRow(ctx, "SELECT ri.generation_id::text FROM ONLY "+relation+" AS "+customRecordSource+
-		" JOIN ONLY ldv_internal.custom_record_identities ri ON ri.record_id="+key+
-		" AND ri.table_id=$2::uuid AND ri.relation_name=$3 AND ri.primary_id=$4 WHERE "+where, args...).Scan(&generation)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, records.ErrNotFound
-	}
+	generation, err := scopedInspectionGeneration(ctx, tx, p, route, target, true)
 	if err != nil {
 		return nil, err
 	}
@@ -131,4 +104,43 @@ func (s *Store) SharedPrincipals(ctx context.Context, p security.Principal, targ
 		return nil, err
 	}
 	return out, nil
+}
+
+// Both inspectors require a readable target and exact native incarnation.
+// Listing other recipients additionally requires ordinary nonshared Share.
+func scopedInspectionGeneration(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, target records.RecordReference, requireShare bool) (string, error) {
+	// The primary property must be a readable native key, as with ordinary
+	// record reads. No protected fields or owner names are projected.
+	var keyValid bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_attributes a
+		WHERE a.table_id=$1::uuid AND a.logical_name=$2 AND a.is_primary_id
+		  AND a.attribute_type='Uniqueidentifier' AND NOT a.is_secured
+		  AND NOT a.allow_ownership_property_read AND NOT a.allow_lookup_property_read AND NOT a.allow_multiselect_read)`,
+		route.tableID, route.primary).Scan(&keyValid)
+	if err != nil {
+		return "", err
+	}
+	if !keyValid {
+		return "", records.ErrNotFound
+	}
+	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
+	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
+	args := []any{target.ID, route.tableID, route.relation, route.primary}
+	where := key + "=$1::uuid AND " + ownedReadPredicate(p, target.EntitySet, route, &args)
+	if requireShare {
+		where += " AND " + ownedRowPredicate(p, route, security.ScopeForShare(p, target.EntitySet), &args)
+	}
+	var generation string
+	// Resolve the exact physical incarnation with the authorized source,
+	// not just any catalog identity that happens to share its GUID.
+	err = tx.QueryRow(ctx, "SELECT ri.generation_id::text FROM ONLY "+relation+" AS "+customRecordSource+
+		" JOIN ONLY ldv_internal.custom_record_identities ri ON ri.record_id="+key+
+		" AND ri.table_id=$2::uuid AND ri.relation_name=$3 AND ri.primary_id=$4 WHERE "+where, args...).Scan(&generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", records.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return generation, nil
 }

@@ -244,6 +244,9 @@
   <Property Name="AccessMask" Type="Microsoft.Dynamics.CRM.AccessRights" Nullable="false"/>
   <NavigationProperty Name="Principal" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
 </ComplexType>
+<ComplexType Name="RetrievePrincipalAccessResponse">
+  <Property Name="AccessRights" Type="Microsoft.Dynamics.CRM.AccessRights" Nullable="false"/>
+</ComplexType>
 <ComplexType Name="RetrieveSharedPrincipalsAndAccessResponse">
   <Property Name="PrincipalAccesses" Type="Collection(Microsoft.Dynamics.CRM.PrincipalAccess)" Nullable="false"/>
 </ComplexType>

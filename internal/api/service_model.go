@@ -192,6 +192,18 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 		if err := typeEncoder.Encode(typ); err != nil {
 			return "", err
 		}
+		if set.IdentityDirectory && set.EntitySet == "systemusers" && set.LogicalName == "systemuser" {
+			// Emit the bound function only when its actual fixed directory
+			// binding type is present in this model.
+			if err := typeEncoder.Flush(); err != nil {
+				return "", err
+			}
+			types.WriteString(`<Function Name="RetrievePrincipalAccess" IsBound="true">
+  <Parameter Name="entity" Type="Microsoft.Dynamics.CRM.systemuser" Nullable="false"/>
+  <Parameter Name="Target" Type="Microsoft.Dynamics.CRM.crmbaseentity" Nullable="false"/>
+  <ReturnType Type="Microsoft.Dynamics.CRM.RetrievePrincipalAccessResponse" Nullable="false"/>
+</Function>`)
+		}
 		if err := setEncoder.Encode(bindingSet); err != nil {
 			return "", err
 		}

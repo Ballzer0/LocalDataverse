@@ -101,7 +101,7 @@ func appendDirectoryReadSets(ctx context.Context, tx pgx.Tx, sets []records.Read
 			return nil, err
 		}
 		set := records.ReadSet{
-			EntitySet: spec.entitySet, LogicalName: spec.logical, PrimaryKey: spec.primary,
+			EntitySet: spec.entitySet, LogicalName: spec.logical, PrimaryKey: spec.primary, IdentityDirectory: true,
 			Properties: []records.ReadProperty{
 				{Name: spec.primary, Kind: "Uniqueidentifier", ReadOnly: true},
 				{Name: spec.name, Kind: "String", ReadOnly: true},
