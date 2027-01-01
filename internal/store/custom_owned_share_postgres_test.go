@@ -440,10 +440,73 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	// Revoke exact direct Write even without a Read fact; the team's
 	// user twin Read share on the same record remains untouched.
 	directRev := records.CustomMutation{RevokeShare: &records.ShareTarget{Source: m.GrantShare.Source, Recipient: records.RecordReference{EntitySet: "systemusers", ID: member}}}
+	// Establish an authorized Write snapshot before independent RevokeAccess.
+	// Revoke changes no physical record column, but a stale mutation must
+	// conflict with its exact tracked identity before it can commit.
+	staleWrite, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staleWrite.Rollback(ctx)
+	var staleCount int
+	if err = staleWrite.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation='write' AND NOT grantee_is_team`, lifecycleTableID, row, member).Scan(&staleCount); err != nil || staleCount != 1 {
+		t.Fatalf("stale Write snapshot %d %v", staleCount, err)
+	}
 	if err := revoke(directRev); err != nil {
 		t.Fatal(err)
 	}
+	staleChange := records.RecordUpdate{ConditionalPatch: true, Fields: map[string]records.Scalar{"title": records.TextValue("stale-write-must-fail")}}
+	if _, err = updateCustomRecordInTx(ctx, staleWrite, direct, lifecycleSet, row, nil, staleChange, nil); !customSerializationFailure(err) {
+		t.Fatalf("stale scalar write after revoke must serialize: %v", err)
+	}
+	if err = staleWrite.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	update(direct, "must-not-write", records.ErrNotFound)
+	var preservedTitle string
+	if err = operator.pool.QueryRow(ctx, `SELECT title FROM record_data.runtime_lifecycle_rows WHERE id=$1`, row).Scan(&preservedTitle); err != nil || preservedTitle != "direct-write-without-read" {
+		t.Fatalf("stale update changed row %q %v", preservedTitle, err)
+	}
+	// Assignment has independent ordinary Write/Assign scope but may
+	// depend on a source Read share. Prove it also conflicts if that
+	// exact Read share is revoked after the transaction began.
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='write'`, role, lifecycleSet)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'assign','global'),($1,'systemusers','read','global'),($1,'systemusers','appendto','global')`, role, lifecycleSet)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'read',true,$4)`, lifecycleTableID, row, member, generation)
+	assignee, err := runtime.Principal(ctx, member, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtime.CustomRecord(ctx, assignee, lifecycleSet, row, nil); err != nil {
+		t.Fatalf("assignment source Read fixture %v", err)
+	}
+	staleAssign, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staleAssign.Rollback(ctx)
+	if err = staleAssign.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation='read' AND NOT grantee_is_team`, lifecycleTableID, row, member).Scan(&staleCount); err != nil || staleCount != 1 {
+		t.Fatalf("stale assignment snapshot %d %v", staleCount, err)
+	}
+	if err := revoke(directRev); err != nil {
+		t.Fatal(err)
+	}
+	assignment := records.RecordUpdate{ConditionalPatch: true, References: map[string]*records.RecordReference{"ownerid": {EntitySet: "systemusers", ID: member}}}
+	if _, err = updateCustomRecordInTx(ctx, staleAssign, assignee, lifecycleSet, row, nil, assignment, nil); !customSerializationFailure(err) {
+		t.Fatalf("stale assignment after Read revoke must serialize: %v", err)
+	}
+	if err = staleAssign.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.UpdateCustomRecord(ctx, assignee, lifecycleSet, row, assignment, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("fresh assignment after Read revoke %v", err)
+	}
+	var owner, currentGeneration string
+	if err = operator.pool.QueryRow(ctx, `SELECT r._ldv_owner_id::text,i.generation_id::text FROM record_data.runtime_lifecycle_rows r JOIN ldv_internal.custom_record_identities i ON i.table_id=$1 AND i.record_id=r.id WHERE r.id=$2`, lifecycleTableID, row).Scan(&owner, &currentGeneration); err != nil || owner != source.ID || currentGeneration != generation {
+		t.Fatalf("stale assignment changed identity %s %s %v", owner, currentGeneration, err)
+	}
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND (entity='systemusers' OR (entity=$2 AND operation='assign'))`, role, lifecycleSet)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='write'`, role, lifecycleSet)
 	writeShare(team, true)
 	p, err = runtime.Principal(ctx, member, []string{group})
 	if err != nil {
@@ -494,6 +557,36 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	probePrune(generation, team, true, true, false)
 	exec(`UPDATE group_teams SET active=true WHERE id=$1`, team)
 	update(p, "before-replacement", nil)
+	// A stale changeset can have already updated another authorized row
+	// before ModifyAccess replaces its Write grant with Read. The second
+	// mutation must abort the whole transaction, not commit either row.
+	const otherRow = "7a0a4321-cb72-42c8-9c03-dbafa4123050"
+	exec(`INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) VALUES($1,'before-stale-changeset',$2,$3)`, otherRow, member, bu)
+	defer exec(`DELETE FROM record_data.runtime_lifecycle_rows WHERE id=$1`, otherRow)
+	staleBatch, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staleBatch.Rollback(ctx)
+	firstChange := records.RecordUpdate{ConditionalPatch: true, Fields: map[string]records.Scalar{"title": records.TextValue("first-stale-member")}}
+	if _, err = updateCustomRecordInTx(ctx, staleBatch, p, lifecycleSet, otherRow, nil, firstChange, nil); err != nil {
+		t.Fatalf("authorized first stale changeset member %v", err)
+	}
+	applyModify(nil)
+	if _, err = updateCustomRecordInTx(ctx, staleBatch, p, lifecycleSet, row, nil, staleChange, nil); !customSerializationFailure(err) {
+		t.Fatalf("stale Write after replacement must serialize: %v", err)
+	}
+	// SQLSTATE 40001 aborts the transaction; even an attempted commit
+	// cannot persist the already successful first member.
+	if err = staleBatch.Commit(ctx); !errors.Is(err, pgx.ErrTxCommitRollback) {
+		t.Fatalf("aborted changeset commit %v", err)
+	}
+	var batchTitle, sourceTitle string
+	if err = operator.pool.QueryRow(ctx, `SELECT (SELECT title FROM record_data.runtime_lifecycle_rows WHERE id=$1),(SELECT title FROM record_data.runtime_lifecycle_rows WHERE id=$2)`, otherRow, row).Scan(&batchTitle, &sourceTitle); err != nil || batchTitle != "before-stale-changeset" || sourceTitle != "before-replacement" {
+		t.Fatalf("stale changeset persisted %s %s %v", batchTitle, sourceTitle, err)
+	}
+	update(p, "must-not-write", records.ErrNotFound)
+	writeShare(team, true)
 	// Two concurrent identical replacements must leave precisely Read.
 	startModify := make(chan struct{})
 	finishModify := make(chan error, 2)
