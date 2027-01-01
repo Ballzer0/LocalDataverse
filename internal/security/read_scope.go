@@ -15,10 +15,16 @@ func ScopeForRead(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "read", true)
 }
 
-// Delete has no share facts yet. A read share must never become a delete
-// grant, even when the caller separately holds table-level Delete.
+// Ordinary Delete scope cannot derive privileges from a share. It is also
+// the conservative delegation scope for future DeleteAccess grants.
 func ScopeForDelete(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "delete", false)
+}
+
+// ScopeForSharedDelete consumes only an exact tracked Delete fact, after
+// the store has established a separately opted-in safe physical delete route.
+func ScopeForSharedDelete(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "delete", true)
 }
 
 // Assignment and other non-scalar write dependencies remain scoped

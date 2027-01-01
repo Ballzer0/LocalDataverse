@@ -51,7 +51,11 @@ func ownedReadPredicate(p security.Principal, entity string, route customRoute, 
 }
 
 func ownedDeletePredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
-	return ownedRowPredicate(p, route, security.ScopeForDelete(p, entity), args)
+	scope := security.ScopeForDelete(p, entity)
+	if route.deleteShares && route.ownedLifecycle && route.registeredTeams {
+		scope = security.ScopeForSharedDelete(p, entity)
+	}
+	return ownedRowPredicate(p, route, scope, args)
 }
 
 func ownedWritePredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
@@ -109,7 +113,8 @@ func ownedRowPredicate(p security.Principal, route customRoute, scope security.R
 	if len(scope.DeepUnits) > 0 {
 		classes = append(classes, bu+" IN (WITH RECURSIVE descendants(id) AS (SELECT id FROM public.business_units WHERE id::text=ANY("+bind(scope.DeepUnits)+"::text[]) UNION SELECT child.id FROM public.business_units child JOIN descendants parent ON child.parent_id=parent.id) SELECT id FROM descendants)")
 	}
-	if scope.ShareOperation == "read" || (scope.ShareOperation == "write" && route.writeShares && route.ownedLifecycle && route.registeredTeams) {
+	if scope.ShareOperation == "read" || (route.ownedLifecycle && route.registeredTeams &&
+		((scope.ShareOperation == "write" && route.writeShares) || (scope.ShareOperation == "delete" && route.deleteShares))) {
 		// A share is scoped to the immutable catalog table ID and native
 		// record key, never just the GUID or a caller-controlled alias.
 		grantee := "(NOT sh.grantee_is_team AND sh.grantee_id::text=" + bind(p.ID) + "::text)"

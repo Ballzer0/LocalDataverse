@@ -264,4 +264,5 @@ func testScalarWriteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.Po
 	count(0)
 	patch(path, "reader", `{"rank_code":99}`, 404)
 	testModifyAccessHTTP(t, ctx, db, request, base, f, id)
+	testTrackedDeleteSharesHTTP(t, ctx, db, request, base, f, id)
 }

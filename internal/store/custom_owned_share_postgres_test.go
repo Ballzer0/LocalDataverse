@@ -545,4 +545,6 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	}
 	applyModify(records.ErrNotFound)
 
+	testTrackedDeleteShareRuntime(t, ctx, operator, runtime, source, member, team, group, row)
+
 }

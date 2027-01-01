@@ -114,3 +114,21 @@ func TestScalarWriteShareScope(t *testing.T) {
 		}
 	}
 }
+
+func TestTrackedDeleteShareScope(t *testing.T) {
+	for _, tc := range []struct {
+		team                 string
+		direct, member, want bool
+	}{
+		{"", false, false, true}, {"t", false, true, false}, {"t", true, true, true}, {"t", true, false, false},
+	} {
+		p := Principal{ID: "u", Grants: []Grant{{Entity: "rows", Operation: "delete", Depth: "basic", Team: tc.team, DirectBasic: tc.direct}}}
+		if tc.member {
+			p.Teams = []string{"t"}
+		}
+		got := ScopeForSharedDelete(p, "rows")
+		if (got.ShareOperation == "delete") != tc.want || ScopeForDelete(p, "rows").ShareOperation != "" || ScopeForScalarWrite(p, "rows").ShareOperation != "" || ScopeForRead(p, "rows").ShareOperation != "" {
+			t.Fatalf("invalid Delete share scope %+v %+v", tc, got)
+		}
+	}
+}

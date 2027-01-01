@@ -28,7 +28,8 @@ func ownedDeleteConfigurationSQL(relation string) string {
 // Exactly one native GUID or validated scalar alternate key and a Delete
 // row scope participate in one statement. Alternate addresses additionally
 // require independent key-field and row Read scope; a read share can only
-// satisfy the latter, never Delete. No unscoped identity probe occurs.
+// satisfy the latter, never Delete. An independently opted-in tracked Delete
+// share may contribute only to this scoped operation. No unscoped identity probe occurs.
 // The row trigger cleans the tracked generation and shares in the same tx.
 func deleteOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, version *string) error {
 	if !route.ownedRead || !route.ownedLifecycle {

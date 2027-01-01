@@ -1,0 +1,112 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/Ballzer0/LocalDataverse/internal/records"
+	"github.com/Ballzer0/LocalDataverse/internal/security"
+	"github.com/jackc/pgx/v5"
+)
+
+func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, source security.Principal, member, team, group, row string) {
+	t.Helper()
+	const id = "7a0a4321-cb72-42c8-9c03-dbafa4123049"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := operator.pool.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Source owns the disposable row; a same-BU recipient does not.
+	exec(`INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) SELECT $1,'delete-share-ephemeral',_ldv_owner_id,_ldv_business_unit FROM record_data.runtime_lifecycle_rows WHERE id=$2`, id, row)
+	defer exec(`DELETE FROM record_data.runtime_lifecycle_rows WHERE id=$1`, id)
+	exec(`UPDATE catalog_record_routes SET allow_owned_delete=true,allow_owned_delete_shares=true WHERE table_id=$1`, lifecycleTableID)
+	defer func() {
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, id)
+		exec(`UPDATE catalog_record_routes SET allow_owned_delete_shares=false WHERE table_id=$1`, lifecycleTableID)
+	}()
+	exec(`INSERT INTO role_grants VALUES('lifecycle-team-share-member',$1,'delete','basic')`, lifecycleSet)
+	defer exec(`DELETE FROM role_grants WHERE role_id='lifecycle-team-share-member' AND entity=$1 AND operation='delete'`, lifecycleSet)
+	var generation string
+	if err := operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, id).Scan(&generation); err != nil {
+		t.Fatal(err)
+	}
+	seed := func() {
+		exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,'delete',true,$4)`, lifecycleTableID, id, member, generation)
+	}
+	seed()
+	recipient, err := runtime.Principal(ctx, member, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtime.CustomRecord(ctx, recipient, lifecycleSet, id, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("Delete share gave Read: %v", err)
+	}
+	// Snapshot sees the Delete fact, then source revokes in a distinct
+	// service transaction. Lifecycle deletion must conflict with the
+	// private identity tuple touched by that revocation, rolling back.
+	stale, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stale.Rollback(ctx)
+	var count int
+	if err = stale.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, id).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("stale count %d %v", count, err)
+	}
+	rev := records.CustomMutation{RevokeShare: &records.ShareTarget{Source: records.RecordReference{EntitySet: lifecycleSet, ID: id}, Recipient: records.RecordReference{EntitySet: "systemusers", ID: member}}}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{rev}); err != nil {
+		t.Fatalf("revoke Delete: %v", err)
+	}
+	if err = deleteCustomRecordInTx(ctx, stale, recipient, lifecycleSet, id, nil, nil); !customSerializationFailure(err) {
+		t.Fatalf("stale delete after revoke %v", err)
+	}
+	if err = stale.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = runtime.DeleteCustomRecord(ctx, recipient, lifecycleSet, id, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("revoked Delete %v", err)
+	}
+	seed()
+	if _, err = runtime.pool.Exec(ctx, `DELETE FROM public.custom_record_shares WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, id); err == nil {
+		t.Fatal("runtime has generic share DML")
+	}
+	if err = runtime.DeleteCustomRecord(ctx, recipient, lifecycleSet, id, nil); err != nil {
+		t.Fatalf("restricted shared delete %v", err)
+	}
+	var identities, shares int
+	if err = operator.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2),(SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2)`, lifecycleTableID, id).Scan(&identities, &shares); err != nil || identities != 0 || shares != 0 {
+		t.Fatalf("lifecycle not cleared %d %d %v", identities, shares, err)
+	}
+	// A fresh incarnation with a team Delete share is accessible to its
+	// actual mapped member, not an identically named local systemuser.
+	exec(`INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) SELECT $1,'delete-share-ephemeral',_ldv_owner_id,_ldv_business_unit FROM record_data.runtime_lifecycle_rows WHERE id=$2`, id, row)
+	var fresh string
+	if err = operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, id).Scan(&fresh); err != nil || fresh == generation {
+		t.Fatalf("new identity %s %v", fresh, err)
+	}
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation,lifecycle,lifecycle_generation) VALUES($1,$2,$3,true,'delete',true,$4)`, lifecycleTableID, id, team, fresh)
+	collision, err := runtime.Principal(ctx, team, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = runtime.DeleteCustomRecord(ctx, collision, lifecycleSet, id, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("same GUID user consumed team Delete %v", err)
+	}
+	if err = runtime.DeleteCustomRecord(ctx, recipient, lifecycleSet, id, nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("no-claim recipient consumed team Delete %v", err)
+	}
+	mapped, err := runtime.Principal(ctx, member, []string{group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = runtime.DeleteCustomRecord(ctx, mapped, lifecycleSet, id, nil); err != nil {
+		t.Fatalf("mapped member Delete %v", err)
+	}
+	if err = operator.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2),(SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2)`, lifecycleTableID, id).Scan(&identities, &shares); err != nil || identities != 0 || shares != 0 {
+		t.Fatalf("team lifecycle not cleared %d %d %v", identities, shares, err)
+	}
+
+}
