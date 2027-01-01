@@ -24,6 +24,15 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 			t.Fatal(err)
 		}
 	}
+	// Earlier field-security fixtures secure note, which is also a
+	// member of an earlier synthetic composite key. Restore valid key
+	// metadata for the duration of this edge fixture; no serving DDL.
+	var secured bool
+	if err := operator.pool.QueryRow(ctx, `SELECT is_secured FROM catalog_attributes WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID).Scan(&secured); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE catalog_attributes SET is_secured=false WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
+	defer exec(`UPDATE catalog_attributes SET is_secured=$2 WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID, secured)
 	exec(`INSERT INTO record_data.runtime_lifecycle_rows(id,title,_ldv_owner_id,_ldv_business_unit) SELECT $1,'edge-own',$2,business_unit FROM principals WHERE id=$2`, own, member)
 	defer exec(`DELETE FROM record_data.runtime_lifecycle_rows WHERE id=$1`, own)
 	exec(`CREATE TABLE record_data.runtime_owned_edge(left_id uuid REFERENCES record_data.runtime_lifecycle_rows(id),right_id uuid REFERENCES record_data.runtime_lifecycle_rows(id),PRIMARY KEY(left_id,right_id))`)
@@ -55,6 +64,12 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 		t.Fatal(err)
 	}
 	a, b := records.RecordReference{EntitySet: lifecycleSet, ID: own}, records.RecordReference{EntitySet: lifecycleSet, ID: row}
+	var oldTitle string
+	if err := operator.pool.QueryRow(ctx, `SELECT title FROM record_data.runtime_lifecycle_rows WHERE id=$1`, row).Scan(&oldTitle); err != nil {
+		t.Fatal(err)
+	}
+	aa := records.RecordReference{EntitySet: lifecycleSet, Alternate: records.AlternateKey{"title": records.TextValue("edge-own")}}
+	bb := records.RecordReference{EntitySet: lifecycleSet, Alternate: records.AlternateKey{"title": records.TextValue(oldTitle)}}
 	stale, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		t.Fatal(err)
@@ -68,26 +83,46 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{revoke}); err != nil {
 		t.Fatal(err)
 	}
-	if err = changeCustomCollectionReference(ctx, stale, actor, a, "ownedEdgeOut", b, false); !customSerializationFailure(err) {
+	if err = changeCustomCollectionReference(ctx, stale, actor, aa, "ownedEdgeOut", bb, false); !customSerializationFailure(err) {
 		t.Fatalf("stale owned edge after revoke %v", err)
 	}
 	if err = stale.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err = runtime.ChangeCustomCollectionReference(ctx, actor, a, "ownedEdgeOut", b, false); !errors.Is(err, records.ErrNotFound) {
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, aa, "ownedEdgeOut", bb, false); !errors.Is(err, records.ErrNotFound) {
 		t.Fatalf("revoked edge %v", err)
 	}
 	seed()
-	// Opposite directions use stable lock order and idempotent edge insert.
+	// A snapshot retaining an old key cannot link a renamed row.
+	renamed, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer renamed.Rollback(ctx)
+	if _, err := renamed.Exec(ctx, `SELECT 1 FROM record_data.runtime_lifecycle_rows WHERE id=$1`, row); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET title='edge-renamed' WHERE id=$1`, row)
+	if err := changeCustomCollectionReference(ctx, renamed, actor, aa, "ownedEdgeOut", bb, false); !customSerializationFailure(err) {
+		t.Fatalf("stale alternate endpoint after rename %v", err)
+	}
+	if err := renamed.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.ChangeCustomCollectionReference(ctx, actor, aa, "ownedEdgeOut", bb, false); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("missing old alternate endpoint %v", err)
+	}
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET title=$1 WHERE id=$2`, oldTitle, row)
+	// Opposite directions use stable GUID lock order even with aliases.
 	start := make(chan struct{})
 	outcomes := make(chan error, 2)
 	go func() {
 		<-start
-		outcomes <- runtime.ChangeCustomCollectionReference(ctx, actor, a, "ownedEdgeOut", b, false)
+		outcomes <- runtime.ChangeCustomCollectionReference(ctx, actor, aa, "ownedEdgeOut", b, false)
 	}()
 	go func() {
 		<-start
-		outcomes <- runtime.ChangeCustomCollectionReference(ctx, actor, b, "ownedEdgeIn", a, false)
+		outcomes <- runtime.ChangeCustomCollectionReference(ctx, actor, bb, "ownedEdgeIn", aa, false)
 	}()
 	close(start)
 	for i := 0; i < 2; i++ {
@@ -98,7 +133,7 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 	if err = operator.pool.QueryRow(ctx, `SELECT count(*) FROM record_data.runtime_owned_edge WHERE left_id=$1 AND right_id=$2`, own, row).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("edge count %d %v", count, err)
 	}
-	if err = runtime.ChangeCustomCollectionReference(ctx, actor, b, "ownedEdgeIn", a, true); err != nil {
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, bb, "ownedEdgeIn", aa, true); err != nil {
 		t.Fatal(err)
 	}
 	if err = runtime.ChangeCustomCollectionReference(ctx, actor, a, "ownedEdgeOut", b, true); !errors.Is(err, records.ErrNotFound) {

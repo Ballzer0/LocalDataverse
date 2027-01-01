@@ -48,12 +48,13 @@ func (s *Store) CustomRecordByAlternateKey(ctx context.Context, p security.Princ
 }
 
 type resolvedAlternateKey struct {
-	predicate      string
-	args           []any
-	columns        []string
-	values         records.AlternateKey
-	temporalKinds  map[string]string
-	readOnlyLookup bool // owned lookup aliases may address reads, never mutations
+	predicate       string
+	sourcePredicate string // exact same predicate qualified for joined source queries
+	args            []any
+	columns         []string
+	values          records.AlternateKey
+	temporalKinds   map[string]string
+	readOnlyLookup  bool // owned lookup aliases may address reads, never mutations
 }
 
 // Read endpoints may use the migration-51 owned lookup property opt-in.
@@ -218,6 +219,7 @@ func resolveAlternateKeyMode(ctx context.Context, tx pgx.Tx, p security.Principa
 		return out, fmt.Errorf("alternate key columns lack supported physical types")
 	}
 	terms := make([]string, 0, len(matched.Attributes))
+	sourceTerms := make([]string, 0, len(matched.Attributes))
 	for _, name := range matched.Attributes {
 		value := out.values[name]
 		parameter := value.Value()
@@ -239,9 +241,12 @@ func resolveAlternateKeyMode(ctx context.Context, tx pgx.Tx, p security.Principa
 		}
 		out.args = append(out.args, parameter)
 		out.columns = append(out.columns, pgx.Identifier{name}.Sanitize())
-		terms = append(terms, out.columns[len(out.columns)-1]+fmt.Sprintf("=$%d", len(out.args))+cast)
+		suffix := fmt.Sprintf("=$%d", len(out.args)) + cast
+		terms = append(terms, out.columns[len(out.columns)-1]+suffix)
+		sourceTerms = append(sourceTerms, pgx.Identifier{customRecordSource, name}.Sanitize()+suffix)
 	}
 	out.predicate = strings.Join(terms, " AND ")
+	out.sourcePredicate = strings.Join(sourceTerms, " AND ")
 	return out, nil
 }
 

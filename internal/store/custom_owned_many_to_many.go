@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -12,14 +13,15 @@ import (
 )
 
 type edgeEndpoint struct {
-	route    customRoute
-	address  records.RecordReference
-	appendTo bool
+	route     customRoute
+	address   records.RecordReference
+	appendTo  bool
+	alternate *resolvedAlternateKey
 }
 
-// New opt-in: only a GUID-addressed private edge, never an endpoint
-// mutation. Strict tracked owned routes and ordinary organization-owned
-// routes may coexist. Alternate addresses remain on the old unowned path.
+// Only a private edge, never an endpoint mutation. Strict tracked owned
+// routes and ordinary organization-owned routes may coexist. Exact scalar
+// alternate addresses resolve under the same scopes as GUID addresses.
 func changeOwnedManyToManyReference(ctx context.Context, tx pgx.Tx, p security.Principal, address records.RecordReference, source customRoute, lookup lookupRoute, reference records.RecordReference, remove bool) error {
 	if !lookup.many || !lookup.reverseWritable || !lookup.ownedNavigation || !lookup.ownedWritable {
 		return records.ErrNotFound
@@ -31,11 +33,8 @@ func changeOwnedManyToManyReference(ctx context.Context, tx pgx.Tx, p security.P
 	if !source.ownedRead && !target.ownedRead {
 		return changeManyToManyReference(ctx, tx, p, address, source, lookup, reference, remove)
 	}
-	if address.Alternate != nil || reference.Alternate != nil || !validCustomGUID(address.ID) || !validCustomGUID(reference.ID) {
-		return records.ErrInvalidUpdate
-	}
 	reference.EntitySet = lookup.targetSet
-	endpoints := []edgeEndpoint{{source, address, true}, {target, reference, false}}
+	endpoints := []edgeEndpoint{{route: source, address: address, appendTo: true}, {route: target, address: reference}}
 	// Resolve both table/operation/primary gates before looking at
 	// record existence or touching the bridge.
 	for _, endpoint := range endpoints {
@@ -49,6 +48,51 @@ func changeOwnedManyToManyReference(ctx context.Context, tx pgx.Tx, p security.P
 	if err := validateWritableBridge(ctx, tx, lookup); err != nil {
 		return err
 	}
+	// Validate both exact addresses (metadata and key-field grants) before
+	// resolving either identity. Lookup-key writes remain unsupported.
+	for i := range endpoints {
+		e := &endpoints[i]
+		if e.address.Alternate == nil {
+			if !validCustomGUID(e.address.ID) {
+				return records.ErrInvalidUpdate
+			}
+			continue
+		}
+		if e.address.ID != "" {
+			return records.ErrInvalidUpdate
+		}
+		var resolved resolvedAlternateKey
+		var err error
+		if e.route.ownedRead {
+			resolved, err = resolveOwnedScalarMutationKey(ctx, tx, p, e.route, e.address.EntitySet, e.address.Alternate)
+		} else {
+			resolved, err = resolveAlternateKey(ctx, tx, p, e.route, e.address.EntitySet, e.address.Alternate)
+		}
+		if err != nil {
+			return err
+		}
+		for _, value := range resolved.values {
+			if _, lookup := value.GUID(); lookup {
+				return records.ErrInvalidAlternateKey
+			}
+		}
+		e.alternate = &resolved
+	}
+	// Resolve aliases without locks, using every endpoint scope. This is
+	// only a canonical identity lookup inside the mutation snapshot, not
+	// a separate public read or an authorization shortcut. Recheck exact
+	// alias, GUID and scopes together while locking in canonical order.
+	for i := range endpoints {
+		e := &endpoints[i]
+		if e.alternate != nil {
+			id, _, err := readEdgeEndpoint(ctx, tx, p, *e, false)
+			if err != nil {
+				return err
+			}
+			e.address.ID = id
+		}
+	}
+	sourceID, targetID := endpoints[0].address.ID, endpoints[1].address.ID
 	// Opposite navigation directions use identical physical lock order.
 	// Lock with FOR SHARE, not KEY SHARE: ownership/nonkey changes must
 	// conflict with a stale authorization snapshot as well as deletion.
@@ -61,7 +105,7 @@ func changeOwnedManyToManyReference(ctx context.Context, tx pgx.Tx, p security.P
 	})
 	generations := make([]string, len(endpoints))
 	for i, endpoint := range endpoints {
-		generation, err := lockEdgeEndpoint(ctx, tx, p, endpoint)
+		_, generation, err := readEdgeEndpoint(ctx, tx, p, endpoint, true)
 		if err != nil {
 			return err
 		}
@@ -84,7 +128,7 @@ func changeOwnedManyToManyReference(ctx context.Context, tx pgx.Tx, p security.P
 			return records.ErrNotFound
 		}
 	}
-	return mutateBridgeEdge(ctx, tx, lookup, address.ID, reference.ID, remove)
+	return mutateBridgeEdge(ctx, tx, lookup, sourceID, targetID, remove)
 }
 
 func authorizeEdgeEndpoint(ctx context.Context, tx pgx.Tx, p security.Principal, e edgeEndpoint) error {
@@ -109,29 +153,59 @@ func authorizeEdgeEndpoint(ctx context.Context, tx pgx.Tx, p security.Principal,
 
 // Row scope is independent on each endpoint. Read shares may establish
 // Read, but Write, Append and source AppendTo are all ordinary scopes.
-func lockEdgeEndpoint(ctx context.Context, tx pgx.Tx, p security.Principal, e edgeEndpoint) (string, error) {
+func readEdgeEndpoint(ctx context.Context, tx pgx.Tx, p security.Principal, e edgeEndpoint, lock bool) (string, string, error) {
 	route, set := e.route, e.address.EntitySet
 	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
-	args := []any{e.address.ID}
-	where := key + "=$1::uuid"
+	var args []any
+	var terms []string
+	if e.alternate != nil {
+		args = append(args, e.alternate.args...)
+		terms = append(terms, "("+e.alternate.sourcePredicate+")")
+	}
+	if e.address.ID != "" {
+		args = append(args, e.address.ID)
+		terms = append(terms, key+fmt.Sprintf("=$%d::uuid", len(args)))
+	}
+	if len(terms) == 0 || (lock && !validCustomGUID(e.address.ID)) {
+		return "", "", records.ErrInvalidUpdate
+	}
 	from := " FROM ONLY " + relation + " AS " + customRecordSource
 	projection := "''::text"
 	if route.ownedRead {
+		n := len(args)
 		args = append(args, route.tableID, route.relation, route.primary)
-		from += " JOIN ONLY ldv_internal.custom_record_identities ri ON ri.record_id=" + key + " AND ri.table_id=$2::uuid AND ri.relation_name=$3 AND ri.primary_id=$4"
+		from += " JOIN ONLY ldv_internal.custom_record_identities ri ON ri.record_id=" + key + fmt.Sprintf(" AND ri.table_id=$%d::uuid AND ri.relation_name=$%d AND ri.primary_id=$%d", n+1, n+2, n+3)
 		projection = "ri.generation_id::text"
-		where += " AND " + ownedReadPredicate(p, set, route, &args)
-		where += " AND " + ownedWritePredicate(p, set, route, &args)
-		where += " AND " + ownedRowPredicate(p, route, security.ScopeForAppend(p, set), &args)
+		terms = append(terms, ownedReadPredicate(p, set, route, &args),
+			ownedWritePredicate(p, set, route, &args),
+			ownedRowPredicate(p, route, security.ScopeForAppend(p, set), &args))
 		if e.appendTo {
-			where += " AND " + ownedRowPredicate(p, route, security.ScopeForAppendTo(p, set), &args)
+			terms = append(terms, ownedRowPredicate(p, route, security.ScopeForAppendTo(p, set), &args))
 		}
 	}
-	var generation string
-	err := tx.QueryRow(ctx, "SELECT "+projection+from+" WHERE "+where+" FOR SHARE OF "+customRecordSource, args...).Scan(&generation)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", records.ErrNotFound
+	query := "SELECT " + key + "::text," + projection + from + " WHERE " + strings.Join(terms, " AND ") + " LIMIT 2"
+	if lock {
+		query += " FOR SHARE OF " + customRecordSource
 	}
-	return generation, err
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return "", "", err
+	}
+	type identity struct{ id, generation string }
+	actual, err := pgx.CollectExactlyOneRow(rows, func(r pgx.CollectableRow) (identity, error) {
+		var v identity
+		err := r.Scan(&v.id, &v.generation)
+		return v, err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", records.ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if !validCustomGUID(actual.id) || (e.address.ID != "" && !strings.EqualFold(actual.id, e.address.ID)) {
+		return "", "", fmt.Errorf("invalid edge endpoint identity")
+	}
+	return actual.id, actual.generation, nil
 }
