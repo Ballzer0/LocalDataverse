@@ -82,6 +82,15 @@ func (s *Store) PrincipalAccess(ctx context.Context, p security.Principal, bound
 		if allowed {
 			rights |= op.bit
 		}
+		if op.name == "write" && (opRoute.assignUser || opRoute.assignTeam) {
+			assignment, err := hasAssignmentAccess(ctx, tx, p, target, generation, opRoute)
+			if err != nil {
+				return 0, err
+			}
+			if assignment {
+				rights |= records.AccessAssign
+			}
+		}
 	}
 	// A share can never supply Share authority. This is source row scope,
 	// not a promise that a proposed recipient is eligible for any grant.
@@ -100,6 +109,41 @@ func (s *Store) PrincipalAccess(ctx context.Context, p security.Principal, bound
 		return 0, err
 	}
 	return rights, nil
+}
+
+// Assignment access is the modeled source eligibility for at least one
+// enabled assignee kind; it neither resolves nor interrogates a recipient.
+func hasAssignmentAccess(ctx context.Context, tx pgx.Tx, p security.Principal, target records.RecordReference, generation string, route customRoute) (bool, error) {
+	err := validateAssignmentSource(ctx, tx, p, route, target.EntitySet)
+	if errors.Is(err, records.ErrForbidden) || errors.Is(err, records.ErrInvalidUpdate) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	allowed, err := hasInspectionScope(ctx, tx, target, generation, route, func(args *[]any) string {
+		return ownedAssignmentPredicate(p, target.EntitySet, route, args)
+	})
+	if err != nil || !allowed {
+		return false, err
+	}
+	for _, option := range []struct {
+		set     string
+		enabled bool
+	}{{"systemusers", route.assignUser}, {"teams", route.assignTeam}} {
+		if !option.enabled {
+			continue
+		}
+		err := validateAssignmentDirectory(ctx, tx, p, option.set)
+		if errors.Is(err, records.ErrForbidden) || errors.Is(err, records.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // The already-authorized target identity is pinned to the current

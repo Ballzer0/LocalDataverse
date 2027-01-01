@@ -301,6 +301,26 @@ func testGroupTeamRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Inspection uses the same assignment checks without taking a write lock
+	// or gaining any policy/catalog mutation capability.
+	exec(`UPDATE catalog_record_routes SET allow_owned_inspect_principal=true WHERE table_id=$1`, lifecycleTableID)
+	targetAccess := records.RecordReference{EntitySet: lifecycleSet, ID: legacyRow}
+	checkAssign := func(p security.Principal, want bool) {
+		t.Helper()
+		rights, err := runtime.PrincipalAccess(ctx, p, p.ID, targetAccess)
+		if err != nil || (rights&records.AccessAssign != 0) != want {
+			t.Fatalf("restricted assignment inspection %d %v want Assign=%v", rights, err, want)
+		}
+	}
+	checkAssign(dirPrincipal, true)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity='systemusers' AND operation='appendto'`, lifecycleRole)
+	noAppend, err := runtime.Principal(ctx, lifecycleReaderID, []string{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAssign(noAppend, false)
+	exec(`INSERT INTO role_grants VALUES($1,'systemusers','appendto','global')`, lifecycleRole)
+	exec(`UPDATE catalog_record_routes SET allow_owned_inspect_principal=false WHERE table_id=$1`, lifecycleTableID)
 	change := records.RecordUpdate{ConditionalPatch: true, References: map[string]*records.RecordReference{"ownerid": {EntitySet: "systemusers", ID: assignee}}}
 	// Two competing assignments start with the same authorized owner.
 	// Only one may commit; a retry must re-evaluate the current row.

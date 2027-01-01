@@ -175,7 +175,7 @@ func testTrackedDeleteShareRuntime(t *testing.T, ctx context.Context, operator, 
 			t.Fatalf("restricted principal access %d want %d, %v want %v", got, want, err, wantErr)
 		}
 	}
-	checkAccess(source, records.AccessRead|records.AccessWrite|records.AccessDelete|records.AccessShare, nil)
+	checkAccess(source, records.AccessRead|records.AccessWrite|records.AccessDelete|records.AccessShare|records.AccessAssign, nil)
 	exec(`UPDATE principals SET active=false WHERE id=$1`, source.ID)
 	checkAccess(source, 0, records.ErrForbidden)
 	exec(`UPDATE principals SET active=true WHERE id=$1`, source.ID)

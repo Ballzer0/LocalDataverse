@@ -45,7 +45,7 @@ func TestPrincipalAccessParameter(t *testing.T) {
 			t.Fatalf("%s %d %s", tc.method, w.Code, w.Body.String())
 		}
 	}
-	if principalAccessText(records.AccessRead|records.AccessWrite|records.AccessDelete|records.AccessShare) != "ReadAccess, WriteAccess, DeleteAccess, ShareAccess" || principalAccessText(0) != "None" {
+	if principalAccessText(records.AccessRead|records.AccessWrite|records.AccessDelete|records.AccessShare|records.AccessAssign) != "ReadAccess, WriteAccess, DeleteAccess, ShareAccess, AssignAccess" || principalAccessText(0) != "None" {
 		t.Fatal("incorrect mask")
 	}
 }

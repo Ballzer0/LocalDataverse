@@ -42,44 +42,19 @@ func assignOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	if !((assignee.EntitySet == "systemusers" && route.assignUser) || (assignee.EntitySet == "teams" && route.assignTeam)) {
 		return "", records.ErrInvalidUpdate
 	}
-	for _, op := range []string{"read", "write", "assign"} {
-		if !security.HasPrivilege(p, entitySet, op) {
-			return "", records.ErrForbidden
-		}
-	}
-	// The same exact schema/model gate as ownerid navigation plus the
-	// assignment-specific physical side effect guard. The ordinary
-	// scoped update loader already checked native triggers and FK effects.
-	var valid, secured bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS(`+ownershipNavigationMappings+` AND a.table_id=$1::uuid AND a.logical_name='ownerid'),
-        COALESCE((SELECT is_secured FROM catalog_attributes WHERE table_id=$1::uuid AND logical_name='ownerid'),false)`, route.tableID).Scan(&valid, &secured)
-	if err != nil {
+	if err := validateAssignmentSource(ctx, tx, p, route, entitySet); err != nil {
 		return "", err
-	}
-	if !valid {
-		return "", records.ErrInvalidUpdate
-	}
-	if !security.CanField(p, entitySet, "ownerid", "read", secured) || !security.CanField(p, entitySet, "ownerid", "write", secured) {
-		return "", records.ErrForbidden
-	}
-	if err = tx.QueryRow(ctx, "SELECT "+ownedAssignmentConfigurationSQL("$1"), route.relation).Scan(&valid); err != nil {
-		return "", err
-	}
-	if !valid {
-		return "", fmt.Errorf("owner assignment configuration could affect unrelated identity data")
 	}
 
 	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
 	args := []any{id}
 	where := key + "=$1::uuid"
-	where += " AND " + ownedReadPredicate(p, entitySet, route, &args)
-	where += " AND " + ownedWritePredicate(p, entitySet, route, &args)
-	where += " AND " + ownedRowPredicate(p, route, security.ScopeForAssign(p, entitySet), &args)
+	where += " AND " + ownedAssignmentPredicate(p, entitySet, route, &args)
 	// Scope and lock the existing row BEFORE examining the proposed
 	// recipient. Unauthorized sources cannot be used as a target oracle.
 	relation := pgx.Identifier{"record_data", route.relation}.Sanitize()
 	var currentBU string
-	err = tx.QueryRow(ctx, "SELECT "+customRecordSource+"._ldv_business_unit::text FROM ONLY "+relation+" AS "+customRecordSource+" WHERE "+where+" FOR UPDATE", args...).Scan(&currentBU)
+	err := tx.QueryRow(ctx, "SELECT "+customRecordSource+"._ldv_business_unit::text FROM ONLY "+relation+" AS "+customRecordSource+" WHERE "+where+" FOR UPDATE", args...).Scan(&currentBU)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", records.ErrNotFound
 	}
@@ -91,16 +66,10 @@ func assignOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	}
 	// This conservative slice always enforces the optional Dataverse
 	// assignee AppendTo gate and independent directory Read.
-	target, enabled, err := loadDirectory(ctx, tx, p, assignee.EntitySet)
-	if err != nil {
+	if err := validateAssignmentDirectory(ctx, tx, p, assignee.EntitySet); err != nil {
 		return "", err
 	}
-	if !enabled || !target.directory.principalKey {
-		return "", records.ErrNotFound
-	}
-	if !security.Can(p, assignee.EntitySet, "appendto", security.Record{OrganizationOwned: true}) {
-		return "", records.ErrForbidden
-	}
+
 	facts, err := authorizeAssignmentRecipient(ctx, tx, entitySet, assignee, currentBU)
 	if err != nil {
 		return "", err
@@ -138,6 +107,60 @@ func assignOwnedRecord(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 		return "", fmt.Errorf("owner assignment did not persist exact intended identity")
 	}
 	return actual, nil
+}
+
+// Share the source validation and predicates with self-access inspection.
+// Route loading has already validated the ordinary native update path.
+func validateAssignmentSource(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet string) error {
+	for _, op := range []string{"read", "write", "assign"} {
+		if !security.HasPrivilege(p, entitySet, op) {
+			return records.ErrForbidden
+		}
+	}
+	// The same exact schema/model gate as ownerid navigation plus the
+	// assignment-specific physical side effect guard. The ordinary
+	// scoped update loader already checked native triggers and FK effects.
+	var valid, secured bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(`+ownershipNavigationMappings+` AND a.table_id=$1::uuid AND a.logical_name='ownerid'),
+        COALESCE((SELECT is_secured FROM catalog_attributes WHERE table_id=$1::uuid AND logical_name='ownerid'),false)`, route.tableID).Scan(&valid, &secured)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return records.ErrInvalidUpdate
+	}
+	if !security.CanField(p, entitySet, "ownerid", "read", secured) || !security.CanField(p, entitySet, "ownerid", "write", secured) {
+		return records.ErrForbidden
+	}
+	if err = tx.QueryRow(ctx, "SELECT "+ownedAssignmentConfigurationSQL("$1"), route.relation).Scan(&valid); err != nil {
+		return err
+	}
+	if !valid {
+		return fmt.Errorf("owner assignment configuration could affect unrelated identity data")
+	}
+	return nil
+}
+
+func ownedAssignmentPredicate(p security.Principal, entitySet string, route customRoute, args *[]any) string {
+	return ownedReadPredicate(p, entitySet, route, args) + " AND " +
+		ownedWritePredicate(p, entitySet, route, args) + " AND " +
+		ownedRowPredicate(p, route, security.ScopeForAssign(p, entitySet), args)
+}
+
+// This checks only the caller's directory prerequisites. The concrete
+// recipient must still be active, eligible and in the same owning BU.
+func validateAssignmentDirectory(ctx context.Context, tx pgx.Tx, p security.Principal, entitySet string) error {
+	target, enabled, err := loadDirectory(ctx, tx, p, entitySet)
+	if err != nil {
+		return err
+	}
+	if !enabled || !target.directory.principalKey {
+		return records.ErrNotFound
+	}
+	if !security.Can(p, entitySet, "appendto", security.Record{OrganizationOwned: true}) {
+		return records.ErrForbidden
+	}
+	return nil
 }
 
 // The caller has already authorized and locked the source and the

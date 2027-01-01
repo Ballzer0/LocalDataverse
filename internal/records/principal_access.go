@@ -16,6 +16,7 @@ const (
 	AccessWrite
 	AccessDelete
 	AccessShare
+	AccessAssign
 )
 
 // PrincipalAccessInspector accepts the exact bound systemuser identity.

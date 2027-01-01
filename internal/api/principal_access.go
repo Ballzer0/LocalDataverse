@@ -39,7 +39,7 @@ func principalAccessText(rights records.RecordAccessRights) string {
 		bit  records.RecordAccessRights
 		name string
 	}{
-		{records.AccessRead, "ReadAccess"}, {records.AccessWrite, "WriteAccess"}, {records.AccessDelete, "DeleteAccess"}, {records.AccessShare, "ShareAccess"},
+		{records.AccessRead, "ReadAccess"}, {records.AccessWrite, "WriteAccess"}, {records.AccessDelete, "DeleteAccess"}, {records.AccessShare, "ShareAccess"}, {records.AccessAssign, "AssignAccess"},
 	} {
 		if rights&right.bit != 0 {
 			names = append(names, right.name)
