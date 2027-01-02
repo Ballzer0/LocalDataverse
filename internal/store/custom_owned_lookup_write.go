@@ -14,11 +14,16 @@ import (
 // One existing strict tracked source and an exact GUID target. The separate
 // replacement opt-in permits a clear or reparent only after independently
 // authorizing the current target. No create, upsert, alternate, scalar
-// combination or reverse-collection path.
-func changeOwnedLookup(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, set, id string, alternate records.AlternateKey, changes records.RecordUpdate, lookup lookupRoute, reference *records.RecordReference, version *string) (string, error) {
+// combination. Reverse collection removal supplies an exact expected parent.
+func changeOwnedLookup(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, set, id string, alternate records.AlternateKey, changes records.RecordUpdate, lookup lookupRoute, reference *records.RecordReference, version, expectedOld *string) (string, error) {
 	if !source.ownedRead || !source.ownedLifecycle || !source.registeredTeams ||
 		!lookup.ownedNavigation || !lookup.ownedWritable || !lookup.writable || lookup.many || lookup.reverse ||
 		alternate != nil || !validCustomGUID(id) || changes.StructuralOnly || len(changes.Fields) != 0 || len(changes.References) != 1 {
+		return "", records.ErrInvalidUpdate
+	}
+	// A targeted reverse removal cannot become a generic clear. Only
+	// its explicit parent GUID can be the prior binding.
+	if expectedOld != nil && (reference != nil || !lookup.ownedReplace || !validCustomGUID(*expectedOld)) {
 		return "", records.ErrInvalidUpdate
 	}
 	var newID *string
@@ -79,6 +84,9 @@ func changeOwnedLookup(ctx context.Context, tx pgx.Tx, p security.Principal, sou
 		oldID, err = currentOwnedLookup(ctx, tx, p, source, set, id, lookup.column)
 		if err != nil {
 			return "", err
+		}
+		if expectedOld != nil && (oldID == nil || !strings.EqualFold(*oldID, *expectedOld)) {
+			return "", records.ErrNotFound
 		}
 		if oldID != nil && (newID == nil || !strings.EqualFold(*oldID, *newID)) {
 			old := parent

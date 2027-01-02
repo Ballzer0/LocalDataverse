@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -207,6 +208,93 @@ func testOwnedLookupWrites(t *testing.T, ctx context.Context, db *pgxpool.Pool, 
 	request("DELETE", ref, "reader-no-groups", "", 204, nil)
 	check("")
 
+	// The reverse path is separately enabled even after forward
+	// reparent and clear are available on the same relationship.
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reverse_navigation=true,allow_owned_reverse_read=true,allow_reverse_reference_write=true WHERE id=$1`, rel)
+	postReverse := func(who, parent, child string, status int) {
+		t.Helper()
+		request("POST", parent+"/linkedRows/$ref", who, body(child), status, nil)
+	}
+	delReverse := func(who, parent string, status int) {
+		t.Helper()
+		request("DELETE", parent+"/linkedRows("+left+")/$ref", who, "", status, nil)
+	}
+	postReverse("admin", b, a, 404)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_reverse_write=true WHERE id=$1`, rel)
+	for _, flag := range []string{"allow_owned_reverse_read", "allow_reverse_reference_write", "allow_owned_forward_replace"} {
+		// All identifiers here are fixed migration flags, not request input.
+		if _, err := db.Exec(ctx, "UPDATE catalog_one_to_many_relationships SET "+flag+"=false WHERE id=$1", rel); err == nil {
+			t.Fatalf("reverse missing prerequisite %s", flag)
+		}
+	}
+	childBefore, _ := request("GET", a, "admin", "", 200, nil)
+	parentBefore, _ := request("GET", b, "admin", "", 200, nil)
+	postReverse("reader-no-groups", b, a, 204)
+	check(right)
+	childAfter, _ := request("GET", a, "admin", "", 200, nil)
+	parentAfter, _ := request("GET", b, "admin", "", 200, nil)
+	if childBefore.Get("ETag") == childAfter.Get("ETag") || parentBefore.Get("ETag") != parentAfter.Get("ETag") {
+		t.Fatal("reverse association changed wrong version")
+	}
+	_, raw = request("GET", b+"/linkedRows/$count", "reader-no-groups", "", 200, nil)
+	if raw != "1" {
+		t.Fatalf("reverse related count %s", raw)
+	}
+	postReverse("reader-no-groups", b, a, 204)
+	delReverse("reader-no-groups", c, 404) // never clear a child's different parent
+	check(right)
+	postReverse("reader-no-groups", c, b, 404) // shared child Read/Write not ordinary Append
+	postReverse("admin", base+f.childSet+"(title='lookup-third')", a, 400)
+	postReverse("admin", c, base+f.childSet+"(title='http-grant-owned')", 400)
+	request("DELETE", b+"/linkedRows(title='http-grant-owned')/$ref", "admin", "", 400, nil)
+	request("POST", base+revokeAccessAction, "admin", revokeBody("owned_read_row", "id", right, readerID, "systemuser", "systemuserid"), 204, nil)
+	delReverse("reader-no-groups", b, 404)
+	postReverse("reader-no-groups", c, a, 404) // inaccessible old parent
+	check(right)
+	request("POST", base+grantAccessAction, "admin", strings.Replace(grantBody("owned_read_row", "id", right, readerID), "ReadAccess", "ReadAccess, WriteAccess", 1), 204, nil)
+	// Reparenting followed by a targeted removal at the previous
+	// address must not accidentally clear the newly assigned FK.
+	moveReverse := changePost(c+"/linkedRows/$ref", body(a))
+	oldRemove := changeDelete(b + "/linkedRows(" + left + ")/$ref")
+	newRemove := changeDelete(c + "/linkedRows(" + left + ")/$ref")
+	before, _ = request("GET", a, "admin", "", 200, nil)
+	media, wire = changesetBody(t, moveReverse, oldRemove)
+	bh, raw = request("POST", base+"$batch", "reader-no-groups", wire, 200, http.Header{"Content-Type": {media}})
+	ok, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: bh, Body: io.NopCloser(strings.NewReader(raw))})
+	if ok || len(results) != 1 || results[0].status != 404 {
+		t.Fatalf("reverse rollback %+v", results)
+	}
+	check(right)
+	after, _ = request("GET", a, "admin", "", 200, nil)
+	if before.Get("ETag") != after.Get("ETag") {
+		t.Fatal("wrong-parent rollback changed ETag")
+	}
+	media, wire = changesetBody(t, moveReverse, newRemove)
+	bh, raw = request("POST", base+"$batch", "reader-no-groups", wire, 200, http.Header{"Content-Type": {media}})
+	ok, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: bh, Body: io.NopCloser(strings.NewReader(raw))})
+	if !ok || len(results) != 2 || results[0].status != 204 || results[1].status != 204 {
+		t.Fatalf("reverse commit %+v", results)
+	}
+	check("")
+	delReverse("reader-no-groups", b, 404)
+	postReverse("reader-no-groups", c, a, 204)
+	request("DELETE", c+"/linkedRows/$ref?$id="+url.QueryEscape(f.origin+a), "reader-no-groups", "", 204, nil)
+	check("")
+	// Reverse field security shares the forward lookup grants.
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity=$2 AND field='link_target' AND operation='write'`, f.directRole, f.childSet)
+	postReverse("reader-no-groups", c, a, 403)
+	exec(`INSERT INTO role_field_grants VALUES($1,$2,'link_target','write')`, f.directRole, f.childSet)
+	// Independent multipart uses the same exact mutation executor.
+	media, wire = batchBody(t, changePost(c+"/linkedRows/$ref", body(a)))
+	bh, raw = request("POST", base+"$batch", "reader-no-groups", wire, 200, http.Header{"Content-Type": {media}})
+	parts := readBatchResults(t, 200, bh, strings.NewReader(raw))
+	if len(parts) != 1 || parts[0].status != 204 {
+		t.Fatalf("reverse independent %+v", parts)
+	}
+	check(third)
+	delReverse("reader-no-groups", c, 204)
+	check("")
+
 	testOwnedOrgLookup(t, ctx, db, request, base, f, left)
 }
 
@@ -265,5 +353,42 @@ func testOwnedOrgLookup(t *testing.T, ctx context.Context, db *pgxpool.Pool, req
 	var cleared *string
 	if err := db.QueryRow(ctx, `SELECT org_link::text FROM record_data.owned_read_rows WHERE id=$1`, sourceID).Scan(&cleared); err != nil || cleared != nil {
 		t.Fatalf("mixed clear %v %v", cleared, err)
+	}
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reverse_navigation=true,allow_owned_reverse_read=true,allow_reverse_reference_write=true WHERE id=$1`, rel)
+	collection := base + set + "(" + target + ")/orgLinkedRows"
+	child := base + f.childSet + "(" + sourceID + ")"
+	bind := `{"@odata.id":"` + f.origin + child + `"}`
+	request("POST", collection+"/$ref", "admin", bind, 404, nil)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_reverse_write=true WHERE id=$1`, rel)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, set)
+	request("POST", collection+"/$ref", "reader-no-groups", bind, 403, nil)
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, set)
+	request("POST", collection+"/$ref", "reader-no-groups", bind, 204, nil)
+	if err := db.QueryRow(ctx, `SELECT org_link::text FROM record_data.owned_read_rows WHERE id=$1`, sourceID).Scan(&actual); err != nil || actual != target {
+		t.Fatalf("mixed reverse %s %v", actual, err)
+	}
+	request("DELETE", collection+"("+sourceID+")/$ref", "reader-no-groups", "", 204, nil)
+	if err := db.QueryRow(ctx, `SELECT org_link::text FROM record_data.owned_read_rows WHERE id=$1`, sourceID).Scan(&cleared); err != nil || cleared != nil {
+		t.Fatalf("mixed reverse clear %v %v", cleared, err)
+	}
+	// An operator cannot turn the opposite mixed orientation into an
+	// unscoped legacy child update merely by setting the metadata flags.
+	const oppositeAttr = "df27e30a-25f0-4cb9-b264-d38aad7e5241"
+	const oppositeRel = "df27e30a-25f0-4cb9-b264-d38aad7e5242"
+	exec(`ALTER TABLE record_data.org_lookup_targets ADD COLUMN owned_back uuid REFERENCES record_data.owned_read_rows(id)`)
+	exec(`UPDATE catalog_record_routes SET allow_update=true WHERE table_id=$1`, table)
+	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type) VALUES($1,$2,'owned_back','OwnedBack','Lookup')`, oppositeAttr, table)
+	exec(`INSERT INTO catalog_lookup_targets VALUES($1,'Lookup',$2)`, oppositeAttr, f.childTable)
+	exec(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reference_write,allow_owned_forward_read,allow_owned_forward_write,allow_owned_forward_replace,allow_reverse_navigation,allow_owned_reverse_read,allow_reverse_reference_write,allow_owned_reverse_write) VALUES($1,'OppositeOwnedLink',$2,$3,'oppositeChildren','ownedBack',true,true,true,true,true,true,true,true,true)`, oppositeRel, oppositeAttr, f.childTable)
+	defer func() {
+		exec(`DELETE FROM catalog_one_to_many_relationships WHERE id=$1`, oppositeRel)
+		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id=$1`, oppositeAttr)
+		exec(`DELETE FROM catalog_attributes WHERE id=$1`, oppositeAttr)
+	}()
+	org := base + set + "(" + target + ")"
+	request("POST", child+"/oppositeChildren/$ref", "admin", `{"@odata.id":"`+f.origin+org+`"}`, 404, nil)
+	request("DELETE", child+"/oppositeChildren("+target+")/$ref", "admin", "", 404, nil)
+	if err := db.QueryRow(ctx, `SELECT owned_back::text FROM record_data.org_lookup_targets WHERE id=$1`, target).Scan(&cleared); err != nil || cleared != nil {
+		t.Fatalf("unsupported reverse mutated org child %v %v", cleared, err)
 	}
 }

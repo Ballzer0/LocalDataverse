@@ -26,7 +26,7 @@ type lookupRoute struct {
 // neither may claim the ambiguous path.
 const lookupMappings = `WITH ordinary AS (
 	SELECT a.table_id,a.logical_name,a.is_secured,r.referenced_table_id,
-		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write,r.allow_reference_create,r.allow_reverse_reference_write,r.allow_owned_forward_read,r.allow_owned_reverse_read,r.allow_owned_forward_write,r.allow_owned_forward_replace
+		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write,r.allow_reference_create,r.allow_reverse_reference_write,r.allow_owned_forward_read,r.allow_owned_reverse_read,r.allow_owned_forward_write,r.allow_owned_forward_replace,r.allow_owned_reverse_write
 	FROM catalog_one_to_many_relationships r JOIN catalog_attributes a ON a.id=r.referencing_attribute_id
 	WHERE (r.allow_record_navigation OR r.allow_reverse_navigation) AND a.attribute_type='Lookup' AND NOT a.is_primary_id AND NOT a.allow_ownership_property_read
 	  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
@@ -35,7 +35,7 @@ const lookupMappings = `WITH ordinary AS (
 		referencing_navigation AS navigation,false AS reverse,allow_reference_write AS writable,allow_reference_create AS creatable,false AS reverse_writable,referencing_navigation AS forward_navigation,
 		false AS many,'' AS bridge,'' AS bridge_source,'' AS bridge_target,allow_owned_forward_read AS owned_navigation,allow_owned_forward_write AS owned_writable,allow_owned_forward_replace AS owned_replace FROM ordinary WHERE allow_record_navigation
 	UNION ALL
-	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation,false,'','','',allow_owned_reverse_read,false,false
+	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation,false,'','','',allow_owned_reverse_read,allow_owned_reverse_write,false
 		FROM ordinary WHERE allow_reverse_navigation
 	UNION ALL
 	SELECT entity1_table_id,entity2_table_id,'',false,entity1_navigation,true,false,false,allow_reference_write,'',true,

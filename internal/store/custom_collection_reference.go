@@ -46,12 +46,20 @@ func changeCustomCollectionReference(ctx context.Context, tx pgx.Tx, p security.
 		}
 		return nil
 	}
-	if parent.ownedRead {
+	if parent.ownedRead && !lookup.ownedWritable {
 		return records.ErrNotFound
 	}
-	child, err := loadCustomRoute(ctx, tx, p, lookup.targetSet, "write")
+	child, err := loadCustomRouteMode(ctx, tx, p, lookup.targetSet, "write", lookup.ownedWritable)
 	if err != nil {
 		return err
+	}
+	if child.ownedRead && lookup.ownedWritable {
+		return changeOwnedReverseReference(ctx, tx, p, source, parent, lookup, target, child, remove)
+	}
+	// Organization-owned child to owned parent remains unsupported; the
+	// legacy path is exclusively organization-owned on both ends.
+	if parent.ownedRead || child.ownedRead {
+		return records.ErrNotFound
 	}
 	if err := validateCustomPrimary(ctx, tx, child); err != nil {
 		return err

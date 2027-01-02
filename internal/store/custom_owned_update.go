@@ -70,7 +70,7 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 		for navigation, reference := range changes.References {
 			lookup, err := loadLookupRoute(ctx, tx, route.tableID, navigation)
 			if err == nil && !lookup.many && !lookup.reverse && lookup.ownedWritable {
-				return changeOwnedLookup(ctx, tx, p, route, entitySet, id, alternate, changes, lookup, reference, version)
+				return changeOwnedLookup(ctx, tx, p, route, entitySet, id, alternate, changes, lookup, reference, version, nil)
 			}
 			if err != nil && !errors.Is(err, records.ErrNotFound) {
 				return "", err

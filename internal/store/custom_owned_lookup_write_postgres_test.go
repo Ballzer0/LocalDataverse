@@ -181,4 +181,80 @@ func testOwnedLookupRuntime(t *testing.T, ctx context.Context, operator, runtime
 		t.Fatal(err)
 	}
 	check("")
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_reverse_navigation=true,allow_owned_reverse_read=true,allow_reverse_reference_write=true,allow_owned_reverse_write=true WHERE id=$1`, rel)
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, b, "runtimeLinkedRows", a, false); err != nil {
+		t.Fatal(err)
+	}
+	check(b.ID)
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, a, "runtimeLinkedRows", a, true); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("wrong reverse parent %v", err)
+	}
+	check(b.ID)
+	// A stale targeted removal must not detach from a newer parent.
+	priorReverse, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer priorReverse.Rollback(ctx)
+	if err = priorReverse.QueryRow(ctx, `SELECT link_target::text FROM record_data.runtime_lifecycle_rows WHERE id=$1`, a.ID).Scan(&prior); err != nil || prior != b.ID {
+		t.Fatalf("reverse old parent %s %v", prior, err)
+	}
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET link_target=id WHERE id=$1`, a.ID)
+	if err = changeCustomCollectionReference(ctx, priorReverse, actor, b, "runtimeLinkedRows", a, true); !customSerializationFailure(err) {
+		t.Fatalf("stale reverse parent %v", err)
+	}
+	if err = priorReverse.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, b, "runtimeLinkedRows", a, true); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("fresh wrong reverse parent %v", err)
+	}
+	check(a.ID)
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, a, "runtimeLinkedRows", a, true); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, b, "runtimeLinkedRows", a, false); err != nil {
+		t.Fatal(err)
+	}
+	// Revoke only the addressed parent Read share in a second
+	// transaction; neither reverse removal nor reparent may use it.
+	staleReverse, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staleReverse.Rollback(ctx)
+	if err = staleReverse.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation='read'`, lifecycleTableID, b.ID, actor.ID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("reverse share snapshot %d %v", count, err)
+	}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{revoke}); err != nil {
+		t.Fatal(err)
+	}
+	if err = changeCustomCollectionReference(ctx, staleReverse, actor, b, "runtimeLinkedRows", a, true); !customSerializationFailure(err) {
+		t.Fatalf("stale reverse Read %v", err)
+	}
+	if err = staleReverse.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, b, "runtimeLinkedRows", a, true); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("revoked reverse remove %v", err)
+	}
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, a, "runtimeLinkedRows", a, false); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("revoked old parent reverse reparent %v", err)
+	}
+	check(b.ID)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) SELECT table_id,record_id,$3,'read',true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, b.ID, actor.ID)
+	// Nonnullable relationships may associate but cannot be detached
+	// through a reverse collection either.
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET link_target=id WHERE link_target IS NULL`)
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ALTER COLUMN link_target SET NOT NULL`)
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, b, "runtimeLinkedRows", a, true); !errors.Is(err, records.ErrInvalidUpdate) {
+		t.Fatalf("nonnullable reverse remove %v", err)
+	}
+	check(b.ID)
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ALTER COLUMN link_target DROP NOT NULL`)
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, b, "runtimeLinkedRows", a, true); err != nil {
+		t.Fatal(err)
+	}
+	check("")
 }
