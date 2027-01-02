@@ -18,7 +18,7 @@ func validCustomMutation(m records.CustomMutation) bool {
 		return ref.EntitySet != "" && (validReferenceIdentity(ref) || ref.PriorCreate != 0)
 	}
 	count := 0
-	for _, present := range []bool{m.Collection != nil, m.Patch != nil, m.Delete != nil, m.Create != nil, m.Upsert != nil, m.GrantShare != nil, m.ModifyShare != nil, m.RevokeShare != nil} {
+	for _, present := range []bool{m.Collection != nil, m.Patch != nil, m.UpdateMultiple != nil, m.Delete != nil, m.Create != nil, m.Upsert != nil, m.GrantShare != nil, m.ModifyShare != nil, m.RevokeShare != nil} {
 		if present {
 			count++
 		}
@@ -32,6 +32,8 @@ func validCustomMutation(m records.CustomMutation) bool {
 		return sourceIdentity(c.Source) && (validReferenceIdentity(c.Target) || (!c.Remove && c.Target.PriorCreate != 0)) && (c.Remove || c.Target.EntitySet != "")
 	case m.Patch != nil:
 		return sourceIdentity(m.Patch.Source)
+	case m.UpdateMultiple != nil:
+		return recordIdentifier.MatchString(m.UpdateMultiple.EntitySet) && len(m.UpdateMultiple.Targets) > 0 && len(m.UpdateMultiple.Targets) <= records.MaxMutationUnits
 	case m.Delete != nil:
 		return sourceIdentity(m.Delete.Source)
 	case m.Create != nil:
@@ -51,11 +53,16 @@ func validCustomMutation(m records.CustomMutation) bool {
 }
 
 func (s *Store) ApplyCustomMutations(ctx context.Context, p security.Principal, changes []records.CustomMutation) ([]records.MutationResult, int, error) {
-	if len(changes) == 0 || len(changes) > 1000 {
+	if len(changes) == 0 || len(changes) > records.MaxMutationUnits {
 		return nil, -1, records.ErrInvalidUpdate
 	}
+	units := 0
 	for i, change := range changes {
 		if !validCustomMutation(change) || !validPriorCreateReferences(changes, i) {
+			return nil, i, records.ErrInvalidUpdate
+		}
+		units += change.WorkUnits()
+		if units > records.MaxMutationUnits {
 			return nil, i, records.ErrInvalidUpdate
 		}
 	}
@@ -112,6 +119,8 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 		case m.Patch != nil:
 			c := m.Patch
 			results[i].RecordID, err = updateCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Changes, c.Version)
+		case m.UpdateMultiple != nil:
+			err = updateMultipleInTx(ctx, tx, p, *m.UpdateMultiple)
 		case m.Create != nil:
 			c := m.Create
 			hasInsert = true

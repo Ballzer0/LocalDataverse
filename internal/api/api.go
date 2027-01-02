@@ -119,7 +119,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, base)
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
 		if len(r.Header.Values(k)) > 0 {
-			if (isShareAction(path) && isShareActionCondition(r, k)) || ((isShareInspection(path) || isPrincipalInspection(path)) && isShareInspectionCondition(r, k)) || isCustomWriteCondition(r, path, k) || isCustomReadCondition(r, path, k) || isReferenceCondition(r, path, k) {
+			if ((isShareAction(path) || isUpdateMultiple(path)) && isShareActionCondition(r, k)) || ((isShareInspection(path) || isPrincipalInspection(path)) && isShareInspectionCondition(r, k)) || isCustomWriteCondition(r, path, k) || isCustomReadCondition(r, path, k) || isReferenceCondition(r, path, k) {
 				continue
 			}
 			problem(w, 501, "Conditional requests are not implemented.")
@@ -184,6 +184,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isShareInspection(path) {
 		s.serveShareInspection(w, r, p, path)
+		return
+	}
+	if set, ok := updateMultiplePath(path); ok {
+		s.serveUpdateMultiple(w, r, p, set)
 		return
 	}
 	if isShareAction(path) {

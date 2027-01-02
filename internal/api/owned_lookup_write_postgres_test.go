@@ -294,6 +294,17 @@ func testOwnedLookupWrites(t *testing.T, ctx context.Context, db *pgxpool.Pool, 
 	check(third)
 	delReverse("reader-no-groups", c, 204)
 	check("")
+	// Even a lowercase, fully enabled owned navigation property must
+	// not be reinterpreted as a clear by the scalar-only bulk action.
+	postReverse("reader-no-groups", c, a, 204)
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='ownedlink' WHERE id=$1`, rel)
+	exec(`UPDATE catalog_record_routes SET allow_update_multiple=true WHERE table_id=$1`, f.childTable)
+	request("POST", base+f.childSet+"/"+updateMultipleAction, "admin", bulkBody(bulkTarget("owned_read_row", "id", left, `"ownedlink":null`)), 400, nil)
+	check(third)
+	exec(`UPDATE catalog_record_routes SET allow_update_multiple=false WHERE table_id=$1`, f.childTable)
+	exec(`UPDATE catalog_one_to_many_relationships SET referencing_navigation='ownedLink' WHERE id=$1`, rel)
+	delReverse("reader-no-groups", c, 204)
+	check("")
 
 	testOwnedOrgLookup(t, ctx, db, request, base, f, left)
 }

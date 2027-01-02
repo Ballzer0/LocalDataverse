@@ -257,4 +257,5 @@ func testOwnedLookupRuntime(t *testing.T, ctx context.Context, operator, runtime
 		t.Fatal(err)
 	}
 	check("")
+	testOwnedBulkRuntime(t, ctx, operator, runtime, source, actor, a, b)
 }

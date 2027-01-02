@@ -211,4 +211,5 @@ func testTrackedDeleteSharesHTTP(t *testing.T, ctx context.Context, db *pgxpool.
 	testOwnedManyToManyWrites(t, ctx, db, request, base, f)
 	testMixedOwnedManyToManyWrites(t, ctx, db, request, base, f)
 	testOwnedLookupWrites(t, ctx, db, request, base, f)
+	testOwnedUpdateMultipleHTTP(t, ctx, db, request, base, f)
 }

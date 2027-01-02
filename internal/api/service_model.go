@@ -208,6 +208,21 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			return "", err
 		}
 	}
+	// Dataverse declares UpdateMultiple once on the collection of
+	// crmbaseentity; the action's actual table availability remains a
+	// separate capability, enforced by the migration catalog.
+	for _, set := range sets {
+		if set.UpdateMultiple {
+			if err := typeEncoder.Flush(); err != nil {
+				return "", err
+			}
+			types.WriteString(`<Action Name="UpdateMultiple" IsBound="true">
+  <Parameter Name="entityset" Type="Collection(Microsoft.Dynamics.CRM.crmbaseentity)" Nullable="false"/>
+  <Parameter Name="Targets" Type="Collection(Microsoft.Dynamics.CRM.crmbaseentity)" Nullable="false"/>
+</Action>`)
+			break
+		}
+	}
 	out := strings.Replace(metadata, "<!-- custom record types -->", types.String(), 1)
 	return strings.Replace(out, "<!-- custom record sets -->", entitySets.String(), 1), nil
 }

@@ -160,7 +160,9 @@ func parseBatch(w http.ResponseWriter, outer *http.Request) ([]batchGroup, error
 			if err != nil {
 				return nil, err
 			}
-			operations += len(changeset)
+			for _, op := range changeset {
+				operations += op.change.WorkUnits()
+			}
 			if operations > batchOperationLimit {
 				return nil, errBatchSize
 			}
@@ -191,6 +193,10 @@ func parseBatch(w http.ResponseWriter, outer *http.Request) ([]batchGroup, error
 			operation, err := parseBatchMutation(outer, body, "", nil)
 			if err != nil {
 				return nil, err
+			}
+			operations += operation.change.WorkUnits() - 1
+			if operations > batchOperationLimit {
+				return nil, errBatchSize
 			}
 			groups = append(groups, batchGroup{changes: []changesetOperation{operation}})
 		}

@@ -155,14 +155,37 @@ type TypedRecordTarget struct {
 // CustomMutation is a closed union at the transaction boundary. Exactly
 // one member must be supplied. No raw request or SQL crosses this port.
 type CustomMutation struct {
-	Collection  *CollectionReferenceChange
-	Patch       *RecordPatch
-	Delete      *RecordDelete
-	Create      *RecordCreate
-	Upsert      *RecordUpsert
-	GrantShare  *ShareGrant
-	ModifyShare *ShareGrant
-	RevokeShare *ShareTarget
+	Collection     *CollectionReferenceChange
+	Patch          *RecordPatch
+	UpdateMultiple *RecordUpdateMultiple
+	Delete         *RecordDelete
+	Create         *RecordCreate
+	Upsert         *RecordUpsert
+	GrantShare     *ShareGrant
+	ModifyShare    *ShareGrant
+	RevokeShare    *ShareTarget
+}
+
+// UpdateMultiple is bounded by raw targets, including duplicates, so it
+// cannot multiply the existing transaction or batch work budget.
+const MaxMutationUnits = 1000
+const MaxBulkFields = 512
+
+type BulkUpdateTarget struct {
+	LogicalName string
+	Fields      map[string]Scalar // includes the named primary GUID; store extracts it
+}
+
+type RecordUpdateMultiple struct {
+	EntitySet string
+	Targets   []BulkUpdateTarget
+}
+
+func (m CustomMutation) WorkUnits() int {
+	if m.UpdateMultiple != nil {
+		return len(m.UpdateMultiple.Targets)
+	}
+	return 1
 }
 
 // MutationResult identifies the canonical record created or changed by a record mutation.

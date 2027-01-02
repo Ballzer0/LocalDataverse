@@ -74,16 +74,27 @@ func updateCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
 	}
-	if route.ownedRead {
-		return updateOwnedScalarRecord(ctx, tx, p, route, entitySet, id, alternate, changes, version)
+	return updateCustomRecordOnRoute(ctx, tx, p, route, entitySet, id, alternate, changes, version, false)
+}
+
+// The single-record and bulk paths use the same authorized native update.
+// Bulk supplies a route validated once in this transaction and restricts
+// inputs to scalar fields; it cannot turn a null into a relationship clear.
+func updateCustomRecordOnRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string, scalarOnly bool) (string, error) {
+	if scalarOnly && (len(changes.References) != 0 || len(changes.Fields) == 0 || !validCustomGUID(id) || alternate != nil) {
+		return "", records.ErrInvalidUpdate
 	}
+	if route.ownedRead {
+		return updateOwnedScalarRecord(ctx, tx, p, route, entitySet, id, alternate, changes, version, scalarOnly)
+	}
+	var err error
 	if changes.StructuralOnly {
 		if len(changes.Fields) != 1 || len(changes.References) != 0 {
 			return "", records.ErrInvalidUpdate
 		}
 		// A property DELETE must not reinterpret a bare null as a
 		// navigation clear; only the scalar column path is permitted.
-	} else {
+	} else if !scalarOnly {
 		changes, err = resolveNullReferences(ctx, tx, route, changes)
 		if err != nil {
 			return "", err

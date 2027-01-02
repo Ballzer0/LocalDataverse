@@ -41,7 +41,7 @@ func ownedScalarInputValidSQL(relation string) string {
 // GUID update-only operations need Write, not Read. Alternate addresses
 // additionally require independent key-field and row Read. Both use one
 // mutation predicate; no unscoped identity probe occurs before the update.
-func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string) (string, error) {
+func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string, scalarOnly bool) (string, error) {
 	if route.assignUser || route.assignTeam {
 		if assignee, present := changes.References["ownerid"]; present {
 			return assignOwnedRecord(ctx, tx, p, route, entitySet, id, alternate, changes, assignee, version)
@@ -50,7 +50,7 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 	// Only a separately opted-in ordinary navigation may interpret a
 	// lone bare null as a relationship clear. Structural property paths
 	// and owner assignment do not enter this normalization.
-	if !changes.StructuralOnly && len(changes.Fields) == 1 && len(changes.References) == 0 {
+	if !scalarOnly && !changes.StructuralOnly && len(changes.Fields) == 1 && len(changes.References) == 0 {
 		for navigation, value := range changes.Fields {
 			if !value.IsNull() {
 				break

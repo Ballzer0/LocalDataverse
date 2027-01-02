@@ -98,6 +98,21 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 	}
 	path := strings.TrimPrefix(req.URL.Path, base)
 	check := &batchResponseWriter{header: make(http.Header), body: boundedBatchBuffer{limit: batchPartResponseLimit}}
+	if set, ok := updateMultiplePath(path); ok {
+		if req.Method != http.MethodPost {
+			return changesetOperation{}, errBatchUnsupported
+		}
+		for _, name := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
+			if len(req.Header.Values(name)) > 0 && !isShareActionCondition(req, name) {
+				return changesetOperation{}, errBatchUnsupported
+			}
+		}
+		change, valid := decodeUpdateMultiple(check, req, set)
+		if !valid {
+			return changesetOperation{}, errBatchInvalid
+		}
+		return changesetOperation{contentID: id, change: change}, nil
+	}
 	if isShareAction(path) {
 		if req.Method != http.MethodPost {
 			return changesetOperation{}, errBatchUnsupported

@@ -747,25 +747,33 @@ func parseCustomMutation(w http.ResponseWriter, r *http.Request, allowEmpty, all
 	return out, true
 }
 
-func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) (map[string]records.Scalar, bool) {
+func readCustomJSON(w http.ResponseWriter, r *http.Request, limit int64) (*json.Decoder, bool, bool) {
 	if len(r.Header.Values("Content-Type")) != 1 {
-		return nil, false
+		return nil, false, false
 	}
 	typ, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || typ != "application/json" {
-		return nil, false
+		return nil, false, false
 	}
 	flag := params["ieee754compatible"]
 	if flag != "" && !strings.EqualFold(flag, "true") && !strings.EqualFold(flag, "false") {
-		return nil, false
+		return nil, false, false
 	}
 	stringNumbers := strings.EqualFold(flag, "true")
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil || !utf8.Valid(raw) {
-		return nil, false
+		return nil, false, false
 	}
 	d := json.NewDecoder(strings.NewReader(string(raw)))
 	d.UseNumber()
+	return d, stringNumbers, true
+}
+
+func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) (map[string]records.Scalar, bool) {
+	d, stringNumbers, ok := readCustomJSON(w, r, 64<<10)
+	if !ok {
+		return nil, false
+	}
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return nil, false
 	}
@@ -785,38 +793,8 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 		if err := d.Decode(&tokenValue); err != nil {
 			return nil, false
 		}
-		var value records.Scalar
-		switch v := tokenValue.(type) {
-		case nil:
-		case string:
-			if strings.ContainsRune(v, 0) {
-				return nil, false
-			}
-			value = records.TextValue(v)
-		case bool:
-			value = records.BooleanValue(v)
-		case json.Number:
-			parsed, err := strconv.ParseInt(string(v), 10, 64)
-			if err != nil {
-				d, ok := decimal.Parse(string(v))
-				if ok && strings.Contains(string(v), ".") {
-					value = records.DecimalValue(d)
-				} else if len(v) <= 64 && strings.ContainsAny(string(v), "eE") {
-					// JSON already validated the number grammar. Keep exponent
-					// tokens exact until the catalog chooses Double; do not
-					// widen Int32, Int64, or Decimal input representations.
-					value = records.DoubleInput(string(v))
-				} else {
-					return nil, false
-				}
-				break
-			}
-			if parsed >= -2147483648 && parsed <= 2147483647 {
-				value = records.IntegerValue(int32(parsed))
-			} else {
-				value = records.BigIntValue(parsed)
-			}
-		default:
+		value, valid := decodeCustomScalar(tokenValue, stringNumbers)
+		if !valid {
 			return nil, false
 		}
 		// A bare navigation may only carry null. Lowercase names can also
@@ -824,16 +802,57 @@ func parseCustomObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) 
 		if !isBinding && !customProperty.MatchString(field) && !value.IsNull() {
 			return nil, false
 		}
-		if stringNumbers {
-			value = value.WithStringIntegerEncoding()
-		}
 		out[field] = value
 	}
 	if token, err := d.Token(); err != nil || token != json.Delim('}') {
 		return nil, false
 	}
-	_, err = d.Token()
+	_, err := d.Token()
 	return out, (allowEmpty || len(out) > 0) && errors.Is(err, io.EOF)
+}
+
+// Both scalar record bodies and bounded bulk targets use the same exact
+// JSON number and null representation before catalog-aware validation.
+func decodeCustomScalar(tokenValue any, stringNumbers bool) (records.Scalar, bool) {
+	var value records.Scalar
+	switch v := tokenValue.(type) {
+	case nil:
+	case string:
+		if strings.ContainsRune(v, 0) {
+			return records.Scalar{}, false
+		}
+		value = records.TextValue(v)
+	case bool:
+		value = records.BooleanValue(v)
+	case json.Number:
+		parsed, err := strconv.ParseInt(string(v), 10, 64)
+		if err != nil {
+			d, ok := decimal.Parse(string(v))
+			if ok && strings.Contains(string(v), ".") {
+				value = records.DecimalValue(d)
+			} else if len(v) <= 64 && strings.ContainsAny(string(v), "eE") {
+				// JSON already validated the number grammar. Keep exponent
+				// tokens exact until the catalog chooses Double; do not
+				// widen Int32, Int64, or Decimal input representations.
+				value = records.DoubleInput(string(v))
+			} else {
+				return records.Scalar{}, false
+			}
+			break
+		}
+		if parsed >= -2147483648 && parsed <= 2147483647 {
+			value = records.IntegerValue(int32(parsed))
+		} else {
+			value = records.BigIntValue(parsed)
+		}
+	default:
+		return records.Scalar{}, false
+	}
+
+	if stringNumbers {
+		value = value.WithStringIntegerEncoding()
+	}
+	return value, true
 }
 
 func (s *server) createCustomRecord(w http.ResponseWriter, r *http.Request, p security.Principal, entitySet, id string, alternate records.AlternateKey) {

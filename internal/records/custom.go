@@ -144,6 +144,7 @@ type ReadSet struct {
 	Properties                         []ReadProperty
 	Navigation                         []ReadNavigation
 	Deletable, Updatable, Insertable   bool
+	UpdateMultiple                     bool
 }
 
 type ReadProperty struct {
