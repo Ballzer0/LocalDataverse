@@ -137,10 +137,17 @@ const (
 	ShareWrite
 	ShareDelete
 	ShareAssign
+	ShareAppend
+	ShareAppendTo
 )
 
 func (r ShareRights) Valid() bool {
-	return r != 0 && r & ^(ShareRead|ShareWrite|ShareDelete|ShareAssign) == 0
+	return r != 0 && r & ^(ShareRead|ShareWrite|ShareDelete|ShareAssign|ShareAppend|ShareAppendTo) == 0
+}
+
+// Grantable excludes migration-seeded rights whose HTTP issuance is not implemented.
+func (r ShareRights) Grantable() bool {
+	return r.Valid() && r&(ShareAppend|ShareAppendTo) == 0
 }
 
 type ShareGrant struct {

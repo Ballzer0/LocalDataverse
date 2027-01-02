@@ -46,9 +46,9 @@ func validCustomMutation(m records.CustomMutation) bool {
 	case m.Upsert != nil:
 		return sourceIdentity(m.Upsert.Source)
 	case m.GrantShare != nil:
-		return m.GrantShare.Rights.Valid() && validShareTarget(m.GrantShare.ShareTarget)
+		return m.GrantShare.Rights.Grantable() && validShareTarget(m.GrantShare.ShareTarget)
 	case m.ModifyShare != nil:
-		return m.ModifyShare.Rights.Valid() && validShareTarget(m.ModifyShare.ShareTarget)
+		return m.ModifyShare.Rights.Grantable() && validShareTarget(m.ModifyShare.ShareTarget)
 	case m.RevokeShare != nil:
 		return validShareTarget(*m.RevokeShare)
 	default:

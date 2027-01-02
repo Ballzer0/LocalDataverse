@@ -40,7 +40,7 @@ const (
 // No membership inference, field grants, cascading effects, or other
 // access rights are created.
 func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.ShareTarget, rights records.ShareRights, kind shareChangeKind) error {
-	if !validShareTarget(c) || (kind != shareGrant && kind != shareModify && kind != shareRevoke) || (kind == shareRevoke && rights != 0) || (kind != shareRevoke && !rights.Valid()) {
+	if !validShareTarget(c) || (kind != shareGrant && kind != shareModify && kind != shareRevoke) || (kind == shareRevoke && rights != 0) || (kind != shareRevoke && !rights.Grantable()) {
 		return records.ErrInvalidUpdate
 	}
 	if t := c.TypedSource; t != nil {

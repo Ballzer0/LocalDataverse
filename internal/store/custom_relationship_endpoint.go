@@ -21,8 +21,9 @@ type relationshipEndpoint struct {
 
 // Lock all physical endpoints in canonical order before any revocable identity
 // fence. Relationship mutations use ordinary Write and directional
-// operation scopes, never scalar-only Write shares. The mutated source may
-// request an exclusive row lock; other endpoints are shared.
+// operation scopes (including exact directional shares), never scalar-only
+// Write shares. The mutated source may request an exclusive row lock;
+// other endpoints are shared.
 func lockRelationshipEndpoints(ctx context.Context, tx pgx.Tx, p security.Principal, endpoints []relationshipEndpoint) error {
 	// Opposite navigation directions use identical physical lock order.
 	// Lock with FOR SHARE, not KEY SHARE: ownership/nonkey changes must
@@ -89,7 +90,7 @@ func authorizeRelationshipEndpoint(ctx context.Context, tx pgx.Tx, p security.Pr
 }
 
 // Row scope is independent on each endpoint. Read shares may establish
-// Read, but Write and the directional Append/AppendTo are ordinary scopes.
+// Read; Write is ordinary scope and directional shares are independently opted in.
 func readRelationshipEndpoint(ctx context.Context, tx pgx.Tx, p security.Principal, e relationshipEndpoint, lock bool) (string, string, error) {
 	route, set := e.route, e.address.EntitySet
 	key := pgx.Identifier{customRecordSource, route.primary}.Sanitize()
@@ -117,10 +118,10 @@ func readRelationshipEndpoint(ctx context.Context, tx pgx.Tx, p security.Princip
 		terms = append(terms, ownedReadPredicate(p, set, route, &args),
 			ownedWritePredicate(p, set, route, &args))
 		if e.needsAppend {
-			terms = append(terms, ownedRowPredicate(p, route, security.ScopeForAppend(p, set), &args))
+			terms = append(terms, ownedAppendPredicate(p, set, route, &args))
 		}
 		if e.needsAppendTo {
-			terms = append(terms, ownedRowPredicate(p, route, security.ScopeForAppendTo(p, set), &args))
+			terms = append(terms, ownedAppendToPredicate(p, set, route, &args))
 		}
 	}
 	query := "SELECT " + key + "::text," + projection + from + " WHERE " + strings.Join(terms, " AND ") + " LIMIT 2"

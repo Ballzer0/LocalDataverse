@@ -258,4 +258,49 @@ func testOwnedLookupRuntime(t *testing.T, ctx context.Context, operator, runtime
 	}
 	check("")
 	testOwnedBulkRuntime(t, ctx, operator, runtime, source, actor, a, b)
+	// The bulk revocation removed the entire direct mask. Restore only
+	// Read so directional denial cannot be mistaken for missing Read.
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) SELECT table_id,record_id,$3,'read',true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, b.ID, actor.ID)
+	const role = "lifecycle-team-share-member"
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation IN ('append','appendto')`, role, lifecycleSet)
+	defer exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation IN ('append','appendto')`, role, lifecycleSet)
+	exec(`UPDATE catalog_record_routes SET allow_owned_append_shares=true,allow_owned_appendto_shares=true WHERE table_id=$1`, lifecycleTableID)
+	defer func() {
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND NOT grantee_is_team AND operation IN ('append','appendto')`, lifecycleTableID, b.ID, actor.ID)
+		exec(`UPDATE catalog_record_routes SET allow_owned_append_shares=false,allow_owned_appendto_shares=false WHERE table_id=$1`, lifecycleTableID)
+	}()
+	actor, err = runtime.Principal(ctx, actor.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET link_target=NULL WHERE id IN ($1,$2)`, a.ID, b.ID)
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", &b); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("missing AppendTo share %v", err)
+	}
+	seedDirection := func(op string) {
+		exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) SELECT table_id,record_id,$3,$4,true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, b.ID, actor.ID, op)
+	}
+	seedDirection("appendto")
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", &b); err != nil {
+		t.Fatalf("shared target AppendTo %v", err)
+	}
+	check(b.ID)
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, b, "runtimeLinkedRows", a, true); err != nil {
+		t.Fatalf("shared reverse target AppendTo %v", err)
+	}
+	check("")
+	if err = runtime.SetCustomReference(ctx, actor, b, "ownedLink", &a); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("AppendTo lent Append %v", err)
+	}
+	seedDirection("append")
+	if err = runtime.SetCustomReference(ctx, actor, b, "ownedLink", &a); err != nil {
+		t.Fatalf("shared source Append %v", err)
+	}
+	if err = runtime.ChangeCustomCollectionReference(ctx, actor, a, "runtimeLinkedRows", b, true); err != nil {
+		t.Fatalf("shared reverse source Append %v", err)
+	}
+	var link *string
+	if err = operator.pool.QueryRow(ctx, `SELECT link_target::text FROM record_data.runtime_lifecycle_rows WHERE id=$1`, b.ID).Scan(&link); err != nil || link != nil {
+		t.Fatalf("reverse shared clear %v %v", link, err)
+	}
 }

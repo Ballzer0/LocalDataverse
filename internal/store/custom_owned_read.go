@@ -73,6 +73,24 @@ func ownedScalarWritePredicate(p security.Principal, entity string, route custom
 	return ownedRowPredicate(p, route, scope, args)
 }
 
+// A directional share never supplies underlying table privilege or
+// ordinary Write. Require exact tracked and revocable endpoint configuration.
+func ownedAppendPredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
+	scope := security.ScopeForAppend(p, entity)
+	if route.appendShares && route.ownedLifecycle && route.registeredTeams && route.revokeRead {
+		scope = security.ScopeForSharedAppend(p, entity)
+	}
+	return ownedRowPredicate(p, route, scope, args)
+}
+
+func ownedAppendToPredicate(p security.Principal, entity string, route customRoute, args *[]any) string {
+	scope := security.ScopeForAppendTo(p, entity)
+	if route.appendToShares && route.ownedLifecycle && route.registeredTeams && route.revokeRead {
+		scope = security.ScopeForSharedAppendTo(p, entity)
+	}
+	return ownedRowPredicate(p, route, scope, args)
+}
+
 func ownedRowPredicate(p security.Principal, route customRoute, scope security.RowScope, args *[]any) string {
 	const owner = customRecordSource + `._ldv_owner_id`
 	const team = customRecordSource + `._ldv_owner_team`
@@ -114,7 +132,8 @@ func ownedRowPredicate(p security.Principal, route customRoute, scope security.R
 		classes = append(classes, bu+" IN (WITH RECURSIVE descendants(id) AS (SELECT id FROM public.business_units WHERE id::text=ANY("+bind(scope.DeepUnits)+"::text[]) UNION SELECT child.id FROM public.business_units child JOIN descendants parent ON child.parent_id=parent.id) SELECT id FROM descendants)")
 	}
 	if scope.ShareOperation == "read" || (route.ownedLifecycle && route.registeredTeams &&
-		((scope.ShareOperation == "write" && route.writeShares) || (scope.ShareOperation == "delete" && route.deleteShares) || (scope.ShareOperation == "assign" && route.assignShares))) {
+		((scope.ShareOperation == "write" && route.writeShares) || (scope.ShareOperation == "delete" && route.deleteShares) || (scope.ShareOperation == "assign" && route.assignShares) ||
+			(scope.ShareOperation == "append" && route.appendShares && route.revokeRead) || (scope.ShareOperation == "appendto" && route.appendToShares && route.revokeRead))) {
 		// A share is scoped to the immutable catalog table ID and native
 		// record key, never just the GUID or a caller-controlled alias.
 		grantee := "(NOT sh.grantee_is_team AND sh.grantee_id::text=" + bind(p.ID) + "::text)"

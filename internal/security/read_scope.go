@@ -52,7 +52,7 @@ func ScopeForSharedAssign(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "assign", true)
 }
 
-// Relationship mutation scopes are ordinary operation rights only.
+// Ordinary directional scopes never derive rights from shares.
 // A Read or scalar Write share cannot supply Append or AppendTo.
 func ScopeForAppend(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "append", false)
@@ -60,6 +60,16 @@ func ScopeForAppend(p Principal, entity string) RowScope {
 
 func ScopeForAppendTo(p Principal, entity string) RowScope {
 	return scopeForOperation(p, entity, "appendto", false)
+}
+
+// Shared directional scopes are confined to separately opted-in tracked
+// relationship endpoints. Neither implies the other or ordinary Write.
+func ScopeForSharedAppend(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "append", true)
+}
+
+func ScopeForSharedAppendTo(p Principal, entity string) RowScope {
+	return scopeForOperation(p, entity, "appendto", true)
 }
 
 // Sharing needs an independent Share scope, never a read-share-derived

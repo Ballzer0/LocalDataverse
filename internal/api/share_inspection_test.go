@@ -133,3 +133,10 @@ func TestShareInspectionModel(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestDirectionalShareMask(t *testing.T) {
+	rights := records.ShareRead | records.ShareAppend | records.ShareAppendTo
+	if got := shareMaskText(rights); got != "ReadAccess, AppendAccess, AppendToAccess" || !rights.Valid() || rights.Grantable() {
+		t.Fatalf("directional explicit mask %s", got)
+	}
+}

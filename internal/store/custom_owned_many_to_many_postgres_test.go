@@ -13,7 +13,7 @@ import (
 // The fixture grants access to actual runtime relations, not to end users.
 // Verify an independently revoked endpoint Read conflicts even though edge
 // DML itself touches neither physical endpoint record.
-func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, source security.Principal, member, row string) {
+func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, source security.Principal, member, team, group, row string) {
 	t.Helper()
 	const role = "lifecycle-team-share-member"
 	const own = "7a0a4321-cb72-42c8-9c03-dbafa4123052"
@@ -56,7 +56,7 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 	exec(`INSERT INTO role_grants VALUES($1,$2,'append','global'),($1,$2,'appendto','global')`, role, lifecycleSet)
 	seed := func() {
 		t.Helper()
-		exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) SELECT table_id,record_id,$3,'read',true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row, member)
+		exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) SELECT table_id,record_id,$3,'read',true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2 ON CONFLICT DO NOTHING`, lifecycleTableID, row, member)
 	}
 	seed()
 	actor, err := runtime.Principal(ctx, member, nil)
@@ -140,4 +140,172 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 		t.Fatalf("absent edge removal %v", err)
 	}
 	testOwnedLookupRuntime(t, ctx, operator, runtime, source, actor, a, b)
+	// Both direction-specific grants need independent row scope, even
+	// with Read and ordinary global Write already present.
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation IN ('append','appendto')`, role, lifecycleSet)
+	reload := func() {
+		t.Helper()
+		actor, err = runtime.Principal(ctx, member, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	reload()
+	expect := func(from records.RecordReference, nav string, to records.RecordReference, remove bool, want error) {
+		t.Helper()
+		if err := runtime.ChangeCustomCollectionReference(ctx, actor, from, nav, to, remove); !errors.Is(err, want) {
+			t.Fatalf("directional share %s remove=%t want %v got %v", nav, remove, want, err)
+		}
+	}
+	seedRight := func(op string) error {
+		_, err := operator.pool.Exec(ctx, `INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) SELECT table_id,record_id,$3,$4,true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row, member, op)
+		return err
+	}
+	seed()
+	expect(a, "ownedEdgeOut", b, false, records.ErrNotFound)
+	if err := seedRight("append"); err == nil {
+		t.Fatal("seeded disabled Append")
+	}
+	exec(`UPDATE catalog_record_routes SET allow_owned_append_shares=true,allow_owned_appendto_shares=true WHERE table_id=$1`, lifecycleTableID)
+	defer func() {
+		exec(`DELETE FROM custom_record_shares WHERE table_id=$1 AND operation IN ('append','appendto')`, lifecycleTableID)
+		exec(`UPDATE catalog_record_routes SET allow_owned_append_shares=false,allow_owned_appendto_shares=false WHERE table_id=$1`, lifecycleTableID)
+	}()
+	if err = seedRight("appendto"); err != nil {
+		t.Fatal(err)
+	}
+	expect(a, "ownedEdgeOut", b, false, records.ErrNotFound)
+	expect(b, "ownedEdgeIn", a, false, records.ErrNotFound)
+	if err = seedRight("append"); err != nil {
+		t.Fatal(err)
+	}
+	expect(a, "ownedEdgeOut", b, false, nil)
+	expect(b, "ownedEdgeIn", a, true, nil)
+	// A seeded directional share never replaces ordinary Write or base Append.
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='write'`, role, lifecycleSet)
+	reload()
+	expect(a, "ownedEdgeOut", b, false, records.ErrNotFound)
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='write'`, role, lifecycleSet)
+	exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation='append'`, role, lifecycleSet)
+	reload()
+	expect(a, "ownedEdgeOut", b, false, records.ErrForbidden)
+	exec(`INSERT INTO role_grants VALUES($1,$2,'append','basic')`, role, lifecycleSet)
+	reload()
+	expect(a, "ownedEdgeOut", b, false, nil)
+	beforeRevoke, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer beforeRevoke.Rollback(ctx)
+	if err = beforeRevoke.QueryRow(ctx, `SELECT count(*) FROM public.custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation IN ('append','appendto')`, lifecycleTableID, row, member).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("directional snapshot %d %v", count, err)
+	}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{revoke}); err != nil {
+		t.Fatal(err)
+	}
+	if err = changeCustomCollectionReference(ctx, beforeRevoke, actor, b, "ownedEdgeIn", a, true); !customSerializationFailure(err) {
+		t.Fatalf("stale directional revoke %v", err)
+	}
+	if err = beforeRevoke.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = operator.pool.QueryRow(ctx, `SELECT count(*) FROM public.custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation IN ('append','appendto')`, lifecycleTableID, row, member).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("revocation left directional facts %d %v", count, err)
+	}
+	seed()
+	expect(b, "ownedEdgeIn", a, true, records.ErrNotFound)
+	if err = seedRight("append"); err != nil {
+		t.Fatal(err)
+	}
+	expect(b, "ownedEdgeIn", a, true, records.ErrNotFound)
+	if err = seedRight("appendto"); err != nil {
+		t.Fatal(err)
+	}
+	expect(b, "ownedEdgeIn", a, true, nil)
+	// Existing Share inspection lists migration-seeded rights, but
+	// GrantAccess/ModifyAccess may not issue either new right.
+	exec(`UPDATE catalog_record_routes SET allow_owned_inspect_shares=true,allow_owned_grant_user_read=true WHERE table_id=$1`, lifecycleTableID)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_inspect_shares=false,allow_owned_grant_user_read=false WHERE table_id=$1`, lifecycleTableID)
+	listed, err := runtime.SharedPrincipals(ctx, source, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, fact := range listed {
+		if fact.ID == member {
+			found = true
+			if fact.Rights != records.ShareRead|records.ShareAppend|records.ShareAppendTo {
+				t.Fatalf("directional mask %+v", fact)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing explicit directional facts")
+	}
+	unsupported := records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: *revoke.RevokeShare, Rights: records.ShareAppend}}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{unsupported}); !errors.Is(err, records.ErrInvalidUpdate) {
+		t.Fatalf("premature directional issuance %v", err)
+	}
+	modify := records.CustomMutation{ModifyShare: &records.ShareGrant{ShareTarget: *revoke.RevokeShare, Rights: records.ShareRead}}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{modify}); err != nil {
+		t.Fatalf("four-right replacement %v", err)
+	}
+	expect(a, "ownedEdgeOut", b, false, records.ErrNotFound)
+	// Direct Read is unchanged; only direction shares are held by a
+	// registered team. A raw local team identity and a caller without
+	// actual membership must not use them.
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation,lifecycle,lifecycle_generation)
+	SELECT table_id,record_id,$3,true,op,true,generation_id FROM ldv_internal.custom_record_identities CROSS JOIN (VALUES('append'),('appendto')) AS ops(op)
+	WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row, team)
+	expect(a, "ownedEdgeOut", b, false, records.ErrNotFound)
+	actor, err = runtime.Principal(ctx, member, []string{team})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(a, "ownedEdgeOut", b, false, records.ErrNotFound)
+	actor, err = runtime.Principal(ctx, member, []string{group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(aa, "ownedEdgeOut", bb, false, nil)
+	exec(`UPDATE group_teams SET active=false WHERE id=$1`, team)
+	actor, err = runtime.Principal(ctx, member, []string{group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(a, "ownedEdgeOut", b, true, records.ErrNotFound)
+	exec(`UPDATE group_teams SET active=true WHERE id=$1`, team)
+	actor, err = runtime.Principal(ctx, member, []string{group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exact revocation of direction-only team facts must fence stale edge
+	// writers even if the caller still has independent direct Read.
+	teamTarget := *revoke.RevokeShare
+	teamTarget.Recipient = records.RecordReference{EntitySet: "teams", ID: team}
+	staleTeam, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staleTeam.Rollback(ctx)
+	if err = staleTeam.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND grantee_is_team AND operation IN ('append','appendto')`, lifecycleTableID, row, team).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("team snapshot %d %v", count, err)
+	}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{{RevokeShare: &teamTarget}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = changeCustomCollectionReference(ctx, staleTeam, actor, b, "ownedEdgeIn", a, true); !customSerializationFailure(err) {
+		t.Fatalf("stale direction-only team revoke %v", err)
+	}
+	if err = staleTeam.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expect(b, "ownedEdgeIn", a, true, records.ErrNotFound)
+	if _, err = runtime.CustomRecord(ctx, actor, lifecycleSet, row, nil); err != nil {
+		t.Fatalf("independent Read lost %v", err)
+	}
+	// Cleanup the remaining original edge with ordinary global grants.
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation IN ('append','appendto')`, role, lifecycleSet)
+	reload()
+	expect(a, "ownedEdgeOut", b, true, nil)
 }

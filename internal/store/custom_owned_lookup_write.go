@@ -141,7 +141,7 @@ func ownedLookupSourceScope(p security.Principal, source customRoute, set string
 	where := key + "=$1::uuid AND EXISTS(SELECT 1 FROM ldv_internal.custom_record_identities ri WHERE ri.record_id=" + key + fmt.Sprintf(" AND ri.table_id=$%d::uuid AND ri.relation_name=$%d AND ri.primary_id=$%d)", n+1, n+2, n+3)
 	where += " AND " + ownedReadPredicate(p, set, source, args)
 	where += " AND " + ownedWritePredicate(p, set, source, args)
-	where += " AND " + ownedRowPredicate(p, source, security.ScopeForAppend(p, set), args)
+	where += " AND " + ownedAppendPredicate(p, set, source, args)
 	return where
 }
 

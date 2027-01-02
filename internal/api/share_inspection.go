@@ -75,7 +75,7 @@ func shareMaskText(rights records.ShareRights) string {
 	for _, right := range []struct {
 		bit  records.ShareRights
 		name string
-	}{{records.ShareRead, "ReadAccess"}, {records.ShareWrite, "WriteAccess"}, {records.ShareDelete, "DeleteAccess"}, {records.ShareAssign, "AssignAccess"}} {
+	}{{records.ShareRead, "ReadAccess"}, {records.ShareWrite, "WriteAccess"}, {records.ShareAppend, "AppendAccess"}, {records.ShareAppendTo, "AppendToAccess"}, {records.ShareDelete, "DeleteAccess"}, {records.ShareAssign, "AssignAccess"}} {
 		if rights&right.bit != 0 {
 			names = append(names, right.name)
 		}

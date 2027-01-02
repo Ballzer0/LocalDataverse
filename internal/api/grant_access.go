@@ -212,5 +212,5 @@ func decodeShareRights(mask string) (records.ShareRights, bool) {
 		}
 		rights |= right
 	}
-	return rights, rights.Valid()
+	return rights, rights.Grantable()
 }

@@ -159,3 +159,25 @@ func TestTrackedAssignShareScope(t *testing.T) {
 		}
 	}
 }
+
+func TestTrackedDirectionalShareScopes(t *testing.T) {
+	for _, op := range []string{"append", "appendto"} {
+		for _, tc := range []struct {
+			team                 string
+			direct, member, want bool
+		}{{"", false, false, true}, {"t", false, true, false}, {"t", true, true, true}, {"t", true, false, false}} {
+			p := Principal{ID: "u", Grants: []Grant{{Entity: "rows", Operation: op, Depth: "basic", Team: tc.team, DirectBasic: tc.direct}}}
+			if tc.member {
+				p.Teams = []string{"t"}
+			}
+			a, b := ScopeForSharedAppend(p, "rows"), ScopeForSharedAppendTo(p, "rows")
+			got, other := a, b
+			if op == "appendto" {
+				got, other = b, a
+			}
+			if (got.ShareOperation == op) != tc.want || other.ShareOperation != "" || ScopeForAppend(p, "rows").ShareOperation != "" || ScopeForAppendTo(p, "rows").ShareOperation != "" || ScopeForWrite(p, "rows").ShareOperation != "" {
+				t.Fatalf("scope %s %+v %+v %+v", op, tc, got, other)
+			}
+		}
+	}
+}
