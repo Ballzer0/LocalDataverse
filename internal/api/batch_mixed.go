@@ -42,6 +42,13 @@ func encodeBatchHTTP(id string, response *batchResponseWriter, limit int) (batch
 // from an alternate key or record value is placed into response headers.
 const reservedMutationID = "00000000-0000-0000-0000-000000000000"
 
+func mutationWireLimit(op changesetOperation) int {
+	if bulk := op.change.CreateMultiple; bulk != nil {
+		return mixedWriteWireLimit + 39*len(bulk.Targets)
+	}
+	return mixedWriteWireLimit
+}
+
 func writeSuccess(group batchGroup, results []records.MutationResult, reserve bool) (batchPartResult, error) {
 	if !reserve && len(results) != len(group.changes) {
 		return batchPartResult{}, errBatchInvalid
@@ -49,6 +56,21 @@ func writeSuccess(group batchGroup, results []records.MutationResult, reserve bo
 	responseFor := func(i int) (*batchResponseWriter, error) {
 		op := group.changes[i]
 		response := changesetResponse()
+		if bulk := op.change.CreateMultiple; bulk != nil {
+			ids := make([]string, len(bulk.Targets))
+			if reserve {
+				for j := range ids {
+					ids[j] = reservedMutationID
+				}
+			} else {
+				ids = results[i].RecordIDs
+			}
+			if !validBulkIDs(ids, len(bulk.Targets)) {
+				return nil, errBatchInvalid
+			}
+			writeCreateMultipleResult(response, ids)
+			return response, nil
+		}
 		if op.entitySet != "" {
 			id := reservedMutationID
 			if !reserve {
@@ -67,9 +89,13 @@ func writeSuccess(group batchGroup, results []records.MutationResult, reserve bo
 		if err != nil {
 			return batchPartResult{}, err
 		}
-		return encodeBatchHTTP("", response, mixedWriteWireLimit)
+		return encodeBatchHTTP("", response, mutationWireLimit(group.changes[0]))
 	}
-	buf := &boundedBatchBuffer{limit: mixedWriteWireLimit * len(group.changes)}
+	limit := 0
+	for _, op := range group.changes {
+		limit += mutationWireLimit(op)
+	}
+	buf := &boundedBatchBuffer{limit: limit}
 	nested := multipart.NewWriter(buf)
 	for i, op := range group.changes {
 		response, err := responseFor(i)

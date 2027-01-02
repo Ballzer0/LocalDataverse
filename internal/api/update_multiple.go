@@ -45,7 +45,15 @@ func (s *server) serveUpdateMultiple(w http.ResponseWriter, r *http.Request, p s
 // cross this port; exact table identity and named primary are validated
 // inside the same mutation transaction as the capability and row policy.
 func decodeUpdateMultiple(w http.ResponseWriter, r *http.Request, set string) (records.CustomMutation, bool) {
-	bad := records.CustomMutation{}
+	targets, ok := decodeBulkTargets(w, r, set)
+	if !ok {
+		return records.CustomMutation{}, false
+	}
+	return records.CustomMutation{UpdateMultiple: &records.RecordUpdateMultiple{EntitySet: set, Targets: targets}}, true
+}
+
+func decodeBulkTargets(w http.ResponseWriter, r *http.Request, set string) ([]records.BulkScalarTarget, bool) {
+	var bad []records.BulkScalarTarget
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values("Prefer")) != 0 || !customProperty.MatchString(set) {
 		return bad, false
 	}
@@ -57,12 +65,12 @@ func decodeUpdateMultiple(w http.ResponseWriter, r *http.Request, set string) (r
 	if !expect(json.Delim('{')) || !expect("Targets") || !expect(json.Delim('[')) {
 		return bad, false
 	}
-	bulk := records.RecordUpdateMultiple{EntitySet: set}
+	var targets []records.BulkScalarTarget
 	for d.More() {
-		if len(bulk.Targets) >= records.MaxMutationUnits || !expect(json.Delim('{')) {
+		if len(targets) >= records.MaxMutationUnits || !expect(json.Delim('{')) {
 			return bad, false
 		}
-		target := records.BulkUpdateTarget{Fields: map[string]records.Scalar{}}
+		target := records.BulkScalarTarget{Fields: map[string]records.Scalar{}}
 		for d.More() {
 			tok, err := d.Token()
 			name, ok := tok.(string)
@@ -103,13 +111,13 @@ func decodeUpdateMultiple(w http.ResponseWriter, r *http.Request, set string) (r
 		if !expect(json.Delim('}')) || target.LogicalName == "" || len(target.Fields) == 0 {
 			return bad, false
 		}
-		bulk.Targets = append(bulk.Targets, target)
+		targets = append(targets, target)
 	}
-	if !expect(json.Delim(']')) || !expect(json.Delim('}')) || len(bulk.Targets) == 0 {
+	if !expect(json.Delim(']')) || !expect(json.Delim('}')) || len(targets) == 0 {
 		return bad, false
 	}
 	if _, err := d.Token(); err != io.EOF {
 		return bad, false
 	}
-	return records.CustomMutation{UpdateMultiple: &bulk}, true
+	return targets, true
 }

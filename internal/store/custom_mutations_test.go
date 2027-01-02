@@ -17,7 +17,8 @@ func TestCustomMutationUnionRejectsMalformedGroupBeforeOpeningTransaction(t *tes
 	upsert := &records.RecordUpsert{Source: source}
 	del := &records.RecordDelete{Source: source}
 	collection := &records.CollectionReferenceChange{Source: source, Target: source, Navigation: "links"}
-	bulk := &records.RecordUpdateMultiple{EntitySet: "fixtures", Targets: make([]records.BulkUpdateTarget, records.MaxMutationUnits)}
+	bulk := &records.RecordUpdateMultiple{EntitySet: "fixtures", Targets: make([]records.BulkScalarTarget, records.MaxMutationUnits)}
+	bulkCreate := &records.RecordCreateMultiple{EntitySet: "fixtures", Targets: make([]records.BulkScalarTarget, records.MaxMutationUnits)}
 	for _, tc := range []struct {
 		changes []records.CustomMutation
 		index   int
@@ -29,6 +30,9 @@ func TestCustomMutationUnionRejectsMalformedGroupBeforeOpeningTransaction(t *tes
 		{[]records.CustomMutation{{UpdateMultiple: bulk, Patch: patch}}, 0},
 		{[]records.CustomMutation{{UpdateMultiple: &records.RecordUpdateMultiple{EntitySet: "fixtures"}}}, 0},
 		{[]records.CustomMutation{{UpdateMultiple: bulk}, {Patch: patch}}, 1},
+		{[]records.CustomMutation{{CreateMultiple: bulkCreate, UpdateMultiple: bulk}}, 0},
+		{[]records.CustomMutation{{CreateMultiple: &records.RecordCreateMultiple{EntitySet: "fixtures"}}}, 0},
+		{[]records.CustomMutation{{CreateMultiple: bulkCreate}, {Patch: patch}}, 1},
 		{[]records.CustomMutation{{Create: create, Patch: patch}}, 0},
 		{[]records.CustomMutation{{Create: create, Upsert: upsert}}, 0},
 		{[]records.CustomMutation{{Upsert: &records.RecordUpsert{Source: records.RecordReference{EntitySet: "fixtures"}}}}, 0},

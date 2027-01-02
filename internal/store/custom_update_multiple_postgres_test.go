@@ -52,10 +52,10 @@ func testOwnedBulkRuntime(t *testing.T, ctx context.Context, operator, runtime *
 		t.Fatal("restricted runtime changed SDK catalog")
 	}
 
-	target := func(id string, n int32) records.BulkUpdateTarget {
-		return records.BulkUpdateTarget{LogicalName: "runtime_lifecycle_row", Fields: map[string]records.Scalar{"id": records.TextValue(id), "rank_code": records.IntegerValue(n)}}
+	target := func(id string, n int32) records.BulkScalarTarget {
+		return records.BulkScalarTarget{LogicalName: "runtime_lifecycle_row", Fields: map[string]records.Scalar{"id": records.TextValue(id), "rank_code": records.IntegerValue(n)}}
 	}
-	bulk := records.RecordUpdateMultiple{EntitySet: lifecycleSet, Targets: []records.BulkUpdateTarget{target(a.ID, 71), target(b.ID, 72)}}
+	bulk := records.RecordUpdateMultiple{EntitySet: lifecycleSet, Targets: []records.BulkScalarTarget{target(a.ID, 71), target(b.ID, 72)}}
 	check := func(id string, want int) {
 		t.Helper()
 		var actual int
@@ -96,7 +96,7 @@ func testOwnedBulkRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{revoke}); err != nil {
 		t.Fatal(err)
 	}
-	bulk.Targets = []records.BulkUpdateTarget{target(a.ID, 73), target(b.ID, 74)}
+	bulk.Targets = []records.BulkScalarTarget{target(a.ID, 73), target(b.ID, 74)}
 	if err = updateMultipleInTx(ctx, stale, actor, bulk); !customSerializationFailure(err) {
 		t.Fatalf("stale bulk write %v", err)
 	}

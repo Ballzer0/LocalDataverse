@@ -158,6 +158,7 @@ type CustomMutation struct {
 	Collection     *CollectionReferenceChange
 	Patch          *RecordPatch
 	UpdateMultiple *RecordUpdateMultiple
+	CreateMultiple *RecordCreateMultiple
 	Delete         *RecordDelete
 	Create         *RecordCreate
 	Upsert         *RecordUpsert
@@ -166,32 +167,41 @@ type CustomMutation struct {
 	RevokeShare    *ShareTarget
 }
 
-// UpdateMultiple is bounded by raw targets, including duplicates, so it
+// Bulk mutations are bounded by raw targets, including duplicates, so they
 // cannot multiply the existing transaction or batch work budget.
 const MaxMutationUnits = 1000
 const MaxBulkFields = 512
 
-type BulkUpdateTarget struct {
+type BulkScalarTarget struct {
 	LogicalName string
-	Fields      map[string]Scalar // includes the named primary GUID; store extracts it
+	Fields      map[string]Scalar // optional primary for create, required for update; store validates it
 }
 
 type RecordUpdateMultiple struct {
 	EntitySet string
-	Targets   []BulkUpdateTarget
+	Targets   []BulkScalarTarget
+}
+
+type RecordCreateMultiple struct {
+	EntitySet string
+	Targets   []BulkScalarTarget
 }
 
 func (m CustomMutation) WorkUnits() int {
+	if m.CreateMultiple != nil {
+		return len(m.CreateMultiple.Targets)
+	}
 	if m.UpdateMultiple != nil {
 		return len(m.UpdateMultiple.Targets)
 	}
 	return 1
 }
 
-// MutationResult identifies the canonical record created or changed by a record mutation.
+// MutationResult identifies a singleton record or ordered bulk-created records.
 // Other mutations have no result identity. Results are returned only on commit.
 type MutationResult struct {
-	RecordID string
+	RecordID  string
+	RecordIDs []string
 }
 
 type CustomMutationChangesetWriter interface {

@@ -17,6 +17,8 @@ const sdkMessageTableID = "e11d86aa-6284-4f2d-9000-000000000001"
 const sdkFilterTableID = "e11d86aa-6284-4f2d-9000-000000000002"
 const sdkUpdateMultipleID = "e11d86aa-6284-4f2d-9000-000000000101"
 const sdkUpdateMultipleName = "UpdateMultiple"
+const sdkCreateMultipleID = "e11d86aa-6284-4f2d-9000-000000000102"
+const sdkCreateMultipleName = "CreateMultiple"
 
 var _ records.SDKDiscoveryReader = (*Store)(nil)
 
@@ -68,8 +70,8 @@ func appendSDKDiscoveryReadSets(ctx context.Context, tx pgx.Tx, sets []records.R
 // Stable local UUIDv8 identity derived from immutable catalog ID and the
 // fixed SDK message identity. This is not a tenant GUID, version or grant.
 // The hash is only an identity namespace, never a security primitive.
-func sdkFilterID(tableID string) string {
-	sum := sha256.Sum256([]byte("LocalDataverse/sdkmessagefilter/v1/" + strings.ToLower(tableID) + "/" + sdkUpdateMultipleID))
+func sdkFilterID(tableID, messageID string) string {
+	sum := sha256.Sum256([]byte("LocalDataverse/sdkmessagefilter/v1/" + strings.ToLower(tableID) + "/" + messageID))
 	id := sum[:16]
 	id[6] = (id[6] & 0x0f) | 0x80
 	id[8] = (id[8] & 0x3f) | 0x80
@@ -99,35 +101,47 @@ func (s *Store) SDKDiscovery(ctx context.Context, p security.Principal, q record
 		return nil, 0, err
 	}
 	out := make([]records.SDKDiscoveryRow, 0)
-	if q.MessageName == "" || q.MessageName == sdkUpdateMultipleName {
-		if q.EntitySet == sdkMessageSet {
-			if q.ID == "" || strings.EqualFold(q.ID, sdkUpdateMultipleID) {
-				out = append(out, records.SDKDiscoveryRow{ID: sdkUpdateMultipleID, Name: sdkUpdateMultipleName})
-			}
-		} else {
-			// Use the exact native read-model eligibility that emits
-			// UpdateMultiple in CSDL, not simply the raw enable flag.
-			sets, err := nativeReadSets(ctx, tx, q.LogicalName)
-			if err != nil {
-				return nil, 0, err
-			}
-			seen := map[string]bool{}
-			for _, set := range sets {
-				if !set.UpdateMultiple {
-					continue
-				}
-				id := sdkFilterID(set.MetadataID)
-				if seen[id] {
-					return nil, 0, fmt.Errorf("duplicate SDK capability identity")
-				}
-				seen[id] = true
-				if q.ID != "" && !strings.EqualFold(q.ID, id) {
-					continue
-				}
-				out = append(out, records.SDKDiscoveryRow{ID: id, Name: sdkUpdateMultipleName, LogicalName: set.LogicalName, MessageID: sdkUpdateMultipleID})
-			}
+	messages := []struct {
+		id, name string
+		enabled  func(records.ReadSet) bool
+	}{
+		{sdkUpdateMultipleID, sdkUpdateMultipleName, func(s records.ReadSet) bool { return s.UpdateMultiple }},
+		{sdkCreateMultipleID, sdkCreateMultipleName, func(s records.ReadSet) bool { return s.CreateMultiple }},
+	}
+	var sets []records.ReadSet
+	if q.EntitySet == sdkFilterSet && (q.MessageName == "" || q.MessageName == sdkUpdateMultipleName || q.MessageName == sdkCreateMultipleName) {
+		sets, err = nativeReadSets(ctx, tx, q.LogicalName)
+		if err != nil {
+			return nil, 0, err
 		}
 	}
+	seen := map[string]bool{}
+	for _, message := range messages {
+		if q.MessageName != "" && q.MessageName != message.name {
+			continue
+		}
+		if q.EntitySet == sdkMessageSet {
+			if q.ID == "" || strings.EqualFold(q.ID, message.id) {
+				out = append(out, records.SDKDiscoveryRow{ID: message.id, Name: message.name})
+			}
+			continue
+		}
+		for _, set := range sets {
+			if !message.enabled(set) {
+				continue
+			}
+			id := sdkFilterID(set.MetadataID, message.id)
+			if seen[id] {
+				return nil, 0, fmt.Errorf("duplicate SDK capability identity")
+			}
+			seen[id] = true
+			if q.ID != "" && !strings.EqualFold(q.ID, id) {
+				continue
+			}
+			out = append(out, records.SDKDiscoveryRow{ID: id, Name: message.name, LogicalName: set.LogicalName, MessageID: message.id})
+		}
+	}
+
 	count := len(out)
 	if q.ID != "" && count == 0 {
 		return nil, 0, records.ErrNotFound

@@ -18,7 +18,7 @@ func validCustomMutation(m records.CustomMutation) bool {
 		return ref.EntitySet != "" && (validReferenceIdentity(ref) || ref.PriorCreate != 0)
 	}
 	count := 0
-	for _, present := range []bool{m.Collection != nil, m.Patch != nil, m.UpdateMultiple != nil, m.Delete != nil, m.Create != nil, m.Upsert != nil, m.GrantShare != nil, m.ModifyShare != nil, m.RevokeShare != nil} {
+	for _, present := range []bool{m.Collection != nil, m.Patch != nil, m.UpdateMultiple != nil, m.CreateMultiple != nil, m.Delete != nil, m.Create != nil, m.Upsert != nil, m.GrantShare != nil, m.ModifyShare != nil, m.RevokeShare != nil} {
 		if present {
 			count++
 		}
@@ -32,6 +32,8 @@ func validCustomMutation(m records.CustomMutation) bool {
 		return sourceIdentity(c.Source) && (validReferenceIdentity(c.Target) || (!c.Remove && c.Target.PriorCreate != 0)) && (c.Remove || c.Target.EntitySet != "")
 	case m.Patch != nil:
 		return sourceIdentity(m.Patch.Source)
+	case m.CreateMultiple != nil:
+		return recordIdentifier.MatchString(m.CreateMultiple.EntitySet) && len(m.CreateMultiple.Targets) > 0 && len(m.CreateMultiple.Targets) <= records.MaxMutationUnits
 	case m.UpdateMultiple != nil:
 		return recordIdentifier.MatchString(m.UpdateMultiple.EntitySet) && len(m.UpdateMultiple.Targets) > 0 && len(m.UpdateMultiple.Targets) <= records.MaxMutationUnits
 	case m.Delete != nil:
@@ -119,6 +121,9 @@ func (s *Store) applyCustomMutations(ctx context.Context, p security.Principal, 
 		case m.Patch != nil:
 			c := m.Patch
 			results[i].RecordID, err = updateCustomRecordInTx(ctx, tx, p, c.Source.EntitySet, c.Source.ID, c.Source.Alternate, c.Changes, c.Version)
+		case m.CreateMultiple != nil:
+			hasInsert = true
+			results[i].RecordIDs, err = createMultipleInTx(ctx, tx, p, *m.CreateMultiple)
 		case m.UpdateMultiple != nil:
 			err = updateMultipleInTx(ctx, tx, p, *m.UpdateMultiple)
 		case m.Create != nil:

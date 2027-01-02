@@ -223,6 +223,20 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			break
 		}
 	}
+	for _, set := range sets {
+		if set.CreateMultiple {
+			if err := typeEncoder.Flush(); err != nil {
+				return "", err
+			}
+			types.WriteString(`<ComplexType Name="CreateMultipleResponse"><Property Name="Ids" Type="Collection(Edm.Guid)" Nullable="false"/></ComplexType>
+<Action Name="CreateMultiple" IsBound="true">
+ <Parameter Name="entityset" Type="Collection(Microsoft.Dynamics.CRM.crmbaseentity)" Nullable="false"/>
+ <Parameter Name="Targets" Type="Collection(Microsoft.Dynamics.CRM.crmbaseentity)" Nullable="false"/>
+ <ReturnType Type="Microsoft.Dynamics.CRM.CreateMultipleResponse" Nullable="false"/>
+</Action>`)
+			break
+		}
+	}
 	out := strings.Replace(metadata, "<!-- custom record types -->", types.String(), 1)
 	return strings.Replace(out, "<!-- custom record sets -->", entitySets.String(), 1), nil
 }

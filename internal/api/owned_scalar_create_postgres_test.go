@@ -120,6 +120,7 @@ func testOwnedScalarCreate(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatalf("create response %v %q", h, raw)
 	}
 	check(f.id(61), readerID, "create-own")
+	testOwnedCreateMultiple(t, ctx, db, request, base, f)
 	request("GET", key(61), "reader", "", 200, nil)
 	post("reader", body(61, "create-duplicate"), 409)
 	conditional(61, "reader", `{"title":"create-duplicate"}`, 412)

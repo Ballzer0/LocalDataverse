@@ -711,7 +711,7 @@ func nativeReadSets(ctx context.Context, tx pgx.Tx, logicalFilter string) ([]rec
 		WHERE ($1='' OR t.logical_name=$1) AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read AND ((t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
 			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`))
 	)
-	SELECT t.id::text,t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.readable_create,(r.allow_update_multiple AND r.readable_update),
+	SELECT t.id::text,t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.readable_create,(r.allow_update_multiple AND r.readable_update),(r.allow_create_multiple AND r.readable_create),
 		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_ownership_property_read AND `+ownershipPropertyValidSQL+` THEN 'OwnershipValue' WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
         COALESCE(((r.readable_create AND a.allow_custom_create) OR (r.readable_update AND a.allow_custom_update))
 			AND (NOT r.allow_owned_read OR `+ownedScalarInputValidSQL("r.relation_name")+`),false)
@@ -732,15 +732,15 @@ func nativeReadSets(ctx context.Context, tx pgx.Tx, logicalFilter string) ([]rec
 	}
 	for rows.Next() {
 		var metadataID, set, logical, key string
-		var deletable, updatable, insertable, updateMultiple bool
+		var deletable, updatable, insertable, updateMultiple, createMultiple bool
 		var column customColumn
 		var writable bool
-		if err := rows.Scan(&metadataID, &set, &logical, &key, &deletable, &updatable, &insertable, &updateMultiple, &column.name, &column.kind, &column.secured, &column.primary, &writable); err != nil {
+		if err := rows.Scan(&metadataID, &set, &logical, &key, &deletable, &updatable, &insertable, &updateMultiple, &createMultiple, &column.name, &column.kind, &column.secured, &column.primary, &writable); err != nil {
 			return nil, err
 		}
 		if current.EntitySet != set {
 			flush()
-			current = records.ReadSet{MetadataID: metadataID, EntitySet: set, LogicalName: logical, PrimaryKey: key, Deletable: deletable, Updatable: updatable, Insertable: insertable, UpdateMultiple: updateMultiple}
+			current = records.ReadSet{MetadataID: metadataID, EntitySet: set, LogicalName: logical, PrimaryKey: key, Deletable: deletable, Updatable: updatable, Insertable: insertable, UpdateMultiple: updateMultiple, CreateMultiple: createMultiple}
 			validKey = false
 		}
 		if supportedCustomColumn(column) {

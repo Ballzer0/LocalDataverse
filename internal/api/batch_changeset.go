@@ -101,7 +101,7 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 	if isSDKDiscoveryPath(path) {
 		return changesetOperation{}, errBatchUnsupported
 	}
-	if set, ok := updateMultiplePath(path); ok {
+	if set, decode, ok := bulkActionDecoder(path); ok {
 		if req.Method != http.MethodPost {
 			return changesetOperation{}, errBatchUnsupported
 		}
@@ -110,7 +110,7 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 				return changesetOperation{}, errBatchUnsupported
 			}
 		}
-		change, valid := decodeUpdateMultiple(check, req, set)
+		change, valid := decode(check, req, set)
 		if !valid {
 			return changesetOperation{}, errBatchInvalid
 		}

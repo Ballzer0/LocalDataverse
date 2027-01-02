@@ -553,6 +553,33 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 		t.Fatal(err)
 	}
 	assertCount(0, 0)
+	// Restricted runtime bulk create reuses the caller-owned path and
+	// does not return identities from failed transactions.
+	exec(`UPDATE catalog_record_routes SET allow_create_multiple=true WHERE table_id=$1`, lifecycleTableID)
+	bulk := records.RecordCreateMultiple{EntitySet: lifecycleSet, Targets: []records.BulkScalarTarget{
+		{LogicalName: "runtime_lifecycle_row", Fields: map[string]records.Scalar{"title": records.TextValue("bulk-owned-one")}},
+		{LogicalName: "runtime_lifecycle_row", Fields: map[string]records.Scalar{"title": records.TextValue("bulk-owned-one")}},
+	}}
+	if bulkResults, _, err := runtime.ApplyCustomMutations(ctx, p, []records.CustomMutation{{CreateMultiple: &bulk}}); bulkResults != nil || !errors.Is(err, records.ErrCreateConflict) {
+		t.Fatalf("restricted duplicate create %v %v", bulkResults, err)
+	}
+	assertCount(0, 0)
+	bulk.Targets[1].Fields["title"] = records.TextValue("bulk-owned-two")
+	bulkResults, _, err := runtime.ApplyCustomMutations(ctx, p, []records.CustomMutation{{CreateMultiple: &bulk}})
+	if err != nil || len(bulkResults) != 1 || len(bulkResults[0].RecordIDs) != 2 || bulkResults[0].RecordID != "" {
+		t.Fatalf("restricted bulk create %v %v", bulkResults, err)
+	}
+	for i, id := range bulkResults[0].RecordIDs {
+		var title, owner string
+		if err = operator.pool.QueryRow(ctx, `SELECT title,_ldv_owner_id::text FROM record_data.runtime_lifecycle_rows WHERE id=$1`, id).Scan(&title, &owner); err != nil || owner != lifecycleReaderID || title != []string{"bulk-owned-one", "bulk-owned-two"}[i] {
+			t.Fatalf("restricted ordered owner %q %q %v", title, owner, err)
+		}
+		if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, id, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertCount(0, 0)
+	exec(`UPDATE catalog_record_routes SET allow_create_multiple=false WHERE table_id=$1`, lifecycleTableID)
 	// Competing conditional requests for the same native address can
 	// create only one caller-owned incarnation, even with overlapping
 	// scalar unique constraints. Use the real restricted service login.

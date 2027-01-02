@@ -99,6 +99,7 @@ func testUpdateMultipleHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 		t.Fatal("disabled bulk action advertised")
 	}
 	testSDKDiscoveryHTTP(t, ctx, db, request, base, role, table, logical, set)
+	testCreateMultipleHTTP(t, ctx, db, request, base, role, table, logical, set)
 	exec(`UPDATE catalog_record_routes SET allow_update_multiple=true WHERE table_id=$1`, table)
 	if _, err := db.Exec(ctx, `UPDATE catalog_record_routes SET allow_update=false WHERE table_id=$1`, table); err == nil {
 		t.Fatal("bulk without update capability")
