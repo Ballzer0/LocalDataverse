@@ -21,9 +21,12 @@ func testOwnedLookupWrites(t *testing.T, ctx context.Context, db *pgxpool.Pool, 
 	const attr = "df27e30a-25f0-4cb9-b264-d38aad7e5235"
 	const rel = "df27e30a-25f0-4cb9-b264-d38aad7e5236"
 	left, right := f.id(96), f.id(95)
+	third := f.id(98)
+	c := base + f.childSet + "(" + third + ")"
 	a, b := base+f.childSet+"("+left+")", base+f.childSet+"("+right+")"
 	ref := a + "/ownedLink/$ref"
 	exec(`ALTER TABLE record_data.owned_read_rows ADD COLUMN link_target uuid REFERENCES record_data.owned_read_rows(id)`)
+	exec(`INSERT INTO record_data.owned_read_rows(id,title,_ldv_owner_id,_ldv_business_unit) SELECT $1,'lookup-third',$2,business_unit FROM principals WHERE id=$2`, third, readerID)
 	exec(`INSERT INTO catalog_attributes(id,table_id,logical_name,schema_name,attribute_type) VALUES($1,$2,'link_target','LinkTarget','Lookup')`, attr, f.childTable)
 	exec(`INSERT INTO catalog_lookup_targets VALUES($1,'Lookup',$2)`, attr, f.childTable)
 	exec(`INSERT INTO catalog_one_to_many_relationships(id,schema_name,referencing_attribute_id,referenced_table_id,referenced_navigation,referencing_navigation,allow_record_navigation,allow_reference_write,allow_owned_forward_read) VALUES($1,'OwnedLink',$2,$3,'linkedRows','ownedLink',true,true,true)`, rel, attr, f.childTable)
@@ -32,6 +35,7 @@ func testOwnedLookupWrites(t *testing.T, ctx context.Context, db *pgxpool.Pool, 
 		exec(`DELETE FROM catalog_lookup_targets WHERE attribute_id=$1`, attr)
 		exec(`DELETE FROM catalog_attributes WHERE id=$1`, attr)
 		exec(`ALTER TABLE record_data.owned_read_rows DROP COLUMN link_target`)
+		exec(`DELETE FROM record_data.owned_read_rows WHERE id=$1`, third)
 		exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity=$2 AND field='link_target'`, f.directRole, f.childSet)
 		exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation IN ('append','appendto')`, f.directRole, f.childSet)
 		exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='write'`, f.directRole, f.childSet)
@@ -119,6 +123,90 @@ func testOwnedLookupWrites(t *testing.T, ctx context.Context, db *pgxpool.Pool, 
 	request("POST", base+revokeAccessAction, "admin", revokeBody("owned_read_row", "id", right, readerID, "systemuser", "systemuserid"), 204, nil)
 	put("reader-no-groups", b, 404)
 	check(right)
+	// Replacement and clear require a distinct migration opt-in.
+	request("PATCH", a, "admin", `{"ownedLink":null}`, 400, http.Header{"If-Match": {"*"}})
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_replace=true WHERE id=$1`, rel)
+	if _, err := db.Exec(ctx, `UPDATE catalog_one_to_many_relationships SET allow_owned_forward_write=false WHERE id=$1`, rel); err == nil {
+		t.Fatal("replace enabled without write")
+	}
+	// The new target is accessible, but an inaccessible old parent
+	// cannot be detached. A clear and bare-null PATCH have identical gates.
+	put("reader-no-groups", c, 404)
+	request("DELETE", ref, "reader-no-groups", "", 404, nil)
+	request("PATCH", a, "reader-no-groups", `{"ownedLink":null}`, 404, http.Header{"If-Match": {"*"}})
+	check(right)
+	request("POST", base+grantAccessAction, "admin", strings.Replace(grantBody("owned_read_row", "id", right, readerID), "ReadAccess", "ReadAccess, WriteAccess", 1), 204, nil)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='write'`, f.directRole, f.childSet)
+	put("reader-no-groups", c, 404) // old parent scalar Write share is insufficient
+	request("DELETE", ref, "reader-no-groups", "", 404, nil)
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='write'`, f.directRole, f.childSet)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, f.childSet)
+	put("reader-no-groups", c, 404) // old parent needs its own AppendTo
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, f.childSet)
+	// A permitted old parent does not confer Read on a new target.
+	put("reader-no-groups", base+f.childSet+"("+f.id(99)+")", 404)
+	exec(`UPDATE record_data.owned_read_rows SET _ldv_owner_id=$1 WHERE id=$2`, adminID, third)
+	put("reader-no-groups", c, 404)
+	exec(`UPDATE record_data.owned_read_rows SET _ldv_owner_id=$1 WHERE id=$2`, readerID, third)
+	check(right)
+	before, _ := request("GET", a, "admin", "", 200, nil)
+	thirdBefore, _ := request("GET", c, "admin", "", 200, nil)
+	// First replacement rolls back with its ETag when a later member
+	// requests a missing target. Include a clear in the same group.
+	first = "PATCH " + a + " HTTP/1.1\r\nContent-Type: application/json\r\nIf-Match: *\r\n\r\n" + bind(c)
+	second = "PATCH " + a + " HTTP/1.1\r\nContent-Type: application/json\r\nIf-Match: *\r\n\r\n" + bind(base+f.childSet+"("+f.id(99)+")")
+	media, wire = changesetBody(t, first, changeDelete(ref), second)
+	bh, raw = request("POST", base+"$batch", "reader-no-groups", wire, 200, http.Header{"Content-Type": {media}})
+	ok, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: bh, Body: io.NopCloser(strings.NewReader(raw))})
+	if ok || len(results) != 1 || results[0].status != 404 {
+		t.Fatalf("replace rollback %+v", results)
+	}
+	check(right)
+	after, _ := request("GET", a, "admin", "", 200, nil)
+	if before.Get("ETag") == "" || after.Get("ETag") != before.Get("ETag") {
+		t.Fatal("failed replace changed ETag")
+	}
+	patch("reader-no-groups", c, 204, before.Get("ETag"))
+	check(third)
+	patch("reader-no-groups", b, 412, before.Get("ETag"))
+	check(third)
+	oldAfter, _ := request("GET", b, "admin", "", 200, nil)
+	newAfter, _ := request("GET", c, "admin", "", 200, nil)
+	if oldAfter.Get("ETag") != targetBefore.Get("ETag") || newAfter.Get("ETag") != thirdBefore.Get("ETag") {
+		t.Fatal("replacement mutated an endpoint parent")
+	}
+	request("DELETE", ref, "reader-no-groups", "", 204, nil)
+	check("")
+	request("DELETE", ref, "reader-no-groups", "", 204, nil)
+	put("reader-no-groups", c, 204)
+	request("PATCH", a, "reader-no-groups", `{"ownedLink@odata.bind":null}`, 204, http.Header{"If-Match": {"*"}})
+	check("")
+	put("reader-no-groups", c, 204)
+	request("PATCH", a, "reader-no-groups", `{"ownedLink":null}`, 204, http.Header{"If-Match": {"*"}})
+	check("")
+	// Field denial applies to all clearing forms even with a null FK.
+	exec(`DELETE FROM role_field_grants WHERE role_id=$1 AND entity=$2 AND field='link_target' AND operation='write'`, f.directRole, f.childSet)
+	request("DELETE", ref, "reader-no-groups", "", 403, nil)
+	request("PATCH", a, "reader-no-groups", `{"ownedLink":null}`, 403, http.Header{"If-Match": {"*"}})
+	exec(`INSERT INTO role_field_grants VALUES($1,$2,'link_target','write')`, f.directRole, f.childSet)
+	// A successful atomic group must resolve the binding produced by
+	// previous members, not use the original source snapshot's value.
+	second = "PATCH " + a + " HTTP/1.1\r\nContent-Type: application/json\r\nIf-Match: *\r\n\r\n" + bind(b)
+	media, wire = changesetBody(t, first, changeDelete(ref), second)
+	bh, raw = request("POST", base+"$batch", "reader-no-groups", wire, 200, http.Header{"Content-Type": {media}})
+	ok, results = readChangesetResults(t, &http.Response{StatusCode: 200, Header: bh, Body: io.NopCloser(strings.NewReader(raw))})
+	if !ok || len(results) != 3 {
+		t.Fatalf("replace changeset %+v", results)
+	}
+	for _, r := range results {
+		if r.status != 204 {
+			t.Fatalf("replace member %+v", r)
+		}
+	}
+	check(right)
+	request("DELETE", ref, "reader-no-groups", "", 204, nil)
+	check("")
+
 	testOwnedOrgLookup(t, ctx, db, request, base, f, left)
 }
 
@@ -169,4 +257,13 @@ func testOwnedOrgLookup(t *testing.T, ctx context.Context, db *pgxpool.Pool, req
 		t.Fatalf("mixed lookup %s %v", actual, err)
 	}
 	request("GET", path, "reader-no-groups", "", 200, nil)
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_replace=true WHERE id=$1`, rel)
+	exec(`UPDATE role_grants SET depth='basic' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, set)
+	request("DELETE", path+"/$ref", "reader-no-groups", "", 403, nil)
+	exec(`UPDATE role_grants SET depth='global' WHERE role_id=$1 AND entity=$2 AND operation='appendto'`, f.directRole, set)
+	request("DELETE", path+"/$ref", "reader-no-groups", "", 204, nil)
+	var cleared *string
+	if err := db.QueryRow(ctx, `SELECT org_link::text FROM record_data.owned_read_rows WHERE id=$1`, sourceID).Scan(&cleared); err != nil || cleared != nil {
+		t.Fatalf("mixed clear %v %v", cleared, err)
+	}
 }

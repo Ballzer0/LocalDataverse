@@ -18,7 +18,7 @@ type lookupRoute struct {
 	column, targetSet, forwardNavigation                   string
 	bridge, bridgeSource, bridgeTarget                     string
 	secured, reverse, writable, creatable, reverseWritable bool
-	many, ownedNavigation, ownedWritable                   bool
+	many, ownedNavigation, ownedWritable, ownedReplace     bool
 }
 
 // The route and its CSDL declaration share these eligibility rules. The
@@ -26,25 +26,25 @@ type lookupRoute struct {
 // neither may claim the ambiguous path.
 const lookupMappings = `WITH ordinary AS (
 	SELECT a.table_id,a.logical_name,a.is_secured,r.referenced_table_id,
-		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write,r.allow_reference_create,r.allow_reverse_reference_write,r.allow_owned_forward_read,r.allow_owned_reverse_read,r.allow_owned_forward_write
+		r.referencing_navigation,r.referenced_navigation,r.allow_record_navigation,r.allow_reverse_navigation,r.allow_reference_write,r.allow_reference_create,r.allow_reverse_reference_write,r.allow_owned_forward_read,r.allow_owned_reverse_read,r.allow_owned_forward_write,r.allow_owned_forward_replace
 	FROM catalog_one_to_many_relationships r JOIN catalog_attributes a ON a.id=r.referencing_attribute_id
 	WHERE (r.allow_record_navigation OR r.allow_reverse_navigation) AND a.attribute_type='Lookup' AND NOT a.is_primary_id AND NOT a.allow_ownership_property_read
 	  AND NOT EXISTS (SELECT 1 FROM catalog_lookup_targets l WHERE l.attribute_id=a.id AND l.target_table_id<>r.referenced_table_id)
 ), directions AS (
 	SELECT table_id AS source_id,referenced_table_id AS target_id,logical_name,is_secured,
 		referencing_navigation AS navigation,false AS reverse,allow_reference_write AS writable,allow_reference_create AS creatable,false AS reverse_writable,referencing_navigation AS forward_navigation,
-		false AS many,'' AS bridge,'' AS bridge_source,'' AS bridge_target,allow_owned_forward_read AS owned_navigation,allow_owned_forward_write AS owned_writable FROM ordinary WHERE allow_record_navigation
+		false AS many,'' AS bridge,'' AS bridge_source,'' AS bridge_target,allow_owned_forward_read AS owned_navigation,allow_owned_forward_write AS owned_writable,allow_owned_forward_replace AS owned_replace FROM ordinary WHERE allow_record_navigation
 	UNION ALL
-	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation,false,'','','',allow_owned_reverse_read,false
+	SELECT referenced_table_id,table_id,logical_name,is_secured,referenced_navigation,true,false,false,allow_reverse_reference_write,referencing_navigation,false,'','','',allow_owned_reverse_read,false,false
 		FROM ordinary WHERE allow_reverse_navigation
 	UNION ALL
 	SELECT entity1_table_id,entity2_table_id,'',false,entity1_navigation,true,false,false,allow_reference_write,'',true,
-		intersect_entity_name,entity1_intersect_attribute,entity2_intersect_attribute,allow_owned_read,allow_owned_reference_write
+		intersect_entity_name,entity1_intersect_attribute,entity2_intersect_attribute,allow_owned_read,allow_owned_reference_write,false
 		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
 		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
 	UNION ALL
 	SELECT entity2_table_id,entity1_table_id,'',false,entity2_navigation,true,false,false,allow_reference_write,'',true,
-		intersect_entity_name,entity2_intersect_attribute,entity1_intersect_attribute,allow_owned_read,allow_owned_reference_write
+		intersect_entity_name,entity2_intersect_attribute,entity1_intersect_attribute,allow_owned_read,allow_owned_reference_write,false
 		FROM catalog_many_to_many_relationships r WHERE allow_record_navigation
 		AND NOT EXISTS (SELECT 1 FROM catalog_record_routes rr WHERE rr.relation_name=r.intersect_entity_name)
 ), candidates AS (
@@ -56,13 +56,13 @@ const lookupMappings = `WITH ordinary AS (
 `
 
 func loadLookupRoute(ctx context.Context, tx pgx.Tx, tableID, navigation string) (lookupRoute, error) {
-	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse,writable,creatable,reverse_writable,forward_navigation,many,bridge,bridge_source,bridge_target,owned_navigation,owned_writable
+	rows, err := tx.Query(ctx, lookupMappings+`SELECT logical_name,is_secured,target_set,reverse,writable,creatable,reverse_writable,forward_navigation,many,bridge,bridge_source,bridge_target,owned_navigation,owned_writable,owned_replace
 		FROM candidates WHERE source_id=$1::uuid AND navigation=$2 AND matches=1`, tableID, navigation)
 	if err != nil {
 		return lookupRoute{}, err
 	}
 	result, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (l lookupRoute, e error) {
-		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse, &l.writable, &l.creatable, &l.reverseWritable, &l.forwardNavigation, &l.many, &l.bridge, &l.bridgeSource, &l.bridgeTarget, &l.ownedNavigation, &l.ownedWritable)
+		e = row.Scan(&l.column, &l.secured, &l.targetSet, &l.reverse, &l.writable, &l.creatable, &l.reverseWritable, &l.forwardNavigation, &l.many, &l.bridge, &l.bridgeSource, &l.bridgeTarget, &l.ownedNavigation, &l.ownedWritable, &l.ownedReplace)
 		return
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

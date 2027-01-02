@@ -102,4 +102,83 @@ func testOwnedLookupRuntime(t *testing.T, ctx context.Context, operator, runtime
 		t.Fatal("no competing lookup winner")
 	}
 	check(winner)
+	// Enable independent reparent/clear capability and bind the old
+	// shared parent; target b is not otherwise readable by actor.
+	exec(`UPDATE catalog_one_to_many_relationships SET allow_owned_forward_replace=true WHERE id=$1`, rel)
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET link_target=$1 WHERE id=$2`, b.ID, a.ID)
+	oldShare, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldShare.Rollback(ctx)
+	if err = oldShare.QueryRow(ctx, `SELECT count(*) FROM custom_record_shares WHERE table_id=$1 AND record_id=$2 AND grantee_id=$3 AND operation='read'`, lifecycleTableID, b.ID, actor.ID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("old parent snapshot %d %v", count, err)
+	}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{revoke}); err != nil {
+		t.Fatal(err)
+	}
+	move := records.RecordUpdate{ConditionalPatch: true, References: map[string]*records.RecordReference{"ownedLink": &a}}
+	if _, err = updateCustomRecordInTx(ctx, oldShare, actor, a.EntitySet, a.ID, nil, move, nil); !customSerializationFailure(err) {
+		t.Fatalf("stale old parent Read %v", err)
+	}
+	if err = oldShare.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(b.ID)
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", &a); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("denied old parent replace %v", err)
+	}
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", nil); !errors.Is(err, records.ErrNotFound) {
+		t.Fatalf("denied old parent clear %v", err)
+	}
+	check(b.ID)
+	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,operation,lifecycle,lifecycle_generation) SELECT table_id,record_id,$3,'read',true,generation_id FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, b.ID, actor.ID)
+	// The old binding is discovered optimistically, but a changed
+	// source cannot be cleared using the obsolete snapshot.
+	oldBinding, err := runtime.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldBinding.Rollback(ctx)
+	var prior string
+	if err = oldBinding.QueryRow(ctx, `SELECT link_target::text FROM record_data.runtime_lifecycle_rows WHERE id=$1`, a.ID).Scan(&prior); err != nil || prior != b.ID {
+		t.Fatalf("old binding %s %v", prior, err)
+	}
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET link_target=id WHERE id=$1`, a.ID)
+	clear := records.RecordUpdate{ConditionalPatch: true, References: map[string]*records.RecordReference{"ownedLink": nil}}
+	if _, err = updateCustomRecordInTx(ctx, oldBinding, actor, a.EntitySet, a.ID, nil, clear, nil); !customSerializationFailure(err) {
+		t.Fatalf("stale old binding %v", err)
+	}
+	if err = oldBinding.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(a.ID)
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", &b); err != nil {
+		t.Fatal(err)
+	}
+	check(b.ID)
+	structural := records.RecordUpdate{StructuralOnly: true, Fields: map[string]records.Scalar{"ownedLink": {}}}
+	if err = runtime.UpdateCustomRecord(ctx, actor, a.EntitySet, a.ID, structural, nil); !errors.Is(err, records.ErrInvalidUpdate) {
+		t.Fatalf("structural null bypass %v", err)
+	}
+	check(b.ID)
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", nil); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", nil); err != nil {
+		t.Fatal(err)
+	}
+	// The physical nullable contract is checked before attempting DML.
+	exec(`UPDATE record_data.runtime_lifecycle_rows SET link_target=id WHERE link_target IS NULL`)
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ALTER COLUMN link_target SET NOT NULL`)
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", nil); !errors.Is(err, records.ErrInvalidUpdate) {
+		t.Fatalf("nonnullable clear %v", err)
+	}
+	check(a.ID)
+	exec(`ALTER TABLE record_data.runtime_lifecycle_rows ALTER COLUMN link_target DROP NOT NULL`)
+	if err = runtime.SetCustomReference(ctx, actor, a, "ownedLink", nil); err != nil {
+		t.Fatal(err)
+	}
+	check("")
 }

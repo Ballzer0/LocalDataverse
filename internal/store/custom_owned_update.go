@@ -47,13 +47,30 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 			return assignOwnedRecord(ctx, tx, p, route, entitySet, id, alternate, changes, assignee, version)
 		}
 	}
+	// Only a separately opted-in ordinary navigation may interpret a
+	// lone bare null as a relationship clear. Structural property paths
+	// and owner assignment do not enter this normalization.
+	if !changes.StructuralOnly && len(changes.Fields) == 1 && len(changes.References) == 0 {
+		for navigation, value := range changes.Fields {
+			if !value.IsNull() {
+				break
+			}
+			lookup, err := loadLookupRoute(ctx, tx, route.tableID, navigation)
+			if err == nil && !lookup.many && !lookup.reverse && lookup.ownedReplace {
+				changes.Fields = nil
+				changes.References = map[string]*records.RecordReference{navigation: nil}
+			} else if err != nil && !errors.Is(err, records.ErrNotFound) {
+				return "", err
+			}
+		}
+	}
 	// Ordinary owned reference changes are independently opted in and
 	// are never routed through the scalar Write-share path.
 	if len(changes.References) == 1 {
 		for navigation, reference := range changes.References {
 			lookup, err := loadLookupRoute(ctx, tx, route.tableID, navigation)
 			if err == nil && !lookup.many && !lookup.reverse && lookup.ownedWritable {
-				return bindOwnedLookup(ctx, tx, p, route, entitySet, id, alternate, changes, lookup, reference, version)
+				return changeOwnedLookup(ctx, tx, p, route, entitySet, id, alternate, changes, lookup, reference, version)
 			}
 			if err != nil && !errors.Is(err, records.ErrNotFound) {
 				return "", err
@@ -70,7 +87,7 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 		len(changes.References) != 0 || (changes.StructuralOnly && len(changes.Fields) != 1) {
 		return "", records.ErrInvalidUpdate
 	}
-	// Do not reinterpret null as a relationship clear in this slice.
+	// Other null inputs remain ordinary scalar fields.
 	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields)
 	if err != nil {
 		return "", err

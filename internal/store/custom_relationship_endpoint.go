@@ -19,7 +19,7 @@ type relationshipEndpoint struct {
 	alternate                             *resolvedAlternateKey
 }
 
-// Lock both physical rows in canonical order before any revocable identity
+// Lock all physical endpoints in canonical order before any revocable identity
 // fence. Relationship mutations use ordinary Write and directional
 // operation scopes, never scalar-only Write shares. The mutated source may
 // request an exclusive row lock; other endpoints are shared.
@@ -47,7 +47,7 @@ func lockRelationshipEndpoints(ctx context.Context, tx pgx.Tx, p security.Princi
 	}
 	// A share-only revoke doesn't change a physical row. If the endpoint
 	// can revoke through the API, use the existing exact-identity conflict
-	// fence after both physical row locks. No logical generation or ETag
+	// fence after all physical row locks. No logical generation or ETag
 	// changes; a stale RR mutation fails and the executor retries.
 	for i, endpoint := range endpoints {
 		if !endpoint.route.ownedRead || !endpoint.route.revokeRead {

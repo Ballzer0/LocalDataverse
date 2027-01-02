@@ -11,16 +11,26 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// A new opt-in for a single existing owned source, an exact GUID target,
-// and a null or already identical FK. Replacing a different parent or
-// clearing the reference needs separately reviewed old-parent semantics.
-// No create, upsert, alias, scalar combination, or reverse collection path.
-func bindOwnedLookup(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, set, id string, alternate records.AlternateKey, changes records.RecordUpdate, lookup lookupRoute, reference *records.RecordReference, version *string) (string, error) {
+// One existing strict tracked source and an exact GUID target. The separate
+// replacement opt-in permits a clear or reparent only after independently
+// authorizing the current target. No create, upsert, alternate, scalar
+// combination or reverse-collection path.
+func changeOwnedLookup(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, set, id string, alternate records.AlternateKey, changes records.RecordUpdate, lookup lookupRoute, reference *records.RecordReference, version *string) (string, error) {
 	if !source.ownedRead || !source.ownedLifecycle || !source.registeredTeams ||
 		!lookup.ownedNavigation || !lookup.ownedWritable || !lookup.writable || lookup.many || lookup.reverse ||
-		alternate != nil || !validCustomGUID(id) || changes.StructuralOnly || len(changes.Fields) != 0 || len(changes.References) != 1 ||
-		reference == nil || reference.Alternate != nil || reference.PriorCreate != 0 || !validCustomGUID(reference.ID) || reference.EntitySet != lookup.targetSet {
+		alternate != nil || !validCustomGUID(id) || changes.StructuralOnly || len(changes.Fields) != 0 || len(changes.References) != 1 {
 		return "", records.ErrInvalidUpdate
+	}
+	var newID *string
+	if reference == nil {
+		if !lookup.ownedReplace {
+			return "", records.ErrInvalidUpdate
+		}
+	} else {
+		if reference.Alternate != nil || reference.PriorCreate != 0 || !validCustomGUID(reference.ID) || reference.EntitySet != lookup.targetSet {
+			return "", records.ErrInvalidUpdate
+		}
+		newID = &reference.ID
 	}
 	if version != nil && !source.versioned {
 		return "", records.ErrVersionUnsupported
@@ -33,11 +43,11 @@ func bindOwnedLookup(ctx context.Context, tx pgx.Tx, p security.Principal, sourc
 	if err != nil {
 		return "", err
 	}
-	endpoints := []relationshipEndpoint{
-		{route: source, address: records.RecordReference{EntitySet: set, ID: id}, needsAppend: true, exclusive: true},
-		{route: target, address: *reference, needsAppendTo: true},
-	}
-	for _, e := range endpoints {
+	child := relationshipEndpoint{route: source, address: records.RecordReference{EntitySet: set, ID: id}, needsAppend: true, exclusive: true}
+	parent := relationshipEndpoint{route: target, address: records.RecordReference{EntitySet: lookup.targetSet}, needsAppendTo: true}
+	// Both endpoint table/field/primary gates precede any row probe,
+	// including a clear when the current FK happens to be null.
+	for _, e := range []relationshipEndpoint{child, parent} {
 		if err := authorizeRelationshipEndpoint(ctx, tx, p, e); err != nil {
 			return "", err
 		}
@@ -45,35 +55,105 @@ func bindOwnedLookup(ctx context.Context, tx pgx.Tx, p security.Principal, sourc
 	if err := validateOwnedLookupWrite(ctx, tx, source, lookup, target); err != nil {
 		return "", err
 	}
+	if reference == nil {
+		var nullable bool
+		err := tx.QueryRow(ctx, `SELECT NOT a.attnotnull FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='record_data' AND c.relname=$1 AND a.attname=$2 AND NOT a.attisdropped`, source.relation, lookup.column).Scan(&nullable)
+		if err != nil {
+			return "", err
+		}
+		if !nullable {
+			return "", records.ErrInvalidUpdate
+		}
+	}
+	endpoints := []relationshipEndpoint{child}
+	if reference != nil {
+		next := parent
+		next.address.ID = reference.ID
+		endpoints = append(endpoints, next)
+	}
+	var oldID *string
+	if lookup.ownedReplace {
+		// Read only the already-scoped source FK in the mutation
+		// snapshot. Do not lock yet: every physical endpoint must lock
+		// in canonical order, including an old parent on another row.
+		oldID, err = currentOwnedLookup(ctx, tx, p, source, set, id, lookup.column)
+		if err != nil {
+			return "", err
+		}
+		if oldID != nil && (newID == nil || !strings.EqualFold(*oldID, *newID)) {
+			old := parent
+			old.address.ID = *oldID
+			endpoints = append(endpoints, old)
+		}
+	}
 	if err := lockRelationshipEndpoints(ctx, tx, p, endpoints); err != nil {
 		return "", err
 	}
-	// Reapply the exact ordinary source scope (not scalar Write shares)
-	// and permit only an empty or idempotently identical current lookup.
-	// A different parent is not inspected or detached by this operation.
+	// Reapply the ordinary source scope and the exact prior binding.
+	// The original opt-in retains its null-or-identical-only contract.
 	key := pgx.Identifier{customRecordSource, source.primary}.Sanitize()
 	field := pgx.Identifier{customRecordSource, lookup.column}.Sanitize()
-	args := []any{id, reference.ID}
-	where := key + "=$1::uuid AND (" + field + " IS NULL OR " + field + "=$2::uuid)"
-	where += " AND " + ownedReadPredicate(p, set, source, &args)
-	where += " AND " + ownedWritePredicate(p, set, source, &args)
-	where += " AND " + ownedRowPredicate(p, source, security.ScopeForAppend(p, set), &args)
+	args := []any{id}
+	var condition string
+	if lookup.ownedReplace {
+		args = append(args, oldID)
+		condition = field + " IS NOT DISTINCT FROM $2::uuid"
+	} else {
+		args = append(args, newID)
+		condition = "(" + field + " IS NULL OR " + field + "=$2::uuid)"
+	}
+	where := ownedLookupSourceScope(p, source, set, &args) + " AND " + condition
 	if err := requireOwnedVersion(ctx, tx, source, where, args, version); err != nil {
 		return "", err
 	}
 	relation := pgx.Identifier{"record_data", source.relation}.Sanitize()
-	var actual, bound string
-	err = tx.QueryRow(ctx, "UPDATE ONLY "+relation+" AS "+customRecordSource+" SET "+pgx.Identifier{lookup.column}.Sanitize()+"=$2::uuid WHERE "+where+" RETURNING "+key+"::text,"+field+"::text", args...).Scan(&actual, &bound)
+	args = append(args, newID)
+	assignment := fmt.Sprintf("=$%d::uuid", len(args))
+	var actual string
+	var bound *string
+	err = tx.QueryRow(ctx, "UPDATE ONLY "+relation+" AS "+customRecordSource+" SET "+pgx.Identifier{lookup.column}.Sanitize()+assignment+" WHERE "+where+" RETURNING "+key+"::text,"+field+"::text", args...).Scan(&actual, &bound)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", records.ErrNotFound
 	}
 	if err != nil {
 		return "", customCreateError(err)
 	}
-	if !strings.EqualFold(actual, id) || !strings.EqualFold(bound, reference.ID) {
+	if !strings.EqualFold(actual, id) || (newID == nil && bound != nil) || (newID != nil && (bound == nil || !strings.EqualFold(*bound, *newID))) {
 		return "", fmt.Errorf("owned lookup did not persist exact source and target")
 	}
 	return actual, nil
+}
+
+// The args always start with the exact requested source GUID. Include the
+// source's tracked native identity in addition to ordinary mutation scopes.
+func ownedLookupSourceScope(p security.Principal, source customRoute, set string, args *[]any) string {
+	key := pgx.Identifier{customRecordSource, source.primary}.Sanitize()
+	n := len(*args)
+	*args = append(*args, source.tableID, source.relation, source.primary)
+	where := key + "=$1::uuid AND EXISTS(SELECT 1 FROM ldv_internal.custom_record_identities ri WHERE ri.record_id=" + key + fmt.Sprintf(" AND ri.table_id=$%d::uuid AND ri.relation_name=$%d AND ri.primary_id=$%d)", n+1, n+2, n+3)
+	where += " AND " + ownedReadPredicate(p, set, source, args)
+	where += " AND " + ownedWritePredicate(p, set, source, args)
+	where += " AND " + ownedRowPredicate(p, source, security.ScopeForAppend(p, set), args)
+	return where
+}
+
+func currentOwnedLookup(ctx context.Context, tx pgx.Tx, p security.Principal, source customRoute, set, id, column string) (*string, error) {
+	args := []any{id}
+	where := ownedLookupSourceScope(p, source, set, &args)
+	relation := pgx.Identifier{"record_data", source.relation}.Sanitize()
+	field := pgx.Identifier{customRecordSource, column}.Sanitize()
+	var old *string
+	err := tx.QueryRow(ctx, "SELECT "+field+"::text FROM ONLY "+relation+" AS "+customRecordSource+" WHERE "+where, args...).Scan(&old)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, records.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if old != nil && !validCustomGUID(*old) {
+		return nil, fmt.Errorf("invalid current owned lookup identity")
+	}
+	return old, nil
 }
 
 // The physical assignment must be exactly one ordinary FK, not an owner,
