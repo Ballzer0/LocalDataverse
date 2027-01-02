@@ -113,7 +113,7 @@ func CanAssignTeamOwnership(team, entity string, grants []Grant, admin bool) boo
 
 // TeamHasPrivilege checks only the specified team’s independently proven roles.
 func TeamHasPrivilege(team, entity, operation string, grants []Grant, admin bool) bool {
-	if team == "" || entity == "" || (operation != "read" && operation != "write" && operation != "delete" && operation != "assign") {
+	if team == "" || entity == "" || (operation != "read" && operation != "write" && operation != "delete" && operation != "assign" && operation != "append" && operation != "appendto") {
 		return false
 	}
 	if admin {

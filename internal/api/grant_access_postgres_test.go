@@ -90,7 +90,7 @@ func testGrantAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
 	// Preflight is checked against the still-unshared row, not a
 	// previously idempotent grant.
-	media, wire := changesetBody(t, first, changePost(path, strings.Replace(body, "ReadAccess", "AppendAccess", 1)))
+	media, wire := changesetBody(t, first, changePost(path, strings.Replace(body, "ReadAccess", "ShareAccess", 1)))
 	request("POST", base+"$batch", "admin", wire, 400, http.Header{"Content-Type": {media}})
 	request("GET", rowPath(id), "reader-no-groups", "", 404, nil)
 	batch("admin", true, 204, changePost(path, aliasBody), first)

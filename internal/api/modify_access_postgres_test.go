@@ -91,7 +91,7 @@ func testModifyAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	exec(`UPDATE principals SET active=true WHERE id=$1`, readerID)
 	facts(true, false, true, true)
 	action(modifyAccessAction, "admin", user, "None", 400)
-	action(modifyAccessAction, "admin", user, "AppendAccess", 400)
+	action(modifyAccessAction, "admin", user, "AppendAccess", 404)
 	request("POST", base+modifyAccessAction, "admin", user, 501, http.Header{"If-Match": {"*"}})
 	request("POST", base+modifyAccessAction+"?$select=id", "admin", user, 400, nil)
 	// A successful prune followed by another failed member must leave the
@@ -130,4 +130,5 @@ func testModifyAccessHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	patch("reader", 204)
 	request("POST", base+revokeAccessAction, "admin", revokeBody(logical, "id", id, mappedFixtureTeamID, "team", "teamid"), 204, nil)
 	facts(false, false, false, false)
+	testDirectionalShareIssuanceHTTP(t, ctx, db, request, base, f, id)
 }

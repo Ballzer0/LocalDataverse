@@ -259,7 +259,7 @@ func requireDirectRecipientRead(ctx context.Context, tx pgx.Tx, entitySet string
 }
 
 func requireDirectRecipientPrivilege(ctx context.Context, tx pgx.Tx, entitySet string, facts security.Record, operation string) error {
-	if operation != "read" && operation != "write" && operation != "delete" && operation != "assign" {
+	if operation != "read" && operation != "write" && operation != "delete" && operation != "assign" && operation != "append" && operation != "appendto" {
 		return records.ErrForbidden
 	}
 	rows, err := tx.Query(ctx, `SELECT r.admin,COALESCE(g.depth,'')

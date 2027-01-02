@@ -151,3 +151,20 @@ func TestTeamAssignmentEligibility(t *testing.T) {
 		}
 	}
 }
+
+func TestTeamDirectionalRecipientEligibility(t *testing.T) {
+	for _, op := range []string{"append", "appendto"} {
+		grant := Grant{Team: "mapped", Entity: "rows", Operation: op, Depth: "basic"}
+		other := "append"
+		if op == "append" {
+			other = "appendto"
+		}
+		if !TeamHasPrivilege("mapped", "rows", op, []Grant{grant}, false) ||
+			TeamHasPrivilege("mapped", "rows", other, []Grant{grant}, false) ||
+			TeamHasPrivilege("collision", "rows", op, []Grant{grant}, false) ||
+			TeamHasPrivilege("mapped", "other", op, []Grant{grant}, false) ||
+			TeamHasPrivilege("mapped", "rows", "share", nil, true) {
+			t.Fatalf("team directional privilege %s", op)
+		}
+	}
+}

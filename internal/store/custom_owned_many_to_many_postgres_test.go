@@ -13,7 +13,7 @@ import (
 // The fixture grants access to actual runtime relations, not to end users.
 // Verify an independently revoked endpoint Read conflicts even though edge
 // DML itself touches neither physical endpoint record.
-func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, source security.Principal, member, team, group, row string) {
+func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator, runtime *Store, source security.Principal, member, team, group, sourceGroup, row string) {
 	t.Helper()
 	const role = "lifecycle-team-share-member"
 	const own = "7a0a4321-cb72-42c8-9c03-dbafa4123052"
@@ -223,7 +223,7 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 	}
 	expect(b, "ownedEdgeIn", a, true, nil)
 	// Existing Share inspection lists migration-seeded rights, but
-	// GrantAccess/ModifyAccess may not issue either new right.
+	// issuance requires separately enabled route flags.
 	exec(`UPDATE catalog_record_routes SET allow_owned_inspect_shares=true,allow_owned_grant_user_read=true WHERE table_id=$1`, lifecycleTableID)
 	defer exec(`UPDATE catalog_record_routes SET allow_owned_inspect_shares=false,allow_owned_grant_user_read=false WHERE table_id=$1`, lifecycleTableID)
 	listed, err := runtime.SharedPrincipals(ctx, source, b)
@@ -243,7 +243,7 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 		t.Fatal("missing explicit directional facts")
 	}
 	unsupported := records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: *revoke.RevokeShare, Rights: records.ShareAppend}}
-	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{unsupported}); !errors.Is(err, records.ErrInvalidUpdate) {
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{unsupported}); !errors.Is(err, records.ErrNotFound) {
 		t.Fatalf("premature directional issuance %v", err)
 	}
 	modify := records.CustomMutation{ModifyShare: &records.ShareGrant{ShareTarget: *revoke.RevokeShare, Rights: records.ShareRead}}
@@ -254,9 +254,51 @@ func testOwnedManyToManyWriteRuntime(t *testing.T, ctx context.Context, operator
 	// Direct Read is unchanged; only direction shares are held by a
 	// registered team. A raw local team identity and a caller without
 	// actual membership must not use them.
-	exec(`INSERT INTO custom_record_shares(table_id,record_id,grantee_id,grantee_is_team,operation,lifecycle,lifecycle_generation)
-	SELECT table_id,record_id,$3,true,op,true,generation_id FROM ldv_internal.custom_record_identities CROSS JOIN (VALUES('append'),('appendto')) AS ops(op)
-	WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row, team)
+	// Issue rather than seed both rights through the real restricted
+	// application login. Source is a nonadministrator with ordinary scope.
+	exec(`UPDATE catalog_record_routes SET allow_owned_grant_append=true,allow_owned_grant_appendto=true WHERE table_id=$1`, lifecycleTableID)
+	defer exec(`UPDATE catalog_record_routes SET allow_owned_grant_append=false,allow_owned_grant_appendto=false WHERE table_id=$1`, lifecycleTableID)
+	var gen string
+	if err = operator.pool.QueryRow(ctx, `SELECT generation_id::text FROM ldv_internal.custom_record_identities WHERE table_id=$1 AND record_id=$2`, lifecycleTableID, row).Scan(&gen); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`SELECT ldv_internal.grant_owned_append_share($1,$2,$3,$4,$5)`,
+		`SELECT ldv_internal.grant_owned_appendto_share($1,$2,$3,$4,$5)`,
+	} {
+		for _, bad := range []struct {
+			generation, recipient string
+			team                  bool
+		}{{member, member, false}, {gen, group, true}} {
+			var got bool
+			if err = runtime.pool.QueryRow(ctx, q, lifecycleTableID, row, bad.generation, bad.recipient, bad.team).Scan(&got); err != nil || got {
+				t.Fatalf("invalid directional helper %t %v", got, err)
+			}
+		}
+	}
+	directGrant := records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: *revoke.RevokeShare, Rights: records.ShareAppend | records.ShareAppendTo}}
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{directGrant}); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("source missing privilege %v", err)
+	}
+	exec(`INSERT INTO role_grants VALUES($1,$2,'append','basic'),($1,$2,'appendto','basic')`, lifecycleRole, lifecycleSet)
+	defer exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity=$2 AND operation IN ('append','appendto')`, lifecycleRole, lifecycleSet)
+	source, err = runtime.Principal(ctx, source.ID, []string{sourceGroup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamGrant := directGrant
+	teamGrant.GrantShare = &records.ShareGrant{ShareTarget: directGrant.GrantShare.ShareTarget, Rights: directGrant.GrantShare.Rights}
+	teamGrant.GrantShare.Recipient = records.RecordReference{EntitySet: "teams", ID: team}
+	for _, m := range []records.CustomMutation{directGrant, directGrant, teamGrant, teamGrant} {
+		if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{m}); err != nil {
+			t.Fatalf("restricted directional issuance %v", err)
+		}
+	}
+	// Replace the direct recipient's six-right mask by Read only;
+	// the team's separately issued direction facts must survive.
+	if _, _, err = runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{modify}); err != nil {
+		t.Fatalf("directional replacement %v", err)
+	}
 	expect(a, "ownedEdgeOut", b, false, records.ErrNotFound)
 	actor, err = runtime.Principal(ctx, member, []string{team})
 	if err != nil {

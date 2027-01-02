@@ -400,7 +400,7 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 	// The application must check the grantor and recipient roles, not just
 	// rely on the SQL helper's narrow capability. Source is caller-owned.
 	writeGrant := records.CustomMutation{GrantShare: &records.ShareGrant{ShareTarget: records.ShareTarget{Source: m.GrantShare.Source, Recipient: records.RecordReference{EntitySet: "systemusers", ID: member}}, Rights: records.ShareWrite}}
-	for _, invalid := range []records.ShareRights{0, 16, records.ShareRead | 16} {
+	for _, invalid := range []records.ShareRights{0, 64, records.ShareRead | 64} {
 		bad := writeGrant
 		bad.GrantShare = &records.ShareGrant{ShareTarget: writeGrant.GrantShare.ShareTarget, Rights: invalid}
 		if _, _, err := runtime.ApplyCustomMutations(ctx, source, []records.CustomMutation{bad}); !errors.Is(err, records.ErrInvalidUpdate) {
@@ -640,6 +640,6 @@ func testOwnedTeamReadShare(t *testing.T, ctx context.Context, operator, runtime
 
 	testTrackedDeleteShareRuntime(t, ctx, operator, runtime, source, member, team, group, sourceGroup, row)
 	testTrackedAssignShareRuntime(t, ctx, operator, runtime, source, member, team, group, row)
-	testOwnedManyToManyWriteRuntime(t, ctx, operator, runtime, source, member, team, group, row)
+	testOwnedManyToManyWriteRuntime(t, ctx, operator, runtime, source, member, team, group, sourceGroup, row)
 
 }

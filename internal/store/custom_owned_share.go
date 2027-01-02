@@ -40,7 +40,7 @@ const (
 // No membership inference, field grants, cascading effects, or other
 // access rights are created.
 func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c records.ShareTarget, rights records.ShareRights, kind shareChangeKind) error {
-	if !validShareTarget(c) || (kind != shareGrant && kind != shareModify && kind != shareRevoke) || (kind == shareRevoke && rights != 0) || (kind != shareRevoke && !rights.Grantable()) {
+	if !validShareTarget(c) || (kind != shareGrant && kind != shareModify && kind != shareRevoke) || (kind == shareRevoke && rights != 0) || (kind != shareRevoke && !rights.Valid()) {
 		return records.ErrInvalidUpdate
 	}
 	if t := c.TypedSource; t != nil {
@@ -77,7 +77,9 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	enabledForOperation := (rights&records.ShareRead == 0 || readEnabled) &&
 		(rights&records.ShareWrite == 0 || (route.writeShares && route.grantWrite)) &&
 		(rights&records.ShareDelete == 0 || (route.deleteShares && route.grantDelete)) &&
-		(rights&records.ShareAssign == 0 || (route.assignShares && route.grantAssign))
+		(rights&records.ShareAssign == 0 || (route.assignShares && route.grantAssign)) &&
+		(rights&records.ShareAppend == 0 || (route.appendShares && route.grantAppend)) &&
+		(rights&records.ShareAppendTo == 0 || (route.appendToShares && route.grantAppendTo))
 	if kind == shareRevoke {
 		enabledForOperation = route.revokeRead
 	} else if kind == shareModify {
@@ -89,10 +91,14 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	if !security.HasPrivilege(p, entitySet, "share") {
 		return records.ErrForbidden
 	}
-	if rights&records.ShareWrite != 0 && !security.HasPrivilege(p, entitySet, "write") {
+	if rights&(records.ShareWrite|records.ShareAppend|records.ShareAppendTo) != 0 && !security.HasPrivilege(p, entitySet, "write") {
 		return records.ErrForbidden
 	}
 	if rights&records.ShareDelete != 0 && !security.HasPrivilege(p, entitySet, "delete") {
+		return records.ErrForbidden
+	}
+	if rights&records.ShareAppend != 0 && !security.HasPrivilege(p, entitySet, "append") ||
+		rights&records.ShareAppendTo != 0 && !security.HasPrivilege(p, entitySet, "appendto") {
 		return records.ErrForbidden
 	}
 	if rights&records.ShareAssign != 0 {
@@ -112,7 +118,7 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	args := []any{c.Source.ID}
 	where := key + "=$1::uuid AND " + ownedReadPredicate(p, entitySet, route, &args)
 	where += " AND " + ownedRowPredicate(p, route, security.ScopeForShare(p, entitySet), &args)
-	if rights&(records.ShareWrite|records.ShareAssign) != 0 {
+	if rights&(records.ShareWrite|records.ShareAssign|records.ShareAppend|records.ShareAppendTo) != 0 {
 		where += " AND " + ownedWritePredicate(p, entitySet, route, &args)
 	}
 	if rights&records.ShareDelete != 0 {
@@ -120,6 +126,14 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	}
 	if rights&records.ShareAssign != 0 {
 		where += " AND " + ownedRowPredicate(p, route, security.ScopeForAssign(p, entitySet), &args)
+	}
+	// Directional delegation requires ordinary, non-shared scope. A
+	// relationship share is consumable only, never authority to re-share.
+	if rights&records.ShareAppend != 0 {
+		where += " AND " + ownedRowPredicate(p, route, security.ScopeForAppend(p, entitySet), &args)
+	}
+	if rights&records.ShareAppendTo != 0 {
+		where += " AND " + ownedRowPredicate(p, route, security.ScopeForAppendTo(p, entitySet), &args)
 	}
 	var actual string
 	err = tx.QueryRow(ctx, "SELECT "+key+"::text FROM ONLY "+relation+" AS "+customRecordSource+" WHERE "+where+" FOR UPDATE", args...).Scan(&actual)
@@ -172,7 +186,7 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	}
 	// Validate each requested recipient privilege before inserting any fact.
 	operations := []string{"read"}
-	if rights&(records.ShareWrite|records.ShareAssign) != 0 {
+	if rights&(records.ShareWrite|records.ShareAssign|records.ShareAppend|records.ShareAppendTo) != 0 {
 		operations = append(operations, "write")
 	}
 	if rights&records.ShareDelete != 0 {
@@ -180,6 +194,12 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 	}
 	if rights&records.ShareAssign != 0 {
 		operations = append(operations, "assign")
+	}
+	if rights&records.ShareAppend != 0 {
+		operations = append(operations, "append")
+	}
+	if rights&records.ShareAppendTo != 0 {
+		operations = append(operations, "appendto")
 	}
 	switch c.Recipient.EntitySet {
 	case "systemusers":
@@ -211,8 +231,8 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 		// rights before issuing the requested set. Any later failure rolls
 		// back this prune together with all earlier changeset operations.
 		var modified bool
-		err = tx.QueryRow(ctx, `SELECT ldv_internal.prune_owned_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean,$6::boolean,$7::boolean,$8::boolean,$9::boolean)`,
-			route.tableID, actual, generation, c.Recipient.ID, isTeam, rights&records.ShareRead != 0, rights&records.ShareWrite != 0, rights&records.ShareDelete != 0, rights&records.ShareAssign != 0).Scan(&modified)
+		err = tx.QueryRow(ctx, `SELECT ldv_internal.prune_owned_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean,$6::boolean,$7::boolean,$8::boolean,$9::boolean,$10::boolean,$11::boolean)`,
+			route.tableID, actual, generation, c.Recipient.ID, isTeam, rights&records.ShareRead != 0, rights&records.ShareWrite != 0, rights&records.ShareDelete != 0, rights&records.ShareAssign != 0, rights&records.ShareAppend != 0, rights&records.ShareAppendTo != 0).Scan(&modified)
 		if err != nil {
 			return err
 		}
@@ -258,6 +278,25 @@ func changeOwnedShare(ctx context.Context, tx pgx.Tx, p security.Principal, c re
 		var granted bool
 		err = tx.QueryRow(ctx, `SELECT ldv_internal.grant_owned_assign_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean)`, route.tableID, actual, generation, c.Recipient.ID, isTeam).Scan(&granted)
 		if err != nil {
+			return err
+		}
+		if !granted {
+			return records.ErrForbidden
+		}
+	}
+	// Static helper names: neither the recipient nor the payload provides SQL.
+	for _, directional := range []struct {
+		right records.ShareRights
+		query string
+	}{
+		{records.ShareAppend, `SELECT ldv_internal.grant_owned_append_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean)`},
+		{records.ShareAppendTo, `SELECT ldv_internal.grant_owned_appendto_share($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::boolean)`},
+	} {
+		if rights&directional.right == 0 {
+			continue
+		}
+		var granted bool
+		if err := tx.QueryRow(ctx, directional.query, route.tableID, actual, generation, c.Recipient.ID, isTeam).Scan(&granted); err != nil {
 			return err
 		}
 		if !granted {

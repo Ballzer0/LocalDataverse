@@ -32,7 +32,7 @@ func TestGrantAccessStrictPayload(t *testing.T) {
 		"wrong type":               strings.Replace(good, "Microsoft.Dynamics.CRM.sample_item", "https://example.org/sample_item", 1),
 		"wrong principal":          strings.Replace(good, "CRM.systemuser", "CRM.team", 1),
 		"wrong principal property": strings.Replace(good, "systemuserid", "teamid", 1),
-		"extra rights":             strings.Replace(good, "ReadAccess", "ReadAccess, AppendAccess", 1),
+		"extra rights":             strings.Replace(good, "ReadAccess", "ReadAccess, ShareAccess", 1),
 		"duplicate flags":          strings.Replace(good, "ReadAccess", "ReadAccess, ReadAccess", 1),
 		"empty flag":               strings.Replace(good, "ReadAccess", "ReadAccess,", 1),
 		"numeric mask":             strings.Replace(good, `"ReadAccess"`, "1", 1),
@@ -255,7 +255,7 @@ func TestRevokeAccessStrictPayload(t *testing.T) {
 }
 
 func TestShareRights(t *testing.T) {
-	for mask, want := range map[string]records.ShareRights{"ReadAccess": records.ShareRead, "WriteAccess": records.ShareWrite, "ReadAccess, WriteAccess": records.ShareRead | records.ShareWrite, "WriteAccess,ReadAccess": records.ShareRead | records.ShareWrite, "DeleteAccess": records.ShareDelete, "DeleteAccess, ReadAccess, WriteAccess": records.ShareDelete | records.ShareRead | records.ShareWrite, "AssignAccess": records.ShareAssign, "AssignAccess, DeleteAccess, ReadAccess, WriteAccess": records.ShareAssign | records.ShareDelete | records.ShareRead | records.ShareWrite} {
+	for mask, want := range map[string]records.ShareRights{"ReadAccess": records.ShareRead, "WriteAccess": records.ShareWrite, "ReadAccess, WriteAccess": records.ShareRead | records.ShareWrite, "WriteAccess,ReadAccess": records.ShareRead | records.ShareWrite, "DeleteAccess": records.ShareDelete, "DeleteAccess, ReadAccess, WriteAccess": records.ShareDelete | records.ShareRead | records.ShareWrite, "AppendAccess": records.ShareAppend, "AppendToAccess,AppendAccess,ReadAccess": records.ShareAppendTo | records.ShareAppend | records.ShareRead, "ReadAccess,WriteAccess,AppendAccess,AppendToAccess,DeleteAccess,AssignAccess": records.ShareRead | records.ShareWrite | records.ShareAppend | records.ShareAppendTo | records.ShareDelete | records.ShareAssign, "AssignAccess": records.ShareAssign, "AssignAccess, DeleteAccess, ReadAccess, WriteAccess": records.ShareAssign | records.ShareDelete | records.ShareRead | records.ShareWrite} {
 		r := httptest.NewRequest("POST", base+grantAccessAction, strings.NewReader(strings.Replace(grantBody("sample_item", "sample_id", rowID, readerID), "ReadAccess", mask, 1)))
 		r.Header.Set("Content-Type", "application/json")
 		m, ok := decodeShareAction(httptest.NewRecorder(), r, grantAccessAction)
@@ -267,7 +267,7 @@ func TestShareRights(t *testing.T) {
 
 func TestModifyAccessPayload(t *testing.T) {
 	good := grantBody("sample_item", "sample_id", rowID, readerID)
-	for mask, want := range map[string]records.ShareRights{"ReadAccess": records.ShareRead, "WriteAccess": records.ShareWrite, "ReadAccess, WriteAccess": records.ShareRead | records.ShareWrite, "None": 0, "DeleteAccess": records.ShareDelete, "AppendAccess": 0, "AssignAccess": records.ShareAssign, "AssignAccess,AssignAccess": 0, "DeleteAccess,DeleteAccess": 0, "ReadAccess, ReadAccess": 0} {
+	for mask, want := range map[string]records.ShareRights{"ReadAccess": records.ShareRead, "WriteAccess": records.ShareWrite, "ReadAccess, WriteAccess": records.ShareRead | records.ShareWrite, "None": 0, "DeleteAccess": records.ShareDelete, "AppendAccess": records.ShareAppend, "AppendToAccess": records.ShareAppendTo, "AppendAccess,AppendAccess": 0, "ShareAccess": 0, "AssignAccess": records.ShareAssign, "AssignAccess,AssignAccess": 0, "DeleteAccess,DeleteAccess": 0, "ReadAccess, ReadAccess": 0} {
 		r := httptest.NewRequest("POST", base+modifyAccessAction, strings.NewReader(strings.Replace(good, "ReadAccess", mask, 1)))
 		r.Header.Set("Content-Type", "application/json")
 		m, ok := decodeShareAction(httptest.NewRecorder(), r, modifyAccessAction)
