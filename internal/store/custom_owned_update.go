@@ -41,7 +41,7 @@ func ownedScalarInputValidSQL(relation string) string {
 // GUID update-only operations need Write, not Read. Alternate addresses
 // additionally require independent key-field and row Read. Both use one
 // mutation predicate; no unscoped identity probe occurs before the update.
-func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string, scalarOnly bool) (string, error) {
+func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string, scalarOnly bool, columns *writeColumnFacts) (string, error) {
 	if route.assignUser || route.assignTeam {
 		if assignee, present := changes.References["ownerid"]; present {
 			return assignOwnedRecord(ctx, tx, p, route, entitySet, id, alternate, changes, assignee, version)
@@ -88,7 +88,7 @@ func updateOwnedScalarRecord(ctx context.Context, tx pgx.Tx, p security.Principa
 		return "", records.ErrInvalidUpdate
 	}
 	// Other null inputs remain ordinary scalar fields.
-	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields)
+	fields, err := customWriteFieldsWithColumns(ctx, tx, p, route, entitySet, "write", changes.Fields, columns)
 	if err != nil {
 		return "", err
 	}

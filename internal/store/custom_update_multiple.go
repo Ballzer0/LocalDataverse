@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/Ballzer0/LocalDataverse/internal/records"
@@ -70,11 +71,25 @@ func updateMultipleInTx(ctx context.Context, tx pgx.Tx, p security.Principal, bu
 		}
 		patches = append(patches, scalarPatch{id: id, fields: fields})
 	}
+	// Load the union of retained fields once per attempt. Ignore fields
+	// on discarded duplicates exactly as before. Neither permissions
+	// nor scalar values are cached; the same per-target validator and row
+	// mutation path run under the same repeatable-read snapshot.
+	requested := map[string]bool{}
+	for _, patch := range patches {
+		for field := range patch.fields {
+			requested[field] = true
+		}
+	}
+	columns, err := loadCustomWriteColumns(ctx, tx, route, "write", slices.Sorted(maps.Keys(requested)))
+	if err != nil {
+		return err
+	}
 	// Execute in request order. Each update uses the ordinary scoped row
 	// and field policy; any failure aborts the entire enclosing transaction
 	// including its successful prefix. Never expose an item-level result.
 	for _, patch := range patches {
-		if _, err := updateCustomRecordOnRoute(ctx, tx, p, route, bulk.EntitySet, patch.id, nil, records.RecordUpdate{Fields: patch.fields}, nil, true); err != nil {
+		if _, err := updateCustomRecordOnRoute(ctx, tx, p, route, bulk.EntitySet, patch.id, nil, records.RecordUpdate{Fields: patch.fields}, nil, true, columns); err != nil {
 			return err
 		}
 	}

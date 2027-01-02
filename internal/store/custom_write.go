@@ -74,18 +74,21 @@ func updateCustomRecordInTx(ctx context.Context, tx pgx.Tx, p security.Principal
 	if err := validateCustomPrimary(ctx, tx, route); err != nil {
 		return "", err
 	}
-	return updateCustomRecordOnRoute(ctx, tx, p, route, entitySet, id, alternate, changes, version, false)
+	return updateCustomRecordOnRoute(ctx, tx, p, route, entitySet, id, alternate, changes, version, false, nil)
 }
 
 // The single-record and bulk paths use the same authorized native update.
 // Bulk supplies a route validated once in this transaction and restricts
 // inputs to scalar fields; it cannot turn a null into a relationship clear.
-func updateCustomRecordOnRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string, scalarOnly bool) (string, error) {
+func updateCustomRecordOnRoute(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, id string, alternate records.AlternateKey, changes records.RecordUpdate, version *string, scalarOnly bool, columns *writeColumnFacts) (string, error) {
+	if columns != nil && !scalarOnly {
+		return "", records.ErrInvalidUpdate
+	}
 	if scalarOnly && (len(changes.References) != 0 || len(changes.Fields) == 0 || !validCustomGUID(id) || alternate != nil) {
 		return "", records.ErrInvalidUpdate
 	}
 	if route.ownedRead {
-		return updateOwnedScalarRecord(ctx, tx, p, route, entitySet, id, alternate, changes, version, scalarOnly)
+		return updateOwnedScalarRecord(ctx, tx, p, route, entitySet, id, alternate, changes, version, scalarOnly, columns)
 	}
 	var err error
 	if changes.StructuralOnly {
@@ -100,7 +103,7 @@ func updateCustomRecordOnRoute(ctx context.Context, tx pgx.Tx, p security.Princi
 			return "", err
 		}
 	}
-	fields, err := customWriteFields(ctx, tx, p, route, entitySet, "write", changes.Fields)
+	fields, err := customWriteFieldsWithColumns(ctx, tx, p, route, entitySet, "write", changes.Fields, columns)
 	if err != nil {
 		return "", err
 	}
@@ -252,23 +255,33 @@ func (f customWriteField) parameter() any {
 
 // Both write paths allow only explicitly enabled catalog fields and enforce
 // the matching field privilege before assembling SQL from catalog identifiers.
-func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, changes map[string]records.Scalar) ([]customWriteField, error) {
+// Writable-column facts are loaded from the migration catalog and physical
+// relation in the current transaction. Never cache these across attempts,
+// requests, operations, or principals.
+type writableColumn struct {
+	customColumn
+	maxLength                       *int
+	minValue, maxValue              *int32
+	bigMin, bigMax                  *int64
+	decimalMin, decimalMax          *string
+	decimalPrecision, physicalScale *int32
+	doubleMin, doubleMax            *float64
+	doublePrecision                 *int32
+	physicalTypeMatches             bool
+	temporalMin, temporalMax        *time.Time
+	temporalPrecision               *int32
+	choiceID                        *string
+}
 
-	type writableColumn struct {
-		customColumn
-		maxLength                       *int
-		minValue, maxValue              *int32
-		bigMin, bigMax                  *int64
-		decimalMin, decimalMax          *string
-		decimalPrecision, physicalScale *int32
-		doubleMin, doubleMax            *float64
-		doublePrecision                 *int32
-		physicalTypeMatches             bool
-		temporalMin, temporalMax        *time.Time
-		temporalPrecision               *int32
-		choiceID                        *string
-	}
-	fields := slices.Sorted(maps.Keys(changes))
+// Bind the facts to the exact validated route and operation. The only
+// retained instance belongs to the stack of one UpdateMultiple attempt.
+type writeColumnFacts struct {
+	route     customRoute
+	operation string
+	columns   map[string]writableColumn
+}
+
+func loadCustomWriteColumns(ctx context.Context, tx pgx.Tx, route customRoute, op string, fields []string) (*writeColumnFacts, error) {
 	rows, err := tx.Query(ctx, `SELECT a.logical_name,CASE WHEN a.allow_multiselect_read THEN 'MultiSelect' WHEN a.attribute_type='DateTime' THEN COALESCE(a.datetime_behavior,'DateTime') ELSE a.attribute_type END,a.is_secured,a.is_primary_id,a.string_max_length,a.integer_min_value,a.integer_max_value,a.bigint_min_value,a.bigint_max_value,a.decimal_min_value::text,a.decimal_max_value::text,a.decimal_precision,a.double_min_value,a.double_max_value,a.double_precision,
 		CASE WHEN a.attribute_type='Decimal' THEN (
 			SELECT c.numeric_scale FROM information_schema.columns c JOIN catalog_record_routes r ON r.table_id=a.table_id
@@ -296,9 +309,32 @@ func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, rou
 	for _, c := range columns {
 		byName[c.name] = c
 	}
+	return &writeColumnFacts{route: route, operation: op, columns: byName}, nil
+}
+
+func customWriteFields(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, changes map[string]records.Scalar) ([]customWriteField, error) {
+	return customWriteFieldsWithColumns(ctx, tx, p, route, entitySet, op, changes, nil)
+}
+
+// Both singleton and bulk use the same field authorization and value
+// validation. The optional facts are from this exact route, operation and
+// transaction, never pre-authorized values. Each target still checks its
+// own fields, types, option membership and native write policy.
+func customWriteFieldsWithColumns(ctx context.Context, tx pgx.Tx, p security.Principal, route customRoute, entitySet, op string, changes map[string]records.Scalar, facts *writeColumnFacts) ([]customWriteField, error) {
+	fields := slices.Sorted(maps.Keys(changes))
+	if facts == nil {
+		var err error
+		facts, err = loadCustomWriteColumns(ctx, tx, route, op, fields)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if facts.route != route || facts.operation != op {
+		return nil, records.ErrInvalidUpdate
+	}
 	out := make([]customWriteField, 0, len(changes))
 	for _, field := range fields {
-		c, ok := byName[field]
+		c, ok := facts.columns[field]
 		if !ok || c.primary || c.name == route.primary || !supportedCustomColumn(c.customColumn) {
 			return nil, records.ErrInvalidUpdate
 		}

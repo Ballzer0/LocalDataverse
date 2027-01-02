@@ -1107,3 +1107,36 @@ The local standard custom-table implementation accepts a named primary GUID or a
 The 4 MiB action envelope, 512 properties per target and aggregate 1,000 target work-unit budget apply to standalone, independent multipart and atomic changesets. Lookup alternate keys, relationship bindings, absolute URI or Content-ID addresses, conditional versions, empty changes, fixed Accounts, elastic semantics and large-scale throughput are not supported in this slice. Actual Dataverse conflict/error code and transaction parity remain differential-test requirements.
 
 Authenticated HTTP regressions cover missing either opt-in or grant, correct CSDL and absent SDK UpsertMultiple filter, mixed GUID/alternate inserts and updates, existing/missing duplicate addresses, cross-address reassignment and indirect trigger rejection, malformed or cross-set addresses, field denials with unchanged row versions, independent multipart success/failure, atomic changeset rollback and commit, and 100 distinct alternate-key creates replayed as updates. Tracked owned tests verify a denied hidden target rolls back earlier update and create, and successful creation uses the authenticated caller. The restricted PostgreSQL login independently verifies duplicate missing-alias rollback and competing bulk upsert requests converging on one caller-owned lifecycle identity. Full race suite, vet, static build, and populated v86→87 upgrade/no-op preservation passed on PostgreSQL 17.12 outside Docker; schema remains 87.
+
+### Reproducible 100,000-row UpdateMultiple workload (schema 87)
+
+Run the opt-in `TestPostgresBulkScale100k` against a **new, empty, disposable** database named `ldv_bulk_*`. Never use the regular local development database, private application data, or a production connection. The test creates a synthetic organization-owned table with an immediate UUID primary, two writable scalar properties, an independently secured text field and native opaque version trigger. It seeds exactly 100,000 distinct rows, authenticates the HTTP requests with the existing synthetic identity verifier and real group-to-role resolution, and runs the API with a fresh restricted PostgreSQL login (not the database owner). The temporary login is cleaned up; the synthetic database remains for inspection and must be discarded before repeating.
+
+Example using the disposable Compose test service (not the normal application DB):
+
+```sh
+docker compose --profile test up -d --wait test-db
+docker compose --profile test exec -T test-db createdb -U localtest ldv_bulk_baseline
+docker compose --profile test run --build --rm \
+  -e LOCALDATAVERSE_BULK_SCALE_DSN=postgres://localtest:localtest-only@test-db:5432/ldv_bulk_baseline?sslmode=disable \
+  test go test -count=1 -v -run '^TestPostgresBulkScale100k$' -timeout 20m ./internal/api
+```
+
+The test exercises a late field denial and missing record in 1,000-target actions before the timing run, independently checking the full physical table and unchanged original versions after each rollback. It then sends 100 sequential standalone HTTP requests of 1,000 distinct GUID targets each. The timed section includes payload construction, authenticated HTTP dispatch, authorization, native updates and commits, not fixture seeding, negative controls or final database verification. It verifies every persisted value against its deterministic identity, exactly 100,000 rows, all version changes and no alteration of the protected field. Revoking Write denies the next request; values and version digest remain unchanged. This is not one 100,000-member transaction: the individual 1,000-target actions commit independently.
+
+**Local measurement, 2027-01-02**, PostgreSQL 17.12, Go 1.24.13, one local client and server, no race instrumentation, no Docker/Podman engine available. Compared the previous main commit `0ff2bba` against the change in this section, using fresh disposable databases and the same 100,000-record workload:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Timed 100,000 updates | 33.615 s | 9.515 s |
+| Committed records/s | 2,975 | 10,510 |
+| Median 1,000-target action | 332 ms | 93 ms |
+| p95 action | 396 ms | 120 ms |
+| Slowest action | 449 ms | 161 ms |
+| Writable-column catalog queries (including late-denial controls) | 102,000 | 102 |
+
+The optimized path also completed a preceding run in 8.787 s; the table reports the final reviewed implementation, about 3.5× faster than the baseline. This is a local comparison, not a statistically controlled load test. The profile from PostgreSQL's optional `pg_stat_statements` showed per-target writable-column metadata lookups and native UPDATEs dominating the measured SQL activity. The optimization loads the union of retained target properties once per UpdateMultiple transaction attempt, bound to the validated route and operation, excluding ignored duplicate targets. It copies no authorization verdicts, scalar values, row or relationship facts; every target still uses the ordinary field authorization, typed validation (including per-value choices and numeric bounds), row policy, version handling and transaction semantics. No global or cross-request metadata cache, set-based row update or new SQL privilege is introduced. PostgreSQL still executes every individual row update; further optimization and other bulk/table shapes need separate measurements.
+
+For optional profiling, start a disposable PostgreSQL server with `shared_preload_libraries=pg_stat_statements`, then as the operator create the extension in the synthetic database after the test. Inspect only the benchmark's native UPDATE and writable-column SELECT prefixes, not arbitrary statement text (which can include credential-setting DDL). The core test needs no extension. These single-environment measurements do not establish production capacity, private 100-table schema compatibility, hosted Dataverse speed, or live differential parity. The Compose invocation is provided for reproducibility; it was not executed in this environment.
+
+Regression checks also deny route/operation mismatches for prefetched column facts, recheck changed catalog opt-ins between actions, and roll back earlier valid updates when a later target exceeds numeric bounds. Existing tests continue to cover ignored duplicates, late secured-field denial, ordinary and owned scoped updates, share-revocation fencing, and multipart rollback. Full Go race suite, vet, static build and populated v86→87/no-op preservation passed on PostgreSQL 17.12 outside Docker. Schema remains 87.

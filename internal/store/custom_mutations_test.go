@@ -116,3 +116,20 @@ func TestPriorCreateSourceValidationAndRetryIsolation(t *testing.T) {
 		}
 	}
 }
+
+// A prefetched column set cannot cross a route or operation boundary,
+// even if the caller would otherwise have permission on both routes.
+func TestWriteColumnFactsDoNotCrossRoutesOrOperations(t *testing.T) {
+	facts := &writeColumnFacts{route: customRoute{tableID: "a", relation: "r", primary: "id"}, operation: "write", columns: map[string]writableColumn{}}
+	for _, tc := range []struct {
+		route customRoute
+		op    string
+	}{
+		{customRoute{tableID: "b", relation: "r", primary: "id"}, "write"},
+		{facts.route, "create"},
+	} {
+		if fields, err := customWriteFieldsWithColumns(context.Background(), nil, security.Principal{Admin: true}, tc.route, "fixtures", tc.op, nil, facts); fields != nil || !errors.Is(err, records.ErrInvalidUpdate) {
+			t.Fatalf("facts escaped binding: %v %v", fields, err)
+		}
+	}
+}

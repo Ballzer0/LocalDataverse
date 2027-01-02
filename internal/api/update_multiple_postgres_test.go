@@ -125,6 +125,18 @@ func testUpdateMultipleHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	check(one, 11)
 	check(two, 21)
 	first, second := read(one), read(two)
+	// Catalog facts may be reused within an action, but never across
+	// requests; bounds and every target's value are still checked.
+	exec(`UPDATE catalog_attributes SET allow_custom_update=false WHERE table_id=$1 AND logical_name='title'`, table)
+	post("reader", 400, target(one, `"quantity":12`), target(two, `"title":"denied-catalog"`))
+	exec(`UPDATE catalog_attributes SET allow_custom_update=true WHERE table_id=$1 AND logical_name='title'`, table)
+	exec(`UPDATE catalog_attributes SET integer_min_value=0,integer_max_value=100 WHERE table_id=$1 AND logical_name='quantity'`, table)
+	post("reader", 400, target(one, `"quantity":12`), target(two, `"quantity":101`))
+	exec(`UPDATE catalog_attributes SET integer_min_value=NULL,integer_max_value=NULL WHERE table_id=$1 AND logical_name='quantity'`, table)
+	if !same(first, read(one)) || !same(second, read(two)) {
+		t.Fatal("cached catalog facts bypassed current flags or target bounds")
+	}
+
 	post("reader", 403, target(one, `"quantity":12`), target(two, `"note":"denied"`))
 	post("reader", 404, target(one, `"quantity":12`), target(absent, `"quantity":99`))
 	post("reader", 400, target(one, `"quantity":12`), target(two, `"quantity":"invalid"`))
