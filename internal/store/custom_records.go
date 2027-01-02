@@ -671,6 +671,36 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	out, err := nativeReadSets(ctx, tx, "")
+	if err != nil {
+		return nil, err
+	}
+	if len(out) != 0 {
+		if err := addLookupBindings(ctx, tx, out); err != nil {
+			return nil, err
+		}
+	}
+	out, err = appendDirectoryReadSets(ctx, tx, out)
+	if err != nil {
+		return nil, err
+	}
+	if err := addOwnershipNavigationBindings(ctx, tx, out); err != nil {
+		return nil, err
+	}
+	out, err = appendSDKDiscoveryReadSets(ctx, tx, out)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Native record shape and current write capability share the same
+// migration catalog and physical eligibility checks as CSDL. The SDK
+// message-filter projection consumes this without a separate policy model.
+func nativeReadSets(ctx context.Context, tx pgx.Tx, logicalFilter string) ([]records.ReadSet, error) {
 	rows, err := tx.Query(ctx, recordEffectCTEs+`, read_routes AS MATERIALIZED (
 		SELECT r.*,(r.allow_delete AND `+safeRecordEffectRootSQL("'record_data'", "r.relation_name", true)+`) OR
 		(r.allow_owned_delete AND `+ownedDeleteConfigurationSQL("r.relation_name")+`) AS readable_delete,
@@ -678,16 +708,16 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		(r.allow_owned_update AND `+ownedUpdateConfigurationSQL("r.relation_name")+`)) AS readable_update,
 		(r.allow_create OR (r.allow_owned_create AND `+ownedCreateConfigurationSQL("r.relation_name")+`)) AS readable_create
 		FROM catalog_record_routes r JOIN catalog_tables t ON t.id=r.table_id
-		WHERE NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read AND ((t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
+		WHERE ($1='' OR t.logical_name=$1) AND NOT t.allow_team_directory_read AND NOT t.allow_user_directory_read AND NOT t.allow_bu_directory_read AND ((t.ownership='OrganizationOwned' AND NOT r.allow_owned_read AND `+nativeRecordTableSQL("r.relation_name", "t.primary_id")+`)
 			OR (t.ownership='UserOwned' AND r.allow_owned_read AND `+ownedReadConfigurationSQL("r.relation_name", "t.primary_id")+`))
 	)
-	SELECT t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.readable_create,(r.allow_update_multiple AND r.readable_update),
+	SELECT t.id::text,t.entity_set_name,t.logical_name,t.primary_id,r.readable_delete,r.readable_update,r.readable_create,(r.allow_update_multiple AND r.readable_update),
 		COALESCE(a.logical_name,''),COALESCE(CASE WHEN a.allow_ownership_property_read AND `+ownershipPropertyValidSQL+` THEN 'OwnershipValue' WHEN a.allow_multiselect_read AND `+multiSelectReadValidSQL+` THEN 'MultiSelect' WHEN a.allow_lookup_property_read AND `+lookupPropertyValidSQL+` THEN 'LookupValue' WHEN a.attribute_type='DateTime' THEN a.datetime_behavior ELSE a.attribute_type END,''),COALESCE(a.is_secured,false),COALESCE(a.is_primary_id,false),
         COALESCE(((r.readable_create AND a.allow_custom_create) OR (r.readable_update AND a.allow_custom_update))
 			AND (NOT r.allow_owned_read OR `+ownedScalarInputValidSQL("r.relation_name")+`),false)
 		FROM read_routes r JOIN catalog_tables t ON t.id=r.table_id
 		LEFT JOIN catalog_attributes a ON a.table_id=t.id
-		ORDER BY t.entity_set_name COLLATE "C",a.logical_name COLLATE "C"`)
+		ORDER BY t.entity_set_name COLLATE "C",a.logical_name COLLATE "C"`, logicalFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -701,16 +731,16 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 		}
 	}
 	for rows.Next() {
-		var set, logical, key string
+		var metadataID, set, logical, key string
 		var deletable, updatable, insertable, updateMultiple bool
 		var column customColumn
 		var writable bool
-		if err := rows.Scan(&set, &logical, &key, &deletable, &updatable, &insertable, &updateMultiple, &column.name, &column.kind, &column.secured, &column.primary, &writable); err != nil {
+		if err := rows.Scan(&metadataID, &set, &logical, &key, &deletable, &updatable, &insertable, &updateMultiple, &column.name, &column.kind, &column.secured, &column.primary, &writable); err != nil {
 			return nil, err
 		}
 		if current.EntitySet != set {
 			flush()
-			current = records.ReadSet{EntitySet: set, LogicalName: logical, PrimaryKey: key, Deletable: deletable, Updatable: updatable, Insertable: insertable, UpdateMultiple: updateMultiple}
+			current = records.ReadSet{MetadataID: metadataID, EntitySet: set, LogicalName: logical, PrimaryKey: key, Deletable: deletable, Updatable: updatable, Insertable: insertable, UpdateMultiple: updateMultiple}
 			validKey = false
 		}
 		if supportedCustomColumn(column) {
@@ -725,20 +755,5 @@ func (s *Store) CustomReadSets(ctx context.Context) ([]records.ReadSet, error) {
 	}
 	flush()
 	rows.Close()
-	if len(out) != 0 {
-		if err := addLookupBindings(ctx, tx, out); err != nil {
-			return nil, err
-		}
-	}
-	out, err = appendDirectoryReadSets(ctx, tx, out)
-	if err != nil {
-		return nil, err
-	}
-	if err := addOwnershipNavigationBindings(ctx, tx, out); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
 	return out, nil
 }

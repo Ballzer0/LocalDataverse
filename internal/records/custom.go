@@ -139,6 +139,7 @@ type ReadModel interface {
 
 type ReadSet struct {
 	EntitySet, LogicalName, PrimaryKey string
+	MetadataID                         string // stable catalog identity; used by derived capability discovery
 	InheritedPrincipalKey              bool
 	IdentityDirectory                  bool
 	Properties                         []ReadProperty

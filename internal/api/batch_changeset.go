@@ -98,6 +98,9 @@ func parseBatchMutation(outer *http.Request, raw []byte, id string, created map[
 	}
 	path := strings.TrimPrefix(req.URL.Path, base)
 	check := &batchResponseWriter{header: make(http.Header), body: boundedBatchBuffer{limit: batchPartResponseLimit}}
+	if isSDKDiscoveryPath(path) {
+		return changesetOperation{}, errBatchUnsupported
+	}
 	if set, ok := updateMultiplePath(path); ok {
 		if req.Method != http.MethodPost {
 			return changesetOperation{}, errBatchUnsupported

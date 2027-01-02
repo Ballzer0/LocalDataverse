@@ -31,6 +31,27 @@ func testOwnedBulkRuntime(t *testing.T, ctx context.Context, operator, runtime *
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The exact same restricted PostgreSQL role reads the derived SDK
+	// directory only with independent organization privileges. Shape
+	// discovery never supplies the missing record-level Write grant.
+	discover := records.SDKDiscoveryQuery{EntitySet: "sdkmessagefilters", LogicalName: "runtime_lifecycle_row", MessageName: "UpdateMultiple", Top: -1}
+	if _, _, err = runtime.SDKDiscovery(ctx, actor, discover); !errors.Is(err, records.ErrForbidden) {
+		t.Fatalf("SDK discovery without both roles %v", err)
+	}
+	exec(`INSERT INTO role_grants VALUES($1,'sdkmessagefilters','read','global'),($1,'sdkmessages','read','global')`, role)
+	defer exec(`DELETE FROM role_grants WHERE role_id=$1 AND entity IN ('sdkmessages','sdkmessagefilters')`, role)
+	actor, err = runtime.Principal(ctx, actor.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, total, err := runtime.SDKDiscovery(ctx, actor, discover)
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].LogicalName != "runtime_lifecycle_row" || !validCustomGUID(rows[0].ID) {
+		t.Fatalf("restricted SDK discovery %+v %d %v", rows, total, err)
+	}
+	if _, err = runtime.pool.Exec(ctx, `UPDATE catalog_tables SET primary_id='bad' WHERE entity_set_name='sdkmessages'`); err == nil {
+		t.Fatal("restricted runtime changed SDK catalog")
+	}
+
 	target := func(id string, n int32) records.BulkUpdateTarget {
 		return records.BulkUpdateTarget{LogicalName: "runtime_lifecycle_row", Fields: map[string]records.Scalar{"id": records.TextValue(id), "rank_code": records.IntegerValue(n)}}
 	}

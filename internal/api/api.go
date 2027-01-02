@@ -119,6 +119,15 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, base)
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Unmodified-Since", "If-Modified-Since"} {
 		if len(r.Header.Values(k)) > 0 {
+			// SDK capability rows are derived, not versioned stored records.
+			// Do not inherit the generic keyed record ETag exemptions.
+			if isSDKDiscoveryPath(path) {
+				if r.Method == http.MethodGet && k == "If-None-Match" && nullCondition(r) && len(r.Header.Values("If-Match")) == 0 {
+					continue
+				}
+				problem(w, 501, "Conditional SDK discovery is not implemented.")
+				return
+			}
 			if ((isShareAction(path) || isUpdateMultiple(path)) && isShareActionCondition(r, k)) || ((isShareInspection(path) || isPrincipalInspection(path)) && isShareInspectionCondition(r, k)) || isCustomWriteCondition(r, path, k) || isCustomReadCondition(r, path, k) || isReferenceCondition(r, path, k) {
 				continue
 			}
@@ -184,6 +193,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isShareInspection(path) {
 		s.serveShareInspection(w, r, p, path)
+		return
+	}
+	if isSDKDiscoveryPath(path) {
+		s.serveSDKDiscovery(w, r, p, path)
 		return
 	}
 	if set, ok := updateMultiplePath(path); ok {
