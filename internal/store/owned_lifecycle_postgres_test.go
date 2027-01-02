@@ -588,6 +588,44 @@ func testOwnedLifecycleRuntime(t *testing.T, ctx context.Context, operator, runt
 	exec(`INSERT INTO catalog_entity_keys(id,table_id,logical_name,schema_name,slot) VALUES($1,$2,'lifecycle_composite','LifecycleComposite',2)`, compositeCreateKeyID, lifecycleTableID)
 	exec(`INSERT INTO catalog_entity_key_attributes(key_id,table_id,attribute_id,position) SELECT $1,$2,id,CASE WHEN logical_name='title' THEN 1 ELSE 2 END FROM catalog_attributes WHERE table_id=$2 AND logical_name IN ('title','note')`, compositeCreateKeyID, lifecycleTableID)
 	exec(`UPDATE catalog_attributes SET allow_custom_create=true WHERE table_id=$1 AND logical_name='note'`, lifecycleTableID)
+	// Restricted upsert action retries the whole group and converges for
+	// two independently authenticated callers addressing the same row.
+	exec(`UPDATE catalog_record_routes SET allow_create_multiple=true,allow_update_multiple=true WHERE table_id=$1`, lifecycleTableID)
+	bulkUpsert := records.RecordUpsertMultiple{EntitySet: lifecycleSet, Targets: []records.BulkScalarTarget{
+		{LogicalName: "runtime_lifecycle_row", Alternate: records.AlternateKey{"title": records.TextValue("bulk-upsert-race")}, Fields: map[string]records.Scalar{"note": records.TextValue("first")}},
+	}}
+	duplicate := bulkUpsert
+	duplicate.Targets = append(append([]records.BulkScalarTarget(nil), bulkUpsert.Targets...), bulkUpsert.Targets[0])
+	if results, _, err := runtime.ApplyCustomMutations(ctx, p, []records.CustomMutation{{UpsertMultiple: &duplicate}}); results != nil || !errors.Is(err, records.ErrInvalidUpdate) {
+		t.Fatalf("duplicate alias result %v %v", results, err)
+	}
+	assertCount(0, 0)
+	startBulk := make(chan struct{})
+	doneBulk := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-startBulk
+			_, _, err := runtime.ApplyCustomMutations(ctx, p, []records.CustomMutation{{UpsertMultiple: &bulkUpsert}})
+			doneBulk <- err
+		}()
+	}
+	close(startBulk)
+	for i := 0; i < 2; i++ {
+		if err := <-doneBulk; err != nil {
+			t.Fatalf("restricted bulk contender %v", err)
+		}
+	}
+	assertCount(0, 1)
+	var bulkID, bulkOwner string
+	if err = operator.pool.QueryRow(ctx, `SELECT id::text,_ldv_owner_id::text FROM record_data.runtime_lifecycle_rows WHERE title='bulk-upsert-race'`).Scan(&bulkID, &bulkOwner); err != nil || bulkOwner != lifecycleReaderID {
+		t.Fatalf("bulk contender identity %s %v", bulkOwner, err)
+	}
+	if err = runtime.DeleteCustomRecord(ctx, admin, lifecycleSet, bulkID, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(0, 0)
+	exec(`UPDATE catalog_record_routes SET allow_create_multiple=false,allow_update_multiple=false WHERE table_id=$1`, lifecycleTableID)
+
 	for _, address := range []records.AlternateKey{
 		{"title": records.TextValue("conditional-race")},
 		{"title": records.TextValue("composite-race"), "note": records.TextValue("key-note")},

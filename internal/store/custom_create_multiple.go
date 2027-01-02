@@ -34,7 +34,7 @@ func createMultipleInTx(ctx context.Context, tx pgx.Tx, p security.Principal, bu
 		return nil, err
 	}
 	for _, target := range bulk.Targets {
-		if target.LogicalName != logical || len(target.Fields) == 0 || len(target.Fields) > records.MaxBulkFields {
+		if target.Alternate != nil || target.LogicalName != logical || len(target.Fields) == 0 || len(target.Fields) > records.MaxBulkFields {
 			return nil, records.ErrInvalidUpdate
 		}
 		if value, ok := target.Fields[route.primary]; ok {

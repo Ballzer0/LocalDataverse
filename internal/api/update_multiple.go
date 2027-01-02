@@ -53,6 +53,10 @@ func decodeUpdateMultiple(w http.ResponseWriter, r *http.Request, set string) (r
 }
 
 func decodeBulkTargets(w http.ResponseWriter, r *http.Request, set string) ([]records.BulkScalarTarget, bool) {
+	return decodeBulkTargetsMode(w, r, set, false)
+}
+
+func decodeBulkTargetsMode(w http.ResponseWriter, r *http.Request, set string, allowAlternate bool) ([]records.BulkScalarTarget, bool) {
 	var bad []records.BulkScalarTarget
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values("Prefer")) != 0 || !customProperty.MatchString(set) {
 		return bad, false
@@ -94,6 +98,21 @@ func decodeBulkTargets(w http.ResponseWriter, r *http.Request, set string) ([]re
 					return bad, false
 				}
 				target.LogicalName = logical
+				continue
+			}
+			if name == "@odata.id" && allowAlternate {
+				if target.Alternate != nil {
+					return bad, false
+				}
+				value, ok := raw.(string)
+				if !ok {
+					return bad, false
+				}
+				key, ok := parseBulkAlternate(set, value)
+				if !ok {
+					return bad, false
+				}
+				target.Alternate = key
 				continue
 			}
 			if !customProperty.MatchString(name) || len(target.Fields) >= records.MaxBulkFields {

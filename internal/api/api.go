@@ -128,7 +128,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				problem(w, 501, "Conditional SDK discovery is not implemented.")
 				return
 			}
-			if ((isShareAction(path) || isUpdateMultiple(path) || isCreateMultiple(path)) && isShareActionCondition(r, k)) || ((isShareInspection(path) || isPrincipalInspection(path)) && isShareInspectionCondition(r, k)) || isCustomWriteCondition(r, path, k) || isCustomReadCondition(r, path, k) || isReferenceCondition(r, path, k) {
+			if ((isShareAction(path) || isUpdateMultiple(path) || isCreateMultiple(path) || isUpsertMultiple(path)) && isShareActionCondition(r, k)) || ((isShareInspection(path) || isPrincipalInspection(path)) && isShareInspectionCondition(r, k)) || isCustomWriteCondition(r, path, k) || isCustomReadCondition(r, path, k) || isReferenceCondition(r, path, k) {
 				continue
 			}
 			problem(w, 501, "Conditional requests are not implemented.")
@@ -197,6 +197,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isSDKDiscoveryPath(path) {
 		s.serveSDKDiscovery(w, r, p, path)
+		return
+	}
+	if set, ok := upsertMultiplePath(path); ok {
+		s.serveUpsertMultiple(w, r, p, set)
 		return
 	}
 	if set, ok := createMultiplePath(path); ok {

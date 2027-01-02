@@ -70,6 +70,7 @@ func testOwnedScalarUpsert(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	}
 	patch(72, "admin", `{"title":"upsert-hidden"}`, 204, nil)
 	hiddenGen := check(72, "upsert-hidden", adminID, 7)
+	testOwnedBulkUpsert(t, ctx, db, request, base, f)
 	request("GET", key(72), "reader", "", 404, nil)
 	patch(72, "reader", `{"title":"upsert-overwrite"}`, 404, nil)
 	if check(72, "upsert-hidden", adminID, 7) != hiddenGen {

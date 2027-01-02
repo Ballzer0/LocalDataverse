@@ -46,7 +46,7 @@ func updateMultipleInTx(ctx context.Context, tx pgx.Tx, p security.Principal, bu
 	seen := make(map[string]bool, len(bulk.Targets))
 	patches := make([]scalarPatch, 0, len(bulk.Targets))
 	for _, target := range bulk.Targets {
-		if target.LogicalName != logical || len(target.Fields) == 0 || len(target.Fields) > records.MaxBulkFields {
+		if target.Alternate != nil || target.LogicalName != logical || len(target.Fields) == 0 || len(target.Fields) > records.MaxBulkFields {
 			return records.ErrInvalidUpdate
 		}
 		id, ok := target.Fields[route.primary].Text()

@@ -159,6 +159,7 @@ type CustomMutation struct {
 	Patch          *RecordPatch
 	UpdateMultiple *RecordUpdateMultiple
 	CreateMultiple *RecordCreateMultiple
+	UpsertMultiple *RecordUpsertMultiple
 	Delete         *RecordDelete
 	Create         *RecordCreate
 	Upsert         *RecordUpsert
@@ -174,7 +175,8 @@ const MaxBulkFields = 512
 
 type BulkScalarTarget struct {
 	LogicalName string
-	Fields      map[string]Scalar // optional primary for create, required for update; store validates it
+	Fields      map[string]Scalar // named primary for GUID-addressed targets
+	Alternate   AlternateKey      // only UpsertMultiple accepts a relative alternate address
 }
 
 type RecordUpdateMultiple struct {
@@ -187,7 +189,15 @@ type RecordCreateMultiple struct {
 	Targets   []BulkScalarTarget
 }
 
+type RecordUpsertMultiple struct {
+	EntitySet string
+	Targets   []BulkScalarTarget
+}
+
 func (m CustomMutation) WorkUnits() int {
+	if m.UpsertMultiple != nil {
+		return len(m.UpsertMultiple.Targets)
+	}
 	if m.CreateMultiple != nil {
 		return len(m.CreateMultiple.Targets)
 	}

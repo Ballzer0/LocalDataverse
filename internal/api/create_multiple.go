@@ -22,6 +22,9 @@ func bulkActionDecoder(path string) (string, func(http.ResponseWriter, *http.Req
 	if set, ok := createMultiplePath(path); ok {
 		return set, decodeCreateMultiple, true
 	}
+	if set, ok := upsertMultiplePath(path); ok {
+		return set, decodeUpsertMultiple, true
+	}
 	return "", nil, false
 }
 func decodeCreateMultiple(w http.ResponseWriter, r *http.Request, set string) (records.CustomMutation, bool) {

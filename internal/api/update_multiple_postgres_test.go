@@ -110,6 +110,7 @@ func testUpdateMultipleHTTP(t *testing.T, ctx context.Context, db *pgxpool.Pool,
 	}
 	post("reader", 403, target(one, `"quantity":10`))
 	exec(`INSERT INTO role_grants VALUES($1,$2,'read','global'),($1,$2,'write','global')`, role, set)
+	testUpsertMultipleHTTP(t, ctx, db, request, base, role, table, logical, set)
 	t0, u0 := read(one), read(two)
 	post("reader", 204, target(one, `"quantity":10,"title":"changed"`), target(two, `"quantity":20`))
 	check(one, 10)

@@ -237,6 +237,18 @@ func serviceCSDL(sets []records.ReadSet) (string, error) {
 			break
 		}
 	}
+	for _, set := range sets {
+		if set.CreateMultiple && set.UpdateMultiple {
+			if err := typeEncoder.Flush(); err != nil {
+				return "", err
+			}
+			types.WriteString(`<Action Name="UpsertMultiple" IsBound="true">
+ <Parameter Name="entityset" Type="Collection(Microsoft.Dynamics.CRM.crmbaseentity)" Nullable="false"/>
+ <Parameter Name="Targets" Type="Collection(Microsoft.Dynamics.CRM.crmbaseentity)" Nullable="false"/>
+</Action>`)
+			break
+		}
+	}
 	out := strings.Replace(metadata, "<!-- custom record types -->", types.String(), 1)
 	return strings.Replace(out, "<!-- custom record sets -->", entitySets.String(), 1), nil
 }
